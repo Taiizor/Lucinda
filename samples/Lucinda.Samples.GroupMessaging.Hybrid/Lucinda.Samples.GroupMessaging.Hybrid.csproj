@@ -12,6 +12,11 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\..\src\Lucinda\Lucinda.csproj" />
+		<ProjectReference Include="..\..\src\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Compile Include="..\Shared\SampleProvider.cs" Link="SampleProvider.cs" />
 	</ItemGroup>
 
 </Project>
