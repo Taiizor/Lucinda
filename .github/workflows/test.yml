@@ -41,6 +41,9 @@ jobs:
             - name: Test on .NET
               run: dotnet test --project tests/Lucinda.Tests --no-build
 
+            - name: Run the samples
+              run: dotnet test --project tests/Lucinda.Samples.Tests --no-build
+
             # On macOS these versions take AES-GCM from OpenSSL. Newer ones do not need it.
             - name: Test on .NET 6 and 7
               shell: bash
