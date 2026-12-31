@@ -459,12 +459,12 @@ namespace Lucinda.Tests.Messaging
         {
             using MessagingUser alice = new();
             using MessagingUser bob = new();
-            alice.Connect("alice", bob, "bob");
+            alice.Connect("alice@example.com", bob, "bob@example.com");
             byte[] identity = alice.Messaging.ExportIdentity().Ok();
             byte[] secret = identity[^64..^8];
             Assert.All(alice.Storage.Records, record => Assert.Equal(-1, record.Value.AsSpan().IndexOf(secret)));
-            Assert.All(alice.Storage.Records, record => Assert.Equal(-1, record.Value.AsSpan().IndexOf("bob"u8)));
-            Assert.DoesNotContain(alice.Storage.Records.Keys, name => name.Contains("bob"));
+            Assert.All(alice.Storage.Records, record => Assert.Equal(-1, record.Value.AsSpan().IndexOf("bob@example.com"u8)));
+            Assert.DoesNotContain(alice.Storage.Records.Keys, name => name.Contains("bob@example.com"));
 
             SecureMessagingOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, SessionStorage = alice.Storage, StorageKey = new byte[32] };
             Assert.Throws<InvalidOperationException>(() => new SecureMessaging(options));

@@ -48,23 +48,23 @@ namespace Lucinda.Tests.Messaging
         public void Messages_RevealNothingAboutTheSender()
         {
             using MessagingUser alice = Certified("alice@example.com");
-            using MessagingUser bob = Certified("bob");
-            alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
+            using MessagingUser bob = Certified("bob@example.com");
+            alice.Messaging.InitializeSession("bob@example.com", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
             byte[] identity = alice.Messaging.ExportIdentity().Ok();
             byte[] publicKeys = alice.Messaging.CreatePreKeyPublication(0).Ok().ToBytes();
             byte[][] secrets =
             [
-                "alice"u8.ToArray(),
-                "bob"u8.ToArray(),
+                "alice@example.com"u8.ToArray(),
+                "bob@example.com"u8.ToArray(),
                 .. Enumerable.Range(0, publicKeys.Length / 16).Select(i => publicKeys[(i * 16)..((i + 1) * 16)]).Where(part => part.Distinct().Count() > 8),
             ];
 
-            byte[] first = alice.Messaging.SendMessage("bob", "x").Ok();
+            byte[] first = alice.Messaging.SendMessage("bob@example.com", "x").Ok();
             AssertHides(first, secrets);
             Assert.Equal(-1, first.AsSpan().IndexOf(identity.AsSpan(8, 40)));
             bob.Messaging.ReceiveSealed(first).Ok();
             alice.Messaging.ReceiveSealed(bob.Messaging.SendMessage("alice@example.com", "x").Ok()).Ok();
-            byte[][] later = [.. Enumerable.Range(0, 5).Select(_ => alice.Messaging.SendMessage("bob", "x").Ok())];
+            byte[][] later = [.. Enumerable.Range(0, 5).Select(_ => alice.Messaging.SendMessage("bob@example.com", "x").Ok())];
             Array.ForEach(later, message => AssertHides(message, secrets));
             AssertUnlinkable(later);
         }
@@ -72,13 +72,13 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void GroupMessages_RevealNeitherGroupNorSender()
         {
-            using MessagingUser alice = Certified("alice");
-            using MessagingUser bob = Certified("bob");
-            using GroupSession aliceGroup = Group("alice", "bob");
-            using GroupSession bobGroup = Group("bob", "alice");
-            alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
+            using MessagingUser alice = Certified("alice@example.com");
+            using MessagingUser bob = Certified("bob@example.com");
+            using GroupSession aliceGroup = Group("alice@example.com", "bob@example.com");
+            using GroupSession bobGroup = Group("bob@example.com", "alice@example.com");
+            alice.Messaging.InitializeSession("bob@example.com", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
 
-            byte[] key = alice.Messaging.SendGroupKey("bob", aliceGroup).Ok();
+            byte[] key = alice.Messaging.SendGroupKey("bob@example.com", aliceGroup).Ok();
             bob.Messaging.ReceiveSealed(key).Fails(CryptoErrorCode.NotAMember);
             SealedMessage received = bob.Messaging.ReceiveSealed(key, id => id == "book club" ? bobGroup : null).Ok();
             Assert.Equal("book club", received.GroupId);
@@ -87,10 +87,10 @@ namespace Lucinda.Tests.Messaging
             byte[][] messages = [.. Enumerable.Range(0, 5).Select(_ => aliceGroup.Encrypt([1, 2, 3]).Ok())];
             foreach (byte[] message in messages)
             {
-                AssertHides(message, ["alice"u8.ToArray(), "bob"u8.ToArray(), "book club"u8.ToArray()]);
+                AssertHides(message, ["alice@example.com"u8.ToArray(), "bob@example.com"u8.ToArray(), "book club"u8.ToArray()]);
                 Assert.True(bobGroup.Recognizes(message));
                 Assert.False(aliceGroup.Recognizes(message));
-                Assert.Equal("alice", bobGroup.Decrypt(message).Ok().SenderId);
+                Assert.Equal("alice@example.com", bobGroup.Decrypt(message).Ok().SenderId);
             }
 
             AssertUnlinkable(messages);
@@ -257,6 +257,8 @@ namespace Lucinda.Tests.Messaging
 
         private static void AssertHides(byte[] message, byte[][] secrets)
         {
+            // A shorter sequence could be in the encrypted data by chance.
+            Assert.All(secrets, secret => Assert.True(secret.Length >= 8));
             Assert.All(secrets, secret => Assert.Equal(-1, message.AsSpan().IndexOf(secret)));
         }
 

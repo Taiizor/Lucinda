@@ -457,27 +457,27 @@ namespace Lucinda.Tests.Messaging
         {
             using Network network = new();
             TestStorage storage = new();
-            AccountMessaging alice = network.CreateAccount("alice", storage);
-            AccountMessaging bob = network.CreateAccount("bob");
-            network.Introduce(alice, "bob");
-            network.Send(alice, "bob", "x");
+            AccountMessaging alice = network.CreateAccount("alice@example.com", storage);
+            AccountMessaging bob = network.CreateAccount("bob@example.com");
+            network.Introduce(alice, "bob@example.com");
+            network.Send(alice, "bob@example.com", "x");
             network.ReceiveOne(bob);
-            alice.VerifySafetyNumber("bob", alice.GetSafetyNumber("bob").Ok()).Ok();
+            alice.VerifySafetyNumber("bob@example.com", alice.GetSafetyNumber("bob@example.com").Ok()).Ok();
             string address = alice.LocalAddress;
             alice.Dispose();
 
             alice = network.CreateDevice(storage);
-            network.Replace("alice", 1, alice);
+            network.Replace("alice@example.com", 1, alice);
             Assert.True(alice.HasAccount);
             Assert.True(alice.CanManageDevices);
-            Assert.True(alice.IsVerified("bob"));
+            Assert.True(alice.IsVerified("bob@example.com"));
             Assert.Equal(address, alice.LocalAddress);
-            network.Send(bob, "alice", "after the restart");
+            network.Send(bob, "alice@example.com", "after the restart");
             Assert.Equal("after the restart", Encoding.UTF8.GetString(network.ReceiveOne(alice).Data));
-            network.Send(alice, "bob", "y");
-            Assert.All(storage.Records, record => Assert.Equal(-1, record.Value.AsSpan().IndexOf("bob"u8)));
-            Assert.True(alice.RemoveContact("bob").Ok());
-            Assert.False(alice.RemoveContact("bob").Ok());
+            network.Send(alice, "bob@example.com", "y");
+            Assert.All(storage.Records, record => Assert.Equal(-1, record.Value.AsSpan().IndexOf("bob@example.com"u8)));
+            Assert.True(alice.RemoveContact("bob@example.com").Ok());
+            Assert.False(alice.RemoveContact("bob@example.com").Ok());
             Assert.Empty(alice.ListContacts());
         }
 
