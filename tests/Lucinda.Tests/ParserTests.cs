@@ -38,8 +38,8 @@ namespace Lucinda.Tests
             EndToEndEncryption e2ee = new(new EndToEndEncryptionOptions { CryptoProvider = TestSetup.DefaultProvider });
             using AsymmetricKeyPair keys = e2ee.GenerateKeyPair().Ok();
             byte[] box = e2ee.EncryptData([1], keys.PublicKey).Ok();
-            using RsaEncryption rsa = new(2048);
-            byte[] rsaKey = rsa.ExportPublicKey(KeyFormat.RsaParameters).Ok();
+            using RsaEncryption? rsa = OperatingSystem.IsBrowser() ? null : new(2048);
+            byte[] rsaKey = rsa?.ExportPublicKey(KeyFormat.RsaParameters).Ok() ?? new byte[10];
             byte[] hybrid = new HybridEncryptedData([1, 2], [3, 4]).ToBytes();
             byte[] publication = bob.Messaging.CreatePreKeyPublication(1).Ok().ToBytes();
 
@@ -54,7 +54,7 @@ namespace Lucinda.Tests
                 (keys.PublicKey, data => e2ee.EncryptData([1], data).IsSuccess),
                 (keys.PrivateKey, data => e2ee.DecryptData(box, data).IsSuccess),
                 (alice.Messaging.ExportIdentity().Ok(), data => alice.Messaging.ImportIdentity(data).IsSuccess),
-                (rsaKey, data => rsa.ImportPublicKey(data, KeyFormat.RsaParameters).IsSuccess),
+                (rsaKey, data => rsa?.ImportPublicKey(data, KeyFormat.RsaParameters).IsSuccess == true),
                 (hybrid, data => HybridEncryptedData.FromBytes(data).IsSuccess),
             ];
 

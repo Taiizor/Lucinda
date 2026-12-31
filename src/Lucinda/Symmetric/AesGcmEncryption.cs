@@ -30,6 +30,9 @@ namespace Lucinda.Symmetric
     /// .NET Standard 2.1 as well, which other platforms could not decrypt.
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class AesGcmEncryption : ISymmetricEncryption
     {
         /// <summary>

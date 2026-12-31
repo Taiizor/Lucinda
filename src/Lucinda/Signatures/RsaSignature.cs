@@ -26,6 +26,9 @@ namespace Lucinda.Signatures
     /// </list>
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class RsaSignature : IDigitalSignature
     {
         private readonly RSA _rsa;

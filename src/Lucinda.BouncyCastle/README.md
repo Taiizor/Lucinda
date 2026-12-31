@@ -1,7 +1,8 @@
 # Lucinda.BouncyCastle
 
 Supplies ML-KEM, ML-DSA, X25519 and Ed25519 to [Lucinda](https://www.nuget.org/packages/Lucinda) on platforms where .NET does not
-have them. `DotNetCryptoProvider.IsPostQuantumSupported` tells whether you need this package.
+have them. In the browser (WebAssembly, .NET 8 and later) it also supplies P-384 and AES. `DotNetCryptoProvider.IsPostQuantumSupported` tells whether
+you need this package.
 
 ```csharp
 using Lucinda;

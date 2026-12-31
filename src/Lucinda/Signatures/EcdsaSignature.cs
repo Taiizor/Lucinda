@@ -28,6 +28,9 @@ namespace Lucinda.Signatures
     /// </list>
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class EcdsaSignature : IDigitalSignature
     {
         private readonly ECDsa _ecdsa;

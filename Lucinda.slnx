@@ -8,6 +8,7 @@
     <Project Path="benchmarks/Lucinda.Benchmarks/Lucinda.Benchmarks.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="samples/Lucinda.Samples.Browser/Lucinda.Samples.Browser.csproj" />
     <Project Path="samples/Lucinda.Samples.SecureMessaging/Lucinda.Samples.SecureMessaging.csproj" />
     <Project Path="samples/Lucinda.Samples.SignalProtocol/Lucinda.Samples.SignalProtocol.csproj" />
     <Project Path="samples/Lucinda.Samples/Lucinda.Samples.csproj" />
@@ -31,7 +32,9 @@
     <Project Path="src/Lucinda/Lucinda.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Lucinda.Tests.Browser/Lucinda.Tests.Browser.csproj" />
     <Project Path="tests/Lucinda.Tests.Legacy/Lucinda.Tests.Legacy.csproj" />
+    <Project Path="tests/Lucinda.Tests.Portable/Lucinda.Tests.Portable.csproj" />
     <Project Path="tests/Lucinda.Tests/Lucinda.Tests.csproj" />
   </Folder>
 </Solution>

@@ -31,6 +31,9 @@ namespace Lucinda.Asymmetric
     /// Note: This class is only available on .NET Core 3.0+ and .NET 5.0+.
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class RsaEncryption : IAsymmetricEncryption
     {
         private readonly RSA _rsa;

@@ -347,7 +347,7 @@ namespace Lucinda
                 }
             });
             byte[] key = DeriveKey(agreementSecret, kemSecret, header, recipientPublicKey);
-            byte[] body = AuthenticatedCipher.Encrypt(key, _suite.Label("sealed-message"), plaintext, SealedAssociatedData(header, associatedData));
+            byte[] body = _suite.Cipher.Encrypt(key, _suite.Label("sealed-message"), plaintext, SealedAssociatedData(header, associatedData));
             CryptoHelpers.SecureClear(key);
             return CryptoHelpers.Concatenate(header, body);
         }
@@ -375,7 +375,7 @@ namespace Lucinda
             byte[] key = DeriveKey(agreementSecret, kemSecret, header, recipientPublicKey);
             try
             {
-                return AuthenticatedCipher.Decrypt(key, _suite.Label("sealed-message"), reader.Rest(), SealedAssociatedData(header, associatedData));
+                return _suite.Cipher.Decrypt(key, _suite.Label("sealed-message"), reader.Rest(), SealedAssociatedData(header, associatedData));
             }
             finally
             {

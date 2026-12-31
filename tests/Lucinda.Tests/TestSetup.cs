@@ -34,7 +34,7 @@ namespace Lucinda.Tests
             {
                 { CipherSuite.P384MLKem1024, Managed },
                 { CipherSuite.X25519MLKem768, Managed },
-                { CipherSuite.ClassicalP384, Native },
+                { CipherSuite.ClassicalP384, OperatingSystem.IsBrowser() ? Managed : Native },
             };
             if (DotNetCryptoProvider.IsPostQuantumSupported)
             {

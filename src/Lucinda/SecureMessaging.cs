@@ -97,7 +97,7 @@ namespace Lucinda
                 _suite = SuiteContext.Create(_options.Suite, _options.CryptoProvider);
                 if (_options.SessionStorage != null)
                 {
-                    _storage = new SealedStorage(_options.SessionStorage, _options.StorageKey!);
+                    _storage = new SealedStorage(_options.SessionStorage, _suite.Cipher, _options.StorageKey!);
                     Load(_storage);
                 }
             }

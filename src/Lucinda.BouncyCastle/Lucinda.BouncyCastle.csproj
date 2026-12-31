@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFrameworks>net6.0;net8.0;net10.0</TargetFrameworks>
+        <TargetFrameworks>net6.0;net7.0;net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
         <Nullable>enable</Nullable>
         <ImplicitUsings>enable</ImplicitUsings>
         <LangVersion>preview</LangVersion>
@@ -22,8 +22,8 @@
         <Company>$(Authors)</Company>
         <Product>Lucinda</Product>
         <Copyright>Copyright © $([System.DateTime]::Today.ToString(yyyy)) $(Authors)</Copyright>
-        <Description>Supplies ML-KEM, ML-DSA, X25519 and Ed25519 to Lucinda on platforms where .NET does not have them: .NET 6.0 to 9.0, Linux with OpenSSL before 3.5, macOS, iOS and Android. The algorithms come from the managed BouncyCastle.Cryptography package.</Description>
-        <PackageTags>lucinda;encryption;cryptography;e2ee;post-quantum;pqc;ml-kem;ml-dsa;x25519;ed25519;bouncycastle</PackageTags>
+        <Description>Supplies ML-KEM, ML-DSA, X25519 and Ed25519 to Lucinda on platforms where .NET does not have them: .NET 6.0 to 9.0, Linux with OpenSSL before 3.5, macOS, iOS and Android. In the browser (WebAssembly, .NET 8.0 and later) it also supplies P-384 and AES. The algorithms come from the managed BouncyCastle.Cryptography package.</Description>
+        <PackageTags>lucinda;encryption;cryptography;e2ee;post-quantum;pqc;ml-kem;ml-dsa;x25519;ed25519;bouncycastle;webassembly;wasm;blazor</PackageTags>
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <PackageLicenseFile>LICENSE</PackageLicenseFile>
         <PackageIcon>Lucinda.png</PackageIcon>
@@ -42,6 +42,12 @@
 
     <ItemGroup>
         <ProjectReference Include="..\Lucinda\Lucinda.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Lucinda.Tests" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Portable" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Browser" />
     </ItemGroup>
 
     <ItemGroup>

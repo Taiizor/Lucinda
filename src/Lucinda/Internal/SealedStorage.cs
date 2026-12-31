@@ -25,13 +25,15 @@ namespace Lucinda.Internal
         private const string IndexName = Prefix + "index";
         private const string OwnerName = Prefix + "owner";
         private readonly ISessionStorage _storage;
+        private readonly AuthenticatedCipher _cipher;
         private readonly byte[] _key;
         private readonly byte[] _owner = Utilities.SecureRandom.GenerateBytes(16);
         private readonly SortedSet<string> _names = new(StringComparer.Ordinal);
 
-        public SealedStorage(ISessionStorage storage, byte[] key)
+        public SealedStorage(ISessionStorage storage, AuthenticatedCipher cipher, byte[] key)
         {
             _storage = storage;
+            _cipher = cipher;
             _key = key;
             string[] existing = [.. Check(storage.GetAllSessionIds()).Where(name => name.StartsWith(Prefix, StringComparison.Ordinal))];
             if (existing.Length == 0)
@@ -150,12 +152,12 @@ namespace Lucinda.Internal
 
         private void Seal(string name, byte[] data)
         {
-            Check(_storage.StoreSession(name, AuthenticatedCipher.Encrypt(_key, Label, data, Encoding.UTF8.GetBytes(name))));
+            Check(_storage.StoreSession(name, _cipher.Encrypt(_key, Label, data, Encoding.UTF8.GetBytes(name))));
         }
 
         private byte[] Open(string name)
         {
-            return AuthenticatedCipher.TryDecrypt(_key, Label, Check(_storage.LoadSession(name)), Encoding.UTF8.GetBytes(name))
+            return _cipher.TryDecrypt(_key, Label, Check(_storage.LoadSession(name)), Encoding.UTF8.GetBytes(name))
                 ?? throw new ProtocolException(CryptoErrorCode.StorageFailed, "A stored record is damaged, or the storage key is wrong.");
         }
 

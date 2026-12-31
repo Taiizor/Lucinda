@@ -33,6 +33,9 @@ namespace Lucinda.KeyExchange
     /// Note: This class is only available on .NET 6.0 and later.
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class EcdhKeyExchange : IKeyExchange
     {
         private readonly ECDiffieHellman _ecdh;

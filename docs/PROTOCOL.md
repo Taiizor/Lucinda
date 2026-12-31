@@ -209,6 +209,9 @@ With type 33 the plaintext is `signature || data`. The signature with the purpos
 - An attacker with a quantum computer who is active during the handshake could pretend to be Alice. A signature would prevent this, but would take away the deniability of conversations.
 - An encrypted header has another size when it carries a KEM key or a ciphertext. An observer sees when exchanges happen.
 - Whoever has an old copy of the storage and of the storage key can read what the keys in it could read.
+- In the browser P-384 and AES come from BouncyCastle, because .NET has none there. BouncyCastle does not promise that their running time is independent of
+  the keys. Lucinda uses a multiplication with a fixed sequence of steps for ECDH, but the arithmetic below it and the tables of AES may still leak through
+  timing. On all other platforms both come from the operating system.
 - .NET may copy memory. Lucinda clears keys that it no longer needs, but cannot guarantee that no copy remains.
 
 ## Storage

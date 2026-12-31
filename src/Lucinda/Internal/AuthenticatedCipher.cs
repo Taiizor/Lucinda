@@ -6,7 +6,6 @@
 using Lucinda.Abstractions;
 using Lucinda.Utilities;
 using System;
-using System.Security.Cryptography;
 
 namespace Lucinda.Internal
 {
@@ -20,7 +19,7 @@ namespace Lucinda.Internal
     /// The MAC covers the length of the associated data, so bytes cannot be moved between the
     /// associated data and the ciphertext.
     /// </remarks>
-    internal static class AuthenticatedCipher
+    internal sealed class AuthenticatedCipher(IAesCbc cipher)
     {
         public const int IvSize = 16;
         public const int TagSize = 32;
@@ -33,20 +32,13 @@ namespace Lucinda.Internal
             return Overhead + (((plaintextSize / IvSize) + 1) * IvSize);
         }
 
-        public static byte[] Encrypt(byte[] key, string label, byte[] plaintext, byte[] associatedData, int aesKeySize = 32)
+        public byte[] Encrypt(byte[] key, string label, byte[] plaintext, byte[] associatedData, int aesKeySize = 32)
         {
             DeriveKeys(key, label, aesKeySize, out byte[] encryptionKey, out byte[] macKey);
             try
             {
-                using Aes aes = Aes.Create();
-                aes.Key = encryptionKey;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
                 byte[] iv = SecureRandom.GenerateBytes(IvSize);
-                aes.IV = iv;
-
-                using ICryptoTransform encryptor = aes.CreateEncryptor();
-                byte[] ciphertext = encryptor.TransformFinalBlock(plaintext, 0, plaintext.Length);
+                byte[] ciphertext = cipher.Encrypt(encryptionKey, iv, plaintext);
                 byte[] tag = ComputeTag(macKey, associatedData, iv, ciphertext);
                 return CryptoHelpers.Concatenate(iv, ciphertext, tag);
             }
@@ -60,7 +52,7 @@ namespace Lucinda.Internal
         /// <summary>
         /// Returns the plaintext, or <c>null</c> when authentication fails.
         /// </summary>
-        public static byte[]? TryDecrypt(byte[] key, string label, byte[] data, byte[] associatedData, int aesKeySize = 32)
+        public byte[]? TryDecrypt(byte[] key, string label, byte[] data, byte[] associatedData, int aesKeySize = 32)
         {
             int ciphertextLength = data.Length - Overhead;
             if (ciphertextLength < IvSize || ciphertextLength % IvSize != 0)
@@ -80,13 +72,7 @@ namespace Lucinda.Internal
                     return null;
                 }
 
-                using Aes aes = Aes.Create();
-                aes.Key = encryptionKey;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-                aes.IV = iv;
-                using ICryptoTransform decryptor = aes.CreateDecryptor();
-                return decryptor.TransformFinalBlock(ciphertext, 0, ciphertext.Length);
+                return cipher.Decrypt(encryptionKey, iv, ciphertext);
             }
             finally
             {
@@ -95,7 +81,7 @@ namespace Lucinda.Internal
             }
         }
 
-        public static byte[] Decrypt(byte[] key, string label, byte[] data, byte[] associatedData)
+        public byte[] Decrypt(byte[] key, string label, byte[] data, byte[] associatedData)
         {
             return TryDecrypt(key, label, data, associatedData)
                 ?? throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "Message authentication failed.");

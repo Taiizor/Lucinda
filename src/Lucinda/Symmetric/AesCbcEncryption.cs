@@ -5,9 +5,6 @@
 
 #if NETFRAMEWORK || NETSTANDARD
 using System;
-using System.Security.Cryptography;
-#else
-using System.Security.Cryptography;
 #endif
 
 using Lucinda.Abstractions;
@@ -39,6 +36,7 @@ namespace Lucinda.Symmetric
         private const string KeyLabel = "Lucinda-2.0/AES-CBC-HMAC-SHA-512";
         private const string NoAssociatedData = "Associated data needs HMAC. Create the instance with useHmac: true.";
 
+        private readonly IAesCbc _cipher;
         private readonly byte[] _key;
         private readonly bool _useHmac;
         private bool _disposed;
@@ -48,12 +46,14 @@ namespace Lucinda.Symmetric
         /// </summary>
         /// <param name="keySizeInBits">The key size in bits (128, 192, or 256). Default is 256.</param>
         /// <param name="useHmac">Whether to use HMAC authentication. Default is true.</param>
+        /// <param name="cipher">The AES implementation, or <c>null</c> for the one of .NET. The browser needs the one of Lucinda.BouncyCastle.</param>
         /// <exception cref="ArgumentException">Thrown when the key size is not valid.</exception>
-        public AesCbcEncryption(int keySizeInBits = 256, bool useHmac = true)
+        public AesCbcEncryption(int keySizeInBits = 256, bool useHmac = true, IAesCbc? cipher = null)
         {
             ValidateKeySize(keySizeInBits);
             KeySizeInBits = keySizeInBits;
             _useHmac = useHmac;
+            _cipher = cipher ?? DotNetAesCbc.Instance;
             _key = SecureRandom.GenerateKey(keySizeInBits);
         }
 
@@ -62,9 +62,10 @@ namespace Lucinda.Symmetric
         /// </summary>
         /// <param name="key">The AES key to use for encryption and decryption.</param>
         /// <param name="useHmac">Whether to use HMAC authentication. Default is true.</param>
+        /// <param name="cipher">The AES implementation, or <c>null</c> for the one of .NET. The browser needs the one of Lucinda.BouncyCastle.</param>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="key"/> is null.</exception>
         /// <exception cref="ArgumentException">Thrown when the key size is not valid.</exception>
-        public AesCbcEncryption(byte[] key, bool useHmac = true)
+        public AesCbcEncryption(byte[] key, bool useHmac = true, IAesCbc? cipher = null)
         {
 #if NET6_0_OR_GREATER
             ArgumentNullException.ThrowIfNull(key);
@@ -80,6 +81,7 @@ namespace Lucinda.Symmetric
 
             KeySizeInBits = keySizeInBits;
             _useHmac = useHmac;
+            _cipher = cipher ?? DotNetAesCbc.Instance;
             _key = new byte[key.Length];
             Array.Copy(key, _key, key.Length);
         }
@@ -119,17 +121,15 @@ namespace Lucinda.Symmetric
                 if (_useHmac)
                 {
                     return CryptoResult<byte[]>.Success(
-                        AuthenticatedCipher.Encrypt(_key, KeyLabel, plaintext, associatedData ?? [], _key.Length));
+                        new AuthenticatedCipher(_cipher).Encrypt(_key, KeyLabel, plaintext, associatedData ?? [], _key.Length));
                 }
 
-                using Aes aes = Aes.Create();
-                aes.Key = _key;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-                aes.GenerateIV();
-                using ICryptoTransform encryptor = aes.CreateEncryptor();
-                byte[] ciphertext = encryptor.TransformFinalBlock(plaintext, 0, plaintext.Length);
-                return CryptoResult<byte[]>.Success(CryptoHelpers.Concatenate(aes.IV, ciphertext));
+                byte[] iv = SecureRandom.GenerateNonce(IvSizeBytes);
+                return CryptoResult<byte[]>.Success(CryptoHelpers.Concatenate(iv, _cipher.Encrypt(_key, iv, plaintext)));
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                return CryptoResult<byte[]>.Failure($"Encryption failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
             }
             catch (Exception ex)
             {
@@ -162,7 +162,7 @@ namespace Lucinda.Symmetric
             {
                 if (_useHmac)
                 {
-                    byte[]? authenticated = AuthenticatedCipher.TryDecrypt(_key, KeyLabel, encryptedData, associatedData ?? [], _key.Length);
+                    byte[]? authenticated = new AuthenticatedCipher(_cipher).TryDecrypt(_key, KeyLabel, encryptedData, associatedData ?? [], _key.Length);
                     return authenticated != null
                         ? CryptoResult<byte[]>.Success(authenticated)
                         : CryptoResult<byte[]>.Failure(
@@ -176,21 +176,14 @@ namespace Lucinda.Symmetric
                 }
 
                 byte[] iv = new byte[IvSizeBytes];
-                Array.Copy(encryptedData, 0, iv, 0, IvSizeBytes);
-
-                using Aes aes = Aes.Create();
-                aes.Key = _key;
-                aes.IV = iv;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-
-                using ICryptoTransform decryptor = aes.CreateDecryptor();
-                return CryptoResult<byte[]>.Success(
-                    decryptor.TransformFinalBlock(encryptedData, IvSizeBytes, encryptedData.Length - IvSizeBytes));
+                byte[] ciphertext = new byte[encryptedData.Length - IvSizeBytes];
+                Array.Copy(encryptedData, 0, iv, 0, iv.Length);
+                Array.Copy(encryptedData, iv.Length, ciphertext, 0, ciphertext.Length);
+                return CryptoResult<byte[]>.Success(_cipher.Decrypt(_key, iv, ciphertext));
             }
-            catch (CryptographicException ex)
+            catch (PlatformNotSupportedException ex)
             {
-                return CryptoResult<byte[]>.Failure($"Decryption failed: {ex.Message}");
+                return CryptoResult<byte[]>.Failure($"Decryption failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
             }
             catch (Exception ex)
             {

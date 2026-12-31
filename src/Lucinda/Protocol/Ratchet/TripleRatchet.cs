@@ -104,9 +104,9 @@ namespace Lucinda.Protocol.Ratchet
                 header.UInt32(fields.Epoch).UInt32(fields.PreviousSent).UInt32(fields.Number).Byte((byte)fields.Kind).Raw(fields.Data);
             }
 
-            byte[] encryptedHeader = AuthenticatedCipher.Encrypt(step.HeaderKey, _suite.Label("header"), header.ToArray(), _associatedData);
+            byte[] encryptedHeader = _suite.Cipher.Encrypt(step.HeaderKey, _suite.Label("header"), header.ToArray(), _associatedData);
             byte[] key = Combine(step.MessageKey, postQuantumKey);
-            byte[] body = AuthenticatedCipher.Encrypt(key, _suite.Label("message"), plaintext, BodyAssociatedData(encryptedHeader));
+            byte[] body = _suite.Cipher.Encrypt(key, _suite.Label("message"), plaintext, BodyAssociatedData(encryptedHeader));
             CryptoHelpers.SecureClear(key);
 
             using WireWriter message = new();
@@ -156,7 +156,7 @@ namespace Lucinda.Protocol.Ratchet
             byte[] combined = Combine(messageKey, postQuantumKey);
             try
             {
-                return AuthenticatedCipher.Decrypt(combined, _suite.Label("message"), body, BodyAssociatedData(encryptedHeader));
+                return _suite.Cipher.Decrypt(combined, _suite.Label("message"), body, BodyAssociatedData(encryptedHeader));
             }
             finally
             {
@@ -234,7 +234,7 @@ namespace Lucinda.Protocol.Ratchet
             byte[]? opened = null;
             string label = _suite.Label("header");
             HeaderSource source = _elliptic.FindHeader(
-                key => (opened = AuthenticatedCipher.TryDecrypt(key, label, encryptedHeader, _associatedData)) != null,
+                key => (opened = _suite.Cipher.TryDecrypt(key, label, encryptedHeader, _associatedData)) != null,
                 out headerKey);
             header = opened;
             return source;

@@ -28,6 +28,8 @@ jobs:
             - uses: actions/setup-dotnet@v6
               with:
                   dotnet-version: |
+                      6.0.x
+                      7.0.x
                       8.0.x
                       9.0.x
                       10.0.x
@@ -39,6 +41,12 @@ jobs:
             - name: Test on .NET
               run: dotnet test --project tests/Lucinda.Tests --no-build
 
+            - name: Test on .NET 6
+              run: dotnet run --project tests/Lucinda.Tests.Portable --framework net6.0 --no-build
+
+            - name: Test on .NET 7
+              run: dotnet run --project tests/Lucinda.Tests.Portable --framework net7.0 --no-build
+
             # On Windows this includes .NET Framework 4.8.1.
             - name: Test the .NET Standard 2.0 and .NET Framework assets
               run: dotnet test --project tests/Lucinda.Tests.Legacy --no-build
@@ -46,7 +54,36 @@ jobs:
             - name: Test the .NET Standard 2.1 asset
               run: dotnet test --project tests/Lucinda.Tests.Legacy --framework net10.0 -p:LegacyAsset=netstandard2.1
 
-    # The runner images have an older OpenSSL, so the native ML-KEM and ML-DSA would never be tested.
+    browser:
+        name: Browser (${{ matrix.framework }})
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        strategy:
+            fail-fast: false
+            matrix:
+                framework: [net8.0, net9.0, net10.0, net11.0]
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: 11.0.x
+
+            - name: Publish
+              run: dotnet publish tests/Lucinda.Tests.Browser -c Release --framework ${{ matrix.framework }} -o publish
+
+            - name: Test
+              run: node tests/Lucinda.Tests.Browser/run.mjs publish/wwwroot
+
+            # The sample is trimmed, as a real application is.
+            - name: Run the sample
+              if: matrix.framework == 'net11.0'
+              run: |
+                  dotnet publish samples/Lucinda.Samples.Browser -c Release -o sample
+                  node tests/Lucinda.Tests.Browser/run.mjs sample/wwwroot
+
+    # Here the native ML-KEM and ML-DSA must be available, so their tests cannot be skipped unnoticed.
     native-post-quantum:
         name: OpenSSL 3.5
         runs-on: ubuntu-latest

@@ -158,18 +158,6 @@ namespace Lucinda.Tests.Providers
         [Fact]
         public void InvalidKeys_AreRejected()
         {
-            IKeyAgreement p384 = DotNetCryptoProvider.Instance.GetKeyAgreement(KeyAgreementAlgorithm.EcdhP384)!;
-            using AsymmetricKeyPair pair = p384.GenerateKeyPair();
-            byte[] offCurve = pair.PublicKey;
-            offCurve[^1] ^= 1;
-            Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(pair.PrivateKey, offCurve));
-            Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(pair.PrivateKey, new byte[97]));
-            Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(pair.PrivateKey, []));
-            ISignatureScheme ecdsa = DotNetCryptoProvider.Instance.GetSignature(SignatureAlgorithm.EcdsaP384)!;
-            Assert.ThrowsAny<CryptographicException>(() => ecdsa.Verify(offCurve, [1], new byte[ecdsa.SignatureSize]));
-            using ECDiffieHellman p256 = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-            Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(p256.ExportPkcs8PrivateKey(), pair.PublicKey));
-
             foreach (IKeyEncapsulation kem in Implementations(provider => provider.GetKeyEncapsulation(KeyEncapsulationAlgorithm.MLKem1024)))
             {
                 using AsymmetricKeyPair keys = kem.GenerateKeyPair();

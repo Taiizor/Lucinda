@@ -19,6 +19,7 @@ namespace Lucinda.Internal
 
         private SuiteContext(
             CipherSuite id,
+            AuthenticatedCipher cipher,
             IKeyAgreement agreement,
             IKeyEncapsulation? kem,
             ISignatureScheme classicalSignature,
@@ -26,6 +27,7 @@ namespace Lucinda.Internal
         {
             Id = id;
             Name = GetName(id);
+            Cipher = cipher;
             Agreement = agreement;
             Kem = kem;
             Signer = new HybridSigner(Name, classicalSignature, postQuantumSignature);
@@ -36,6 +38,9 @@ namespace Lucinda.Internal
 
         /// <summary>Gets the name that goes into key derivations and signatures.</summary>
         public string Name { get; }
+
+        /// <summary>Gets the authenticated encryption, which is the same in every suite.</summary>
+        public AuthenticatedCipher Cipher { get; }
 
         public IKeyAgreement Agreement { get; }
 
@@ -54,24 +59,36 @@ namespace Lucinda.Internal
             {
                 CipherSuite.P384MLKem1024 => new SuiteContext(
                     suite,
+                    FindCipher(provider),
                     FindAgreement(provider, KeyAgreementAlgorithm.EcdhP384),
                     FindKem(provider, KeyEncapsulationAlgorithm.MLKem1024),
                     FindSignature(provider, SignatureAlgorithm.EcdsaP384),
                     FindSignature(provider, SignatureAlgorithm.MLDsa87)),
                 CipherSuite.X25519MLKem768 => new SuiteContext(
                     suite,
+                    FindCipher(provider),
                     FindAgreement(provider, KeyAgreementAlgorithm.X25519),
                     FindKem(provider, KeyEncapsulationAlgorithm.MLKem768),
                     FindSignature(provider, SignatureAlgorithm.Ed25519),
                     FindSignature(provider, SignatureAlgorithm.MLDsa65)),
                 CipherSuite.ClassicalP384 => new SuiteContext(
                     suite,
+                    FindCipher(provider),
                     FindAgreement(provider, KeyAgreementAlgorithm.EcdhP384),
                     null,
                     FindSignature(provider, SignatureAlgorithm.EcdsaP384),
                     null),
                 _ => throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"Unknown cipher suite: {suite}."),
             };
+        }
+
+        /// <summary>Gets the authenticated encryption without a suite, for data that does not show its suite yet.</summary>
+        public static AuthenticatedCipher FindCipher(ICryptoProvider? provider)
+        {
+            return new AuthenticatedCipher(
+                provider?.GetAesCbc()
+                ?? DotNetCryptoProvider.Instance.GetAesCbc()
+                ?? throw Unavailable("AES"));
         }
 
         /// <summary>Builds the domain separation label of a key derivation.</summary>

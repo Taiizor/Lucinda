@@ -238,7 +238,7 @@ namespace Lucinda.Protocol.SenderKeys
                 _suite.WriteHeader(writer);
                 writer.Byte(GroupMessageType).Text(GroupId).Text(LocalParticipantId).UInt32(own.KeyId).UInt32(own.Next);
                 byte[] content = MessageContent.Encode(ContentKind.Application, _options.Clock().ToUnixTimeMilliseconds(), plaintext);
-                writer.Vector(AuthenticatedCipher.Encrypt(messageKey, _suite.Label("group-message"), content, writer.ToArray()));
+                writer.Vector(_suite.Cipher.Encrypt(messageKey, _suite.Label("group-message"), content, writer.ToArray()));
                 CryptoHelpers.SecureClear(content);
                 CryptoHelpers.SecureClear(messageKey);
 
@@ -298,7 +298,7 @@ namespace Lucinda.Protocol.SenderKeys
                 try
                 {
                     byte[] messageKey = next.TakeMessageKey(number, Limits());
-                    byte[] content = AuthenticatedCipher.Decrypt(messageKey, _suite.Label("group-message"), ciphertext, associatedData);
+                    byte[] content = _suite.Cipher.Decrypt(messageKey, _suite.Label("group-message"), ciphertext, associatedData);
                     byte[] data = MessageContent.Decode(content, ContentKind.Application).Data;
                     CryptoHelpers.SecureClear(messageKey);
                     CryptoHelpers.SecureClear(content);
@@ -382,7 +382,7 @@ namespace Lucinda.Protocol.SenderKeys
                 }
 
                 byte[] state = writer.ToArray();
-                byte[] encrypted = AuthenticatedCipher.Encrypt(storageKey, StateLabel, state, []);
+                byte[] encrypted = _suite.Cipher.Encrypt(storageKey, StateLabel, state, []);
                 CryptoHelpers.SecureClear(state);
                 return encrypted;
             });
@@ -400,7 +400,7 @@ namespace Lucinda.Protocol.SenderKeys
             return Guarded.Run("Importing the group session", () =>
             {
                 CheckStorageKey(storageKey);
-                byte[] data = AuthenticatedCipher.Decrypt(storageKey, StateLabel, Required(state, nameof(state)), []);
+                byte[] data = SuiteContext.FindCipher(options?.CryptoProvider).Decrypt(storageKey, StateLabel, Required(state, nameof(state)), []);
                 WireReader reader = new(data);
                 SuiteContext.ReadSuite(reader);
                 if (reader.Byte() != StateType)

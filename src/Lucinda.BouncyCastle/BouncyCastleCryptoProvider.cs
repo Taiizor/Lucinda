@@ -14,8 +14,12 @@ using Org.BouncyCastle.Crypto.Signers;
 namespace Lucinda.BouncyCastle
 {
     /// <summary>
-    /// Supplies ML-KEM, ML-DSA, X25519 and Ed25519 from BouncyCastle. P-384 still comes from .NET.
+    /// Supplies ML-KEM, ML-DSA, X25519 and Ed25519 from BouncyCastle.
     /// </summary>
+    /// <remarks>
+    /// P-384 and AES come from .NET, because the implementations of the operating system are faster and better protected against side
+    /// channels. Only the browser has none, so there they come from BouncyCastle too.
+    /// </remarks>
     public sealed class BouncyCastleCryptoProvider : ICryptoProvider
     {
         private static readonly IKeyAgreement X25519 = new X25519Agreement();
@@ -38,7 +42,12 @@ namespace Lucinda.BouncyCastle
         /// <inheritdoc/>
         public IKeyAgreement? GetKeyAgreement(KeyAgreementAlgorithm algorithm)
         {
-            return algorithm == KeyAgreementAlgorithm.X25519 ? X25519 : null;
+            return algorithm switch
+            {
+                KeyAgreementAlgorithm.X25519 => X25519,
+                KeyAgreementAlgorithm.EcdhP384 when OperatingSystem.IsBrowser() => P384.Agreement,
+                _ => null,
+            };
         }
 
         /// <inheritdoc/>
@@ -58,10 +67,17 @@ namespace Lucinda.BouncyCastle
             return algorithm switch
             {
                 SignatureAlgorithm.Ed25519 => Ed25519,
+                SignatureAlgorithm.EcdsaP384 when OperatingSystem.IsBrowser() => P384.Signature,
                 SignatureAlgorithm.MLDsa65 => MLDsa65,
                 SignatureAlgorithm.MLDsa87 => MLDsa87,
                 _ => null,
             };
+        }
+
+        /// <inheritdoc/>
+        public IAesCbc? GetAesCbc()
+        {
+            return OperatingSystem.IsBrowser() ? AesCbc.Instance : null;
         }
 
         private sealed class X25519Agreement : IKeyAgreement

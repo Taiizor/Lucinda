@@ -21,6 +21,7 @@ Security updates are provided for all supported target frameworks:
 | .NET | 8.0 | :white_check_mark: Supported by Lucinda, but no longer by Microsoft |
 | .NET | 7.0 | :white_check_mark: Supported by Lucinda, but no longer by Microsoft |
 | .NET | 6.0 | :white_check_mark: Supported by Lucinda, but no longer by Microsoft |
+| Browser (WebAssembly) | .NET 8.0 to 11.0 | :white_check_mark: Supported with `Lucinda.BouncyCastle` |
 | .NET Standard | 2.1 | :white_check_mark: Supported |
 | .NET Standard | 2.0 | :white_check_mark: Supported |
 | .NET Framework | 4.8.1 | :white_check_mark: Supported |

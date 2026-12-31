@@ -4,6 +4,7 @@
 // </copyright>
 
 using Lucinda.Abstractions;
+using Lucinda.BouncyCastle;
 using Lucinda.Protocol.Handshake;
 using Lucinda.Providers;
 using Xunit;
@@ -30,6 +31,31 @@ namespace Lucinda.Tests.Messaging
             Assert.True(info.IsAcknowledged);
             Assert.Equal(suite, info.Suite);
             Assert.Equal(suite == CipherSuite.ClassicalP384, info.PostQuantumExchanges == 0);
+        }
+
+        /// <summary>The browser takes P-384 and AES from BouncyCastle, and all other platforms take them from .NET.</summary>
+        [Fact]
+        public void BrowserAndServer_UnderstandEachOther()
+        {
+            Assert.SkipWhen(OperatingSystem.IsBrowser(), "This test needs the P-384 of .NET.");
+            using SecureMessaging browser = new(new SecureMessagingOptions { CryptoProvider = new BrowserProvider() });
+            using SecureMessaging server = new(new SecureMessagingOptions { CryptoProvider = TestSetup.DefaultProvider });
+            browser.CreateIdentity().Ok();
+            server.CreateIdentity().Ok();
+            browser.InitializeSession("server", server.CreatePreKeyBundle().Ok()).Ok();
+            for (int i = 0; i < 5; i++)
+            {
+                Assert.Equal("ping", server.ReceiveMessage("browser", browser.SendMessage("server", "ping").Ok()).Ok());
+                Assert.Equal("pong", browser.ReceiveMessage("server", server.SendMessage("browser", "pong").Ok()).Ok());
+            }
+
+            Assert.Equal(browser.GetSafetyNumber("server").Ok(), server.GetSafetyNumber("browser").Ok());
+
+            // The same user can move from one to the other.
+            using SecureMessaging moved = new(new SecureMessagingOptions { CryptoProvider = TestSetup.DefaultProvider });
+            moved.ImportIdentity(browser.ExportIdentity().Ok()).Ok();
+            server.InitializeSession("moved", moved.CreatePreKeyBundle().Ok()).Ok();
+            Assert.Equal("hi", moved.ReceiveMessage("server", server.SendMessage("moved", "hi").Ok()).Ok());
         }
 
         [Fact]
@@ -425,7 +451,7 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal(number, bob.Messaging.GetSafetyNumber("alice").Ok());
             carol.Messaging.InitializeSession("bob", forCarol).Ok();
             bob.Messaging.ReceiveMessage("carol", carol.Messaging.SendMessage("bob", "hi").Ok()).Ok();
-            Assert.Equal(["alice", "carol"], bob.Messaging.ListPeers().Order());
+            Assert.Equal(["alice", "carol"], bob.Messaging.ListPeers().OrderBy(name => name));
         }
 
         [Fact]
@@ -445,7 +471,7 @@ namespace Lucinda.Tests.Messaging
 
             // Two records cannot be exchanged.
             TestStorage swapped = alice.Storage.Copy();
-            string[] names = [.. swapped.Records.Keys.Order()];
+            string[] names = [.. swapped.Records.Keys.OrderBy(name => name)];
             (swapped.Records[names[0]], swapped.Records[names[1]]) = (swapped.Records[names[1]], swapped.Records[names[0]]);
             options.StorageKey = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
             options.SessionStorage = swapped;
@@ -576,6 +602,31 @@ namespace Lucinda.Tests.Messaging
             alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
             int first = alice.Messaging.SendMessage("bob", "x").Ok().Length;
             Assert.InRange(first, 2000, 2600);
+        }
+
+        private sealed class BrowserProvider : ICryptoProvider
+        {
+            public string Name => "browser";
+
+            public IAesCbc? GetAesCbc()
+            {
+                return AesCbc.Instance;
+            }
+
+            public IKeyAgreement? GetKeyAgreement(KeyAgreementAlgorithm algorithm)
+            {
+                return algorithm == KeyAgreementAlgorithm.EcdhP384 ? P384.Agreement : null;
+            }
+
+            public IKeyEncapsulation? GetKeyEncapsulation(KeyEncapsulationAlgorithm algorithm)
+            {
+                return BouncyCastleCryptoProvider.Instance.GetKeyEncapsulation(algorithm);
+            }
+
+            public ISignatureScheme? GetSignature(SignatureAlgorithm algorithm)
+            {
+                return algorithm == SignatureAlgorithm.EcdsaP384 ? P384.Signature : BouncyCastleCryptoProvider.Instance.GetSignature(algorithm);
+            }
         }
     }
 }

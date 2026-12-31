@@ -34,6 +34,7 @@ dotnet add package Lucinda.BouncyCastle
 | .NET 10 and later on Windows with ML-KEM and ML-DSA in CNG | Built in | Yes |
 | .NET 10 and later on macOS, iOS, Android, and on older systems | With `Lucinda.BouncyCastle` | Yes |
 | .NET 6 to 9 | With `Lucinda.BouncyCastle` | Yes |
+| Browser (WebAssembly) with .NET 8 and later | With `Lucinda.BouncyCastle` | PBKDF2, HKDF, and AES-CBC with the package |
 | .NET Framework 4.8, .NET Standard 2.1 | No | AES, PBKDF2, HKDF |
 | .NET Standard 2.0 | No | AES-CBC with HMAC, PBKDF2, HKDF |
 
@@ -148,6 +149,18 @@ using SecureMessaging messaging = new(new SecureMessagingOptions
 ```
 
 Messages are the same with every provider.
+
+### In the browser
+
+Blazor WebAssembly and other .NET applications in the browser use the same code with `BouncyCastleCryptoProvider`. A user in the browser can talk to users
+on every other platform. On our test machine starting a session took about a tenth of a second there, and later messages some milliseconds.
+
+- **Storage**: `FileSessionStorage` does not keep anything after a reload. The [browser sample](samples/Lucinda.Samples.Browser) keeps sessions in
+  `localStorage`. Only one tab can use a storage.
+- **Passwords**: PBKDF2 takes several seconds in WebAssembly and blocks the page. The sample uses the PBKDF2 of the browser, which gives the same key
+  in a fraction of a second.
+- **Trust**: the server that delivers the page also delivers the encryption code. It can replace the code at any time, and with it get at the keys.
+  Encryption in the browser protects against everybody else, but not against this server.
 
 ## Groups
 

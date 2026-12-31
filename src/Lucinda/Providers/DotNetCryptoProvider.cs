@@ -5,6 +5,7 @@
 
 #if NET6_0_OR_GREATER
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using System.Security.Cryptography;
 
 namespace Lucinda.Providers
@@ -13,7 +14,7 @@ namespace Lucinda.Providers
     /// Supplies the algorithms that .NET and the operating system implement.
     /// </summary>
     /// <remarks>
-    /// P-384 is available everywhere except in the browser. ML-KEM and ML-DSA need .NET 10 or later together with
+    /// P-384 and AES are available everywhere except in the browser. ML-KEM and ML-DSA need .NET 10 or later together with
     /// OpenSSL 3.5 or later on Linux, or a Windows version whose CNG supports them. Use
     /// <see cref="IsPostQuantumSupported"/> to find out, and the Lucinda.BouncyCastle package where it is missing.
     /// </remarks>
@@ -90,6 +91,12 @@ namespace Lucinda.Providers
             return null;
         }
 
+        /// <inheritdoc/>
+        public IAesCbc? GetAesCbc()
+        {
+            return !OperatingSystem.IsBrowser() ? DotNetAesCbc.Instance : null;
+        }
+
         /// <summary>Encodes and decodes P-384 public keys as uncompressed points.</summary>
         private static class P384Point
         {
@@ -142,6 +149,25 @@ namespace Lucinda.Providers
             }
         }
 
+        private static void ImportPrivateKey(AsymmetricAlgorithm algorithm, byte[] privateKey)
+        {
+            const string Message = "The private key is not a P-384 key.";
+            try
+            {
+                algorithm.ImportPkcs8PrivateKey(privateKey, out _);
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                // The key names a curve that the platform does not know.
+                throw new CryptographicException(Message, ex);
+            }
+
+            if (algorithm.KeySize != P384Point.KeySizeInBits)
+            {
+                throw new CryptographicException(Message);
+            }
+        }
+
         private sealed class NistKeyAgreement : IKeyAgreement
         {
             public int PublicKeySize => P384Point.EncodedSize;
@@ -155,12 +181,7 @@ namespace Lucinda.Providers
             public byte[] DeriveSharedSecret(byte[] privateKey, byte[] publicKey)
             {
                 using ECDiffieHellman local = ECDiffieHellman.Create();
-                local.ImportPkcs8PrivateKey(privateKey, out _);
-                if (local.KeySize != P384Point.KeySizeInBits)
-                {
-                    throw new CryptographicException("The private key is not a P-384 key.");
-                }
-
+                ImportPrivateKey(local, privateKey);
                 using ECDiffieHellman remote = P384Point.Import(publicKey, ECDiffieHellman.Create);
                 using ECDiffieHellmanPublicKey remotePublicKey = remote.PublicKey;
                 return local.DeriveKeyFromHash(remotePublicKey, HashAlgorithmName.SHA384);
@@ -182,12 +203,7 @@ namespace Lucinda.Providers
             public byte[] Sign(byte[] privateKey, byte[] message)
             {
                 using ECDsa ecdsa = ECDsa.Create();
-                ecdsa.ImportPkcs8PrivateKey(privateKey, out _);
-                if (ecdsa.KeySize != P384Point.KeySizeInBits)
-                {
-                    throw new CryptographicException("The private key is not a P-384 key.");
-                }
-
+                ImportPrivateKey(ecdsa, privateKey);
                 return ecdsa.SignData(message, HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
             }
 

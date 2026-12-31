@@ -720,6 +720,11 @@ namespace Lucinda.Tests.Messaging
                 return TestSetup.DefaultProvider.GetSignature(algorithm);
             }
 
+            public IAesCbc? GetAesCbc()
+            {
+                return TestSetup.DefaultProvider.GetAesCbc();
+            }
+
             private sealed class Kem(MaliciousProvider owner, IKeyEncapsulation inner) : IKeyEncapsulation
             {
                 public int EncapsulationKeySize => inner.EncapsulationKeySize;

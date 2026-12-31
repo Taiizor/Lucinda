@@ -9,7 +9,7 @@ using Lucinda.Abstractions;
 namespace Lucinda.Providers
 {
     /// <summary>
-    /// Supplies the public-key algorithms of a <see cref="CipherSuite"/>.
+    /// Supplies the algorithms of a <see cref="CipherSuite"/>.
     /// Lucinda asks the configured provider first and falls back to <see cref="DotNetCryptoProvider"/>
     /// for algorithms that the provider does not supply.
     /// </summary>
@@ -32,6 +32,10 @@ namespace Lucinda.Providers
         /// <param name="algorithm">The algorithm.</param>
         /// <returns>The implementation, or <c>null</c> when it is not available on this platform.</returns>
         ISignatureScheme? GetSignature(SignatureAlgorithm algorithm);
+
+        /// <summary>Gets an implementation of AES-CBC.</summary>
+        /// <returns>The implementation, or <c>null</c> when it is not available on this platform.</returns>
+        IAesCbc? GetAesCbc();
     }
 
     /// <summary>
