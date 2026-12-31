@@ -1,0 +1,3 @@
+RESULT not attacker(groupMessage[]) is true.
+RESULT event(AcceptedInGroup(m_1)) ==> event(SentToGroup(m_1)) is true.
+RESULT not event(AcceptedInGroup(groupMessage[])) is false.

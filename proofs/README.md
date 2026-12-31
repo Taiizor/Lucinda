@@ -19,6 +19,8 @@ proverif -lib primitives.pvl -lib scenarios/group.pvl group.pv
 
 `network` can be replaced by `recorded`, `quantum`, `lattice` or `stolen`. The first line of each file in `scenarios` says what this attacker can do. A run of the handshake takes some minutes.
 
+`check.sh` runs everything and compares the results with the files in `expected`. CI does that whenever something in this directory changes.
+
 ## Results
 
 Queries that start with `not event` only check that the model gets this far. They have to be **false**. All other queries are true, with one exception: in the scenario
@@ -31,4 +33,3 @@ the protocol description lists it.
 - The models do not show that the sender of a message stays hidden.
 - In the handshake every bundle has a one-time pre-key.
 - `devices.pv` and `group.pv` are only checked against one attacker each. For groups this is one outside of the group, not a malicious member.
-- The models do not run in CI yet.

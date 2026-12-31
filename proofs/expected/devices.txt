@@ -1,0 +1,6 @@
+RESULT not attacker(afterRemoval[]) is true.
+RESULT not attacker(contacts[]) is true.
+RESULT event(SentTo(d)) ==> event(Added(d)) is true.
+RESULT event(Accepted(d,a)) ==> event(Linked(d,a)) is true.
+RESULT not event(BobLearned) is false.
+RESULT not event(BobSentAfterwards(d)) is false.
