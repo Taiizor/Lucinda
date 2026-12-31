@@ -48,6 +48,7 @@ namespace Lucinda.Protocol.SenderKeys
     /// <param name="KeyId">A random identifier.</param>
     /// <param name="Generation">The creation time in milliseconds. A later key always has a higher value.</param>
     /// <param name="Replaced">The keys that were used before.</param>
+    /// <param name="HeaderKey">The key that hides the numbers of the messages. It does not change.</param>
     /// <param name="ChainKey">The current chain key.</param>
     /// <param name="Next">The number of the next message.</param>
     /// <param name="SigningPublic">The public signing key.</param>
@@ -58,6 +59,7 @@ namespace Lucinda.Protocol.SenderKeys
         uint KeyId,
         long Generation,
         IReadOnlyList<ReplacedSenderKey> Replaced,
+        byte[] HeaderKey,
         byte[] ChainKey,
         uint Next,
         byte[] SigningPublic,
@@ -77,6 +79,7 @@ namespace Lucinda.Protocol.SenderKeys
                 new WireReader(SecureRandom.GenerateBytes(4)).UInt32(),
                 NextTime(now.ToUnixTimeMilliseconds(), previous?.Generation ?? 0),
                 previous == null ? [] : [new ReplacedSenderKey(previous.KeyId, previous.Next), .. previous.Replaced.Take(ReplacedSenderKey.MaxCount - 1)],
+                SecureRandom.GenerateBytes(Kdf.KeySize),
                 SecureRandom.GenerateBytes(Kdf.KeySize),
                 0,
                 signing.PublicKey,
@@ -103,7 +106,7 @@ namespace Lucinda.Protocol.SenderKeys
         {
             writer.UInt32(KeyId).Int64(Generation);
             ReplacedSenderKey.WriteList(writer, Replaced);
-            writer.Vector(ChainKey).UInt32(Next).Vector(SigningPublic).Vector(SigningPrivate).Bool(IsHybrid).Int64(CreatedAt);
+            writer.Vector(HeaderKey).Vector(ChainKey).UInt32(Next).Vector(SigningPublic).Vector(SigningPrivate).Bool(IsHybrid).Int64(CreatedAt);
         }
 
         public static OwnSenderKey Read(WireReader reader)
@@ -112,6 +115,7 @@ namespace Lucinda.Protocol.SenderKeys
                 reader.UInt32(),
                 reader.Int64(),
                 ReplacedSenderKey.ReadList(reader),
+                reader.Vector(),
                 reader.Vector(),
                 reader.UInt32(),
                 reader.Vector(),
@@ -122,6 +126,7 @@ namespace Lucinda.Protocol.SenderKeys
 
         public void Wipe()
         {
+            CryptoHelpers.SecureClear(HeaderKey);
             CryptoHelpers.SecureClear(ChainKey);
             CryptoHelpers.SecureClear(SigningPrivate);
         }
@@ -131,9 +136,16 @@ namespace Lucinda.Protocol.SenderKeys
     /// <param name="KeyId">The identifier.</param>
     /// <param name="Generation">The creation time, which orders the keys of a member.</param>
     /// <param name="Replaced">The keys that this one replaced.</param>
+    /// <param name="HeaderKey">The key that hides the numbers of the messages.</param>
     /// <param name="SigningPublic">The public signing key.</param>
     /// <param name="IsHybrid">Whether signatures have a post-quantum part.</param>
-    internal sealed record SenderKeyInfo(uint KeyId, long Generation, IReadOnlyList<ReplacedSenderKey> Replaced, byte[] SigningPublic, bool IsHybrid);
+    internal sealed record SenderKeyInfo(
+        uint KeyId,
+        long Generation,
+        IReadOnlyList<ReplacedSenderKey> Replaced,
+        byte[] HeaderKey,
+        byte[] SigningPublic,
+        bool IsHybrid);
 
     /// <summary>
     /// The sender key of another member. The chain moves forward with every message, so a message key is gone after its use.
@@ -217,6 +229,7 @@ namespace Lucinda.Protocol.SenderKeys
             writer.UInt32(Info.KeyId).Int64(Info.Generation);
             ReplacedSenderKey.WriteList(writer, Info.Replaced);
             writer
+                .Vector(Info.HeaderKey)
                 .Vector(Info.SigningPublic)
                 .Bool(Info.IsHybrid)
                 .Vector(_chainKey)
@@ -229,7 +242,7 @@ namespace Lucinda.Protocol.SenderKeys
 
         public static RemoteSenderKey Read(WireReader reader)
         {
-            SenderKeyInfo info = new(reader.UInt32(), reader.Int64(), ReplacedSenderKey.ReadList(reader), reader.Vector(), reader.Bool());
+            SenderKeyInfo info = new(reader.UInt32(), reader.Int64(), ReplacedSenderKey.ReadList(reader), reader.Vector(), reader.Vector(), reader.Bool());
             byte[] chainKey = reader.Vector();
             uint next = reader.UInt32();
             bool isReplaced = reader.Bool();
@@ -246,7 +259,11 @@ namespace Lucinda.Protocol.SenderKeys
         public void WipeExcept(RemoteSenderKey? other)
         {
             HashSet<byte[]> kept = new(ReferenceEqualityComparer.Instance);
-            if (other != null)
+            if (other == null)
+            {
+                CryptoHelpers.SecureClear(Info.HeaderKey);
+            }
+            else
             {
                 kept.Add(other._chainKey);
                 kept.UnionWith(other._skipped.Secrets());

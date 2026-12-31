@@ -12,7 +12,7 @@ namespace Lucinda.Samples.Tests
 {
     public class SampleTests
     {
-        private static readonly string SamplesDirectory = Path.GetFullPath(Metadata("SamplesDirectory").Replace('\\', '/'));
+        public static readonly string SamplesDirectory = Path.GetFullPath(Metadata("SamplesDirectory").Replace('\\', '/'));
 
         /// <summary>The lines that each sample has to print in this order. A line that ends with an asterisk is the start of one.</summary>
         private static readonly Dictionary<string, string[]> Expected = new()
@@ -42,6 +42,15 @@ namespace Lucinda.Samples.Tests
                 "Alice: Question 4",
                 "P384MLKem1024, *",
                 "Same number on both sides: True",
+            ],
+            ["Lucinda.Samples.SealedSender"] =
+            [
+                "The server accepts the message: True",
+                "The server accepts spam: False",
+                "The message contains the name of Alice: False",
+                "alice: Hello Bob, this is Alice",
+                "bob: Hi Alice",
+                "472 bytes, as every short message",
             ],
             ["Lucinda.Samples.SignalProtocol"] =
             [

@@ -60,7 +60,7 @@ namespace Lucinda.Tests.Messaging
             using MessagingUser bob = new(configure: options => options.MaxArchivedSessions = 1);
             alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
             bob.Messaging.InitializeSession("alice", alice.Messaging.CreatePreKeyBundle().Ok()).Ok();
-            for (int i = 0; i < 12; i++)
+            for (int i = 0; i < 70; i++)
             {
                 byte[] fromAlice = alice.Messaging.SendMessage("bob", "a").Ok();
                 byte[] fromBob = bob.Messaging.SendMessage("alice", "b").Ok();
@@ -446,12 +446,25 @@ namespace Lucinda.Tests.Messaging
             using SecureMessaging mallory = new(new SecureMessagingOptions { CryptoProvider = provider });
             using MessagingUser bob = new(provider: providerName);
             mallory.CreateIdentity().Ok();
-            mallory.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
-            bob.Messaging.ReceiveMessage("mallory", mallory.SendMessage("bob", "1").Ok()).Ok();
-            mallory.ReceiveMessage("bob", bob.Messaging.SendMessage("mallory", "2").Ok()).Ok();
             provider.IsMalicious = true;
-            Assert.True(bob.Messaging.ReceiveMessage("mallory", mallory.SendMessage("bob", "3").Ok()).IsFailure);
-            bob.Messaging.SendMessage("mallory", "4").Ok();
+            mallory.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
+
+            // The key arrives in 14 chunks, and shows its fault with the last one.
+            CryptoResult<string> received = default!;
+            int accepted = 0;
+            for (; accepted < 100; accepted++)
+            {
+                received = bob.Messaging.ReceiveMessage("mallory", mallory.SendMessage("bob", "3").Ok());
+                if (received.IsFailure)
+                {
+                    break;
+                }
+
+                bob.Messaging.SendMessage("mallory", "4").Ok();
+            }
+
+            Assert.Equal(13, accepted);
+            bob.Messaging.SendMessage("mallory", "5").Ok();
         }
 
         [Fact]
@@ -469,7 +482,7 @@ namespace Lucinda.Tests.Messaging
             SuiteContext suite = SuiteContext.Create(CipherSuite.P384MLKem1024, TestSetup.DefaultProvider);
             using AsymmetricKeyPair preKey = suite.Agreement.GenerateKeyPair();
             PreKeyRecord record = new(new PublicPreKey(1, preKey.PublicKey, null, []), preKey.PrivateKey, null, 0);
-            RatchetLimits limits = new(1000, 1000, 1000, 0, 0);
+            RatchetLimits limits = new(1000, 1000, 1000, 0);
             static byte[] Key(byte value)
             {
                 return [.. Enumerable.Repeat(value, 32)];
@@ -480,12 +493,12 @@ namespace Lucinda.Tests.Messaging
             TripleRatchet alice = TripleRatchet.CreateInitiator(suite, forAlice, preKey.PublicKey);
             TripleRatchet initial = TripleRatchet.CreateResponder(suite, forBob, record);
             TripleRatchet bob = initial.Clone();
-            Assert.Equal([5], bob.Decrypt(alice.Encrypt([5], limits), limits));
+            Assert.Equal([5], bob.Decrypt(alice.Encrypt([5]), limits));
             initial.WipeExcept(bob);
             Assert.All([forAlice.ClassicalRootKey, forAlice.PostQuantumRootKey, forBob.ClassicalRootKey, forBob.PostQuantumRootKey], key => Assert.Equal(new byte[32], key));
             Assert.Contains(preKey.PrivateKey, value => value != 0);
             Assert.Contains(record.AgreementPrivate, value => value != 0);
-            Assert.Equal([6], bob.Decrypt(alice.Encrypt([6], limits), limits));
+            Assert.Equal([6], bob.Decrypt(alice.Encrypt([6]), limits));
         }
 
         // ---------- Groups ----------

@@ -21,7 +21,7 @@ namespace Lucinda.Tests.Messaging
             using MessagingUser bob = new(suite, provider);
             alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
 
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 35; i++)
             {
                 Assert.Equal($"a{i} 你好 🔐", bob.Messaging.ReceiveMessage("alice", alice.Messaging.SendMessage("bob", $"a{i} 你好 🔐").Ok()).Ok());
                 Assert.Equal($"b{i}", alice.Messaging.ReceiveMessage("bob", bob.Messaging.SendMessage("alice", $"b{i}").Ok()).Ok());
@@ -65,7 +65,7 @@ namespace Lucinda.Tests.Messaging
             using MessagingUser alice = new(provider: TestSetup.Native);
             using MessagingUser bob = new(provider: TestSetup.Managed);
             alice.Connect("alice", bob, "bob");
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 90; i++)
             {
                 Assert.Equal("x", bob.Messaging.ReceiveMessage("alice", alice.Messaging.SendMessage("bob", "x").Ok()).Ok());
                 Assert.Equal("y", alice.Messaging.ReceiveMessage("bob", bob.Messaging.SendMessage("alice", "y").Ok()).Ok());
@@ -521,28 +521,6 @@ namespace Lucinda.Tests.Messaging
         }
 
         [Fact]
-        public void PostQuantumInterval_ControlsTheExchanges()
-        {
-            using MessagingUser alice = new(configure: options => options.PostQuantumRatchetInterval = 10);
-            using MessagingUser bob = new(configure: options => options.PostQuantumRatchetInterval = 10);
-            alice.Connect("alice", bob, "bob");
-            List<int> sizes = [];
-            for (int i = 0; i < 20; i++)
-            {
-                byte[] message = alice.Messaging.SendMessage("bob", "x").Ok();
-                sizes.Add(message.Length);
-                bob.Messaging.ReceiveMessage("alice", message).Ok();
-                message = bob.Messaging.SendMessage("alice", "y").Ok();
-                sizes.Add(message.Length);
-                alice.Messaging.ReceiveMessage("bob", message).Ok();
-            }
-
-            Assert.InRange(alice.Messaging.GetSessionInfo("bob").Ok().PostQuantumExchanges, 2, 4);
-            Assert.True(sizes.Count(size => size < 800) > 25, "Most messages should be small.");
-            Assert.True(sizes.Max() < 2400);
-        }
-
-        [Fact]
         public void Identity_CanBeExportedAndImported()
         {
             using MessagingUser alice = new();
@@ -594,14 +572,33 @@ namespace Lucinda.Tests.Messaging
             Assert.Throws<PlatformNotSupportedException>(() => new EndToEndEncryption());
         }
 
-        [Fact]
-        public void MessageOverhead_IsAsDocumented()
+        /// <summary>
+        /// All messages of a session have the same size, so nobody sees when keys are exchanged. The sizes are in the README.
+        /// </summary>
+        [Theory]
+        [InlineData(CipherSuite.P384MLKem1024, 2333, 472)]
+        [InlineData(CipherSuite.X25519MLKem768, 1772, 408)]
+        [InlineData(CipherSuite.ClassicalP384, 637, 344)]
+        public void MessageSizes_AreConstantAndAsDocumented(CipherSuite suite, int first, int later)
         {
-            using MessagingUser alice = new();
-            using MessagingUser bob = new();
+            string provider = suite == CipherSuite.X25519MLKem768 || OperatingSystem.IsBrowser() ? TestSetup.Managed : TestSetup.DefaultProvider.Name;
+            using MessagingUser alice = new(suite, provider);
+            using MessagingUser bob = new(suite, provider);
             alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
-            int first = alice.Messaging.SendMessage("bob", "x").Ok().Length;
-            Assert.InRange(first, 2000, 2600);
+            byte[] message = alice.Messaging.SendMessage("bob", "x").Ok();
+            Assert.Equal(first, message.Length);
+            bob.Messaging.ReceiveMessage("alice", message).Ok();
+            for (int i = 0; i < 70; i++)
+            {
+                message = bob.Messaging.SendMessage("alice", new string('b', i)).Ok();
+                Assert.Equal(later, message.Length);
+                alice.Messaging.ReceiveMessage("bob", message).Ok();
+                message = alice.Messaging.SendMessage("bob", new string('a', i)).Ok();
+                Assert.Equal(later, message.Length);
+                bob.Messaging.ReceiveMessage("alice", message).Ok();
+            }
+
+            Assert.True(suite == CipherSuite.ClassicalP384 || alice.Messaging.GetSessionInfo("bob").Ok().PostQuantumExchanges >= 2);
         }
 
         private sealed class BrowserProvider : ICryptoProvider

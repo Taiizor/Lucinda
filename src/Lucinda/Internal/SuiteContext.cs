@@ -22,6 +22,7 @@ namespace Lucinda.Internal
             AuthenticatedCipher cipher,
             IKeyAgreement agreement,
             IKeyEncapsulation? kem,
+            int kemChunkSize,
             ISignatureScheme classicalSignature,
             ISignatureScheme? postQuantumSignature)
         {
@@ -30,6 +31,7 @@ namespace Lucinda.Internal
             Cipher = cipher;
             Agreement = agreement;
             Kem = kem;
+            KemChunkSize = kemChunkSize;
             Signer = new HybridSigner(Name, classicalSignature, postQuantumSignature);
             ClassicalSigner = new HybridSigner(Name + "/classical-signature", classicalSignature, null);
         }
@@ -47,6 +49,12 @@ namespace Lucinda.Internal
         /// <summary>Gets the KEM, or <c>null</c> for the classical suite.</summary>
         public IKeyEncapsulation? Kem { get; }
 
+        /// <summary>
+        /// Gets the number of bytes of a KEM key or ciphertext that each message carries. The value fills the last AES block of the
+        /// encrypted header, so a smaller one would not make messages smaller.
+        /// </summary>
+        public int KemChunkSize { get; }
+
         /// <summary>Gets the signer with every signature algorithm of the suite.</summary>
         public HybridSigner Signer { get; }
 
@@ -62,6 +70,7 @@ namespace Lucinda.Internal
                     FindCipher(provider),
                     FindAgreement(provider, KeyAgreementAlgorithm.EcdhP384),
                     FindKem(provider, KeyEncapsulationAlgorithm.MLKem1024),
+                    112,
                     FindSignature(provider, SignatureAlgorithm.EcdsaP384),
                     FindSignature(provider, SignatureAlgorithm.MLDsa87)),
                 CipherSuite.X25519MLKem768 => new SuiteContext(
@@ -69,6 +78,7 @@ namespace Lucinda.Internal
                     FindCipher(provider),
                     FindAgreement(provider, KeyAgreementAlgorithm.X25519),
                     FindKem(provider, KeyEncapsulationAlgorithm.MLKem768),
+                    72,
                     FindSignature(provider, SignatureAlgorithm.Ed25519),
                     FindSignature(provider, SignatureAlgorithm.MLDsa65)),
                 CipherSuite.ClassicalP384 => new SuiteContext(
@@ -76,6 +86,7 @@ namespace Lucinda.Internal
                     FindCipher(provider),
                     FindAgreement(provider, KeyAgreementAlgorithm.EcdhP384),
                     null,
+                    0,
                     FindSignature(provider, SignatureAlgorithm.EcdsaP384),
                     null),
                 _ => throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"Unknown cipher suite: {suite}."),

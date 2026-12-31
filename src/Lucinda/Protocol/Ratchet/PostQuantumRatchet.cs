@@ -11,7 +11,7 @@ using Lucinda.Utilities;
 namespace Lucinda.Protocol.Ratchet
 {
     /// <summary>The header fields of the post-quantum ratchet.</summary>
-    internal readonly record struct PostQuantumHeader(uint Epoch, uint PreviousSent, uint Number, KemMessageKind Kind, byte[] Data);
+    internal readonly record struct PostQuantumHeader(uint Epoch, uint PreviousSent, uint Number, KemMessage Exchange);
 
     /// <summary>
     /// The Sparse Post-Quantum Ratchet (section 5 of the Double Ratchet specification), with the variant of
@@ -75,15 +75,15 @@ namespace Lucinda.Protocol.Ratchet
         }
 
         /// <summary>SCKARatchetSendKey.</summary>
-        public (PostQuantumHeader Header, byte[] MessageKey) NextSend(int interval)
+        public (PostQuantumHeader Header, byte[] MessageKey) NextSend()
         {
-            (KemMessageKind kind, byte[] data, byte[]? epochKey) = _exchange.Send(interval);
+            (KemMessage exchange, byte[]? epochKey) = _exchange.Send();
             if (epochKey != null)
             {
                 Advance(epochKey);
             }
 
-            uint epoch = _exchange.Epoch;
+            uint epoch = _exchange.SendingEpoch;
             if (epoch > _sendingEpoch)
             {
                 // Seal the previous chain. The receiver learns its length from the header.
@@ -94,13 +94,13 @@ namespace Lucinda.Protocol.Ratchet
 
             uint number = _sending[epoch].Next;
             byte[] messageKey = AdvanceChain(_sending, epoch);
-            return (new PostQuantumHeader(epoch, _previousSent, number, kind, data), messageKey);
+            return (new PostQuantumHeader(epoch, _previousSent, number, exchange), messageKey);
         }
 
         /// <summary>SCKARatchetReceiveKey.</summary>
         public byte[] Receive(PostQuantumHeader header, RatchetLimits limits)
         {
-            byte[]? epochKey = _exchange.Receive(header.Epoch, header.Kind, header.Data);
+            byte[]? epochKey = _exchange.Receive(header.Epoch, header.Exchange);
             if (epochKey != null)
             {
                 Advance(epochKey);

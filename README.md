@@ -6,7 +6,7 @@
 End-to-end encryption (E2EE) for .NET with the published Signal protocols and post-quantum cryptography.
 
 - **Conversations**: PQXDH and the Triple Ratchet with encrypted headers. Forward secrecy and post-compromise security, also against
-  quantum computers.
+  quantum computers. The server does not see who sent a message.
 - **Groups**: sender keys with forward secrecy and hybrid signatures.
 - **Files and single messages**: hybrid encryption and signatures with ML-KEM and ML-DSA.
 - **Building blocks**: AES-GCM, AES-CBC with HMAC, RSA, ECDH, ECDSA, PBKDF2, HKDF.
@@ -103,6 +103,32 @@ static void Compare(SecureMessaging alice, string numberThatBobReadsAloud)
 
 When a known peer shows up with another identity, calls fail with `CryptoErrorCode.IdentityChanged` until the application calls
 `AcceptNewIdentity`.
+
+### Hiding the sender
+
+No message shows who sent it, so a server can deliver it without knowing. The recipient finds the sender by trying the keys of the sessions. For the first
+message of an unknown sender, a server that the recipient trusts can certify names in advance:
+
+```csharp
+using Lucinda;
+using Lucinda.Protocol.Handshake;
+using Lucinda.Protocol.SenderKeys;
+
+// On the server, after Alice has signed in. The applications contain the public key of the server.
+static SenderCertificate Certify(PreKeyPublication uploadedByAlice, byte[] privateKeyOfTheServer)
+{
+    return new SenderCertificateIssuer().Issue("alice", uploadedByAlice, privateKeyOfTheServer, TimeSpan.FromDays(1)).Value;
+}
+
+static void Receive(SecureMessaging bob, byte[] message, GroupSession bookClub)
+{
+    // Bob has set SenderCertificateKeys in his options, and Alice has set alice.SenderCertificate.
+    SealedMessage received = bob.ReceiveSealed(message, id => id == bookClub.GroupId ? bookClub : null).Value;
+    Console.WriteLine($"{received.PeerId} sent {received.Data.Length} bytes");
+}
+```
+
+The [sample](samples/Lucinda.Samples.SealedSender) also shows how the server keeps out spam without knowing the senders.
 
 ### Keeping sessions
 
@@ -235,14 +261,17 @@ uses P-384, and why version 2.0 no longer uses P-256.
 
 A message with one character, and the time for a message in each direction with 1 KB each:
 
-| Suite | First message | With key exchange | Without | Round trip |
-|-------|---------------|-------------------|---------|------------|
-| `P384MLKem1024` | 2250 bytes | 1976 bytes | 408 bytes | about 8 ms |
-| `X25519MLKem768` | 1576 bytes | 1528 bytes | 344 bytes | about 1 ms |
-| `ClassicalP384` | 666 bytes | | 392 bytes | about 7 ms |
+| Suite | First message | Later messages | Round trip |
+|-------|---------------|----------------|------------|
+| `P384MLKem1024` | 2333 bytes | 472 bytes | about 8 ms |
+| `X25519MLKem768` | 1772 bytes | 408 bytes | about 1 ms |
+| `ClassicalP384` | 637 bytes | 344 bytes | about 7 ms |
+
+Post-quantum keys travel in small chunks, a new one every 28 round trips (33 with `X25519MLKem768`). All later messages have the same size, so nobody sees
+when keys are exchanged.
 
 The times are medians on one shared virtual server with .NET 11 and OpenSSL 3.5. Measure on your own hardware with
-`dotnet run -c Release --project benchmarks/Lucinda.Benchmarks`. `PostQuantumRatchetInterval` makes key exchanges less frequent.
+`dotnet run -c Release --project benchmarks/Lucinda.Benchmarks`.
 
 ## Building blocks
 
@@ -305,7 +334,7 @@ static string Read(SecureMessaging messaging, byte[] message)
 
 ## What Lucinda does not do
 
-- It does not hide who talks to whom. The server sees senders, recipients, times and approximate sizes.
+- It hides the sender, but not the recipient, the time, the approximate size and the network addresses.
 - It does not synchronize several devices of one user. Treat every device as a peer of its own.
 - It does not exchange messages with the Signal app.
 - It does not limit how often somebody starts a session. Your server should, because each start costs the recipient some milliseconds.

@@ -1,0 +1,181 @@
+// <copyright file="SenderCertificate.cs" company="Lucinda">
+// Copyright (c) Lucinda. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+
+#if NET6_0_OR_GREATER
+using Lucinda.Abstractions;
+using Lucinda.Internal;
+using Lucinda.Protocol.Handshake;
+using Lucinda.Providers;
+using Lucinda.Utilities;
+
+namespace Lucinda
+{
+    /// <summary>
+    /// The statement of a server that an identity belongs to a user. A user attaches it to first messages, see
+    /// <see cref="SecureMessaging.SenderCertificate"/>. The recipient then learns the name of an unknown sender, although the server that
+    /// transports the message does not.
+    /// </summary>
+    public sealed class SenderCertificate
+    {
+        private const byte CertificateType = 5;
+        private const string SignaturePurpose = "sender-certificate";
+        private const int MaxSignatureSize = 8192;
+        private readonly CipherSuite _suite;
+        private readonly byte[] _signature;
+
+        private SenderCertificate(CipherSuite suite, string userId, byte[] identityDigest, long expiresAt, byte[] signature)
+        {
+            _suite = suite;
+            UserId = userId;
+            IdentityDigest = identityDigest;
+            ExpiresAt = DateTimeOffset.FromUnixTimeSeconds(expiresAt);
+            _signature = signature;
+        }
+
+        /// <summary>Gets the name of the user.</summary>
+        public string UserId { get; }
+
+        /// <summary>Gets the time after which recipients reject the certificate.</summary>
+        public DateTimeOffset ExpiresAt { get; }
+
+        internal byte[] IdentityDigest { get; }
+
+        /// <summary>Serializes the certificate.</summary>
+        /// <returns>The serialized certificate.</returns>
+        public byte[] ToBytes()
+        {
+            using WireWriter writer = new();
+            return writer.Raw(SignedPart(_suite, UserId, IdentityDigest, ExpiresAt.ToUnixTimeSeconds())).Vector(_signature).ToArray();
+        }
+
+        /// <summary>Reads a serialized certificate. Recipients verify the signature later, when they get a message with it.</summary>
+        /// <param name="data">The serialized certificate.</param>
+        /// <returns>The certificate, or a failure when the data is malformed.</returns>
+        public static CryptoResult<SenderCertificate> FromBytes(byte[] data)
+        {
+            return data == null
+                ? CryptoResult<SenderCertificate>.Failure("Data cannot be null.", CryptoErrorCode.InvalidArgument)
+                : Guarded.Run("Reading the sender certificate", () => Read(data));
+        }
+
+        internal static SenderCertificate Create(
+            SuiteContext suite,
+            string userId,
+            PublicIdentity identity,
+            DateTimeOffset expiresAt,
+            byte[] privateKey)
+        {
+            long expires = expiresAt.ToUnixTimeSeconds();
+            byte[] signature = suite.Signer.Sign(privateKey, SignaturePurpose, SignedPart(suite.Id, userId, identity.Digest, expires));
+            return new SenderCertificate(suite.Id, userId, identity.Digest, expires, signature);
+        }
+
+        internal static SenderCertificate Read(byte[] data)
+        {
+            WireReader reader = new(data);
+            CipherSuite suite = SuiteContext.ReadSuite(reader);
+            if (reader.Byte() != CertificateType)
+            {
+                throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The data is not a sender certificate.");
+            }
+
+            string userId = Guarded.RequireName(reader.Text(), nameof(userId));
+            byte[] identityDigest = reader.Raw(PublicIdentity.DigestSize);
+            long expiresAt = reader.Int64();
+            if (expiresAt < 0 || expiresAt > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+            {
+                throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The certificate has an invalid time.");
+            }
+
+            SenderCertificate certificate = new(suite, userId, identityDigest, expiresAt, reader.Vector(MaxSignatureSize));
+            reader.End();
+            return certificate;
+        }
+
+        /// <summary>Tells whether one of the servers has certified the identity, and the certificate is still valid.</summary>
+        internal bool Certifies(SuiteContext suite, PublicIdentity identity, IEnumerable<byte[]> trustedKeys, DateTimeOffset now)
+        {
+            return _suite == suite.Id
+                && now < ExpiresAt
+                && CryptoHelpers.ConstantTimeEquals(IdentityDigest, identity.Digest)
+                && trustedKeys.Any(key => suite.Signer.Verify(
+                    key, SignaturePurpose, SignedPart(_suite, UserId, IdentityDigest, ExpiresAt.ToUnixTimeSeconds()), _signature));
+        }
+
+        private static byte[] SignedPart(CipherSuite suite, string userId, byte[] identityDigest, long expiresAt)
+        {
+            using WireWriter writer = new();
+            return writer
+                .Byte(SuiteContext.FormatVersion)
+                .UInt16((ushort)suite)
+                .Byte(CertificateType)
+                .Text(userId)
+                .Raw(identityDigest)
+                .Int64(expiresAt)
+                .ToArray();
+        }
+    }
+
+    /// <summary>
+    /// Creates sender certificates. This belongs on the server that knows which user is signed in.
+    /// </summary>
+    public sealed class SenderCertificateIssuer
+    {
+        private static readonly TimeSpan MaxLifetime = TimeSpan.FromDays(366);
+        private readonly SuiteContext _suite;
+
+        /// <summary>Initializes a new instance of the <see cref="SenderCertificateIssuer"/> class.</summary>
+        /// <param name="suite">The cipher suite of the users.</param>
+        /// <param name="provider">A provider for algorithms that .NET does not have on this platform.</param>
+        /// <exception cref="PlatformNotSupportedException">An algorithm of the cipher suite is not available.</exception>
+        public SenderCertificateIssuer(CipherSuite suite = CipherSuite.P384MLKem1024, ICryptoProvider? provider = null)
+        {
+            try
+            {
+                _suite = SuiteContext.Create(suite, provider);
+            }
+            catch (ProtocolException ex)
+            {
+                throw new PlatformNotSupportedException(ex.Message);
+            }
+        }
+
+        /// <summary>Gets or sets the clock, so that tests can control it.</summary>
+        internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+
+        /// <summary>
+        /// Creates the signing key of the server. The applications of the users need the public key, see
+        /// <see cref="SecureMessagingOptions.SenderCertificateKeys"/>.
+        /// </summary>
+        /// <returns>The key pair.</returns>
+        public CryptoResult<AsymmetricKeyPair> GenerateKeyPair()
+        {
+            return Guarded.Run("Creating the signing key", _suite.Signer.GenerateKeyPair);
+        }
+
+        /// <summary>Certifies the identity of a user.</summary>
+        /// <param name="userId">The name of the user, which the server has checked.</param>
+        /// <param name="publication">The pre-keys that this user has uploaded. They contain the identity.</param>
+        /// <param name="privateKey">The private signing key of the server.</param>
+        /// <param name="lifetime">How long the certificate is valid. A short time limits what a stolen device can do. A day is a good choice.</param>
+        /// <returns>The certificate for the user.</returns>
+        public CryptoResult<SenderCertificate> Issue(string userId, PreKeyPublication publication, byte[] privateKey, TimeSpan lifetime)
+        {
+            return Guarded.Run("Creating the sender certificate", () =>
+            {
+                Guarded.RequireName(userId, nameof(userId));
+                if (publication == null || privateKey == null || publication.Suite != _suite.Id)
+                {
+                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "A publication of the same cipher suite and a private key are required.");
+                }
+
+                return lifetime > TimeSpan.Zero && lifetime <= MaxLifetime
+                    ? SenderCertificate.Create(_suite, userId, publication.GetIdentity(_suite), Clock() + lifetime, privateKey)
+                    : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The lifetime must be between 0 and 366 days.");
+            });
+        }
+    }
+}
+#endif

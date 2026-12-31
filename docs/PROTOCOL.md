@@ -22,7 +22,7 @@ Every structure starts with `header = 02 || u16(suite)`. A structure of another 
 | `X25519MLKem768` | `0002` | `X25519+ML-KEM-768+ML-DSA-65` | X25519 | ML-KEM-768 | Ed25519, ML-DSA-65 |
 | `ClassicalP384` | `8001` | `P384` | ECDH P-384 | none | ECDSA P-384 with SHA-384 |
 
-P-384 public keys are uncompressed points (97 bytes). `DH` with P-384 returns the SHA-384 hash of the x-coordinate, because .NET 6 and 7 cannot return the
+P-384 public keys are compressed points (SEC 1, 49 bytes). `DH` with P-384 returns the SHA-384 hash of the x-coordinate, because .NET 6 and 7 cannot return the
 coordinate itself. An all-zero result is rejected.
 
 ### Authenticated encryption
@@ -69,9 +69,16 @@ when there is none.
 ```
 DH1 = DH(IK_A, SPK_B)   DH2 = DH(EK_A, IK_B)   DH3 = DH(EK_A, SPK_B)   DH4 = DH(EK_A, OPK_B), if there is one
 
+open part = i64(id of SPK_B) || i64(id of OPK_B or 0) || EK_A || KEM ciphertext
+
+seal key = HKDF(FF * 32 || DH2 || DH3 || [DH4] || [SS], 00 * 64,
+                text(label("sealed-identity-key")) || H(open part) || digest B, 32)
+sealed identity = Enc(seal key, label("sealed-identity"),
+                      IK_A || H(signing key of A) || opt(sender certificate) || zeros up to a multiple of 160 bytes, open part)
+
 AD = H(text(label("associated-data")) || vec(digest A) || vec(digest B)
        || i64(id of SPK_B) || vec(SPK_B) || i64(id of OPK_B or 0) || opt(OPK_B) || opt(KEM key)
-       || vec(EK_A) || opt(KEM ciphertext))
+       || vec(EK_A) || opt(KEM ciphertext) || vec(sealed identity))
 
 RK_ec || RK_pq || HK_A || NHK_B = HKDF(FF * 32 || DH1 || DH2 || DH3 || [DH4] || [SS], 00 * 64,
                                        text(label("handshake")) || AD, 128)
@@ -79,16 +86,30 @@ RK_ec || RK_pq || HK_A || NHK_B = HKDF(FF * 32 || DH1 || DH2 || DH3 || [DH4] || 
 
 PQXDH sets `AD = IK_A || IK_B`, plus the KEM key where necessary. Hashing the transcript covers this and all other public values.
 
+**Difference:** in PQXDH Alice sends her identity key in the clear. Here only Bob can read it. Everything that the seal key depends on is available to him before he
+knows who Alice is. The key contains the KEM secret, so the identity also stays hidden from an attacker who gets a quantum computer later.
+
 Alice puts this in front of all her messages until Bob answers:
 
 ```
-i64(id of SPK_B) || i64(id of OPK_B or 0) || IK_A || H(signing key of A) || EK_A || KEM ciphertext
+handshake = open part || vec(sealed identity)
 ```
 
 Bob stores nothing and deletes no key until the first message has been decrypted. Then he deletes the one-time pre-key. A handshake without one is remembered until
 the signed pre-key is deleted, so it cannot be replayed even after the session was deleted. An unknown or used pre-key is an error.
 
 Bob trusts the first identity that uses a name. Another identity under the same name is rejected until the application accepts it.
+
+### Sender certificates
+
+A server can state that an identity belongs to a user. The certificate only travels inside the sealed identity.
+
+```
+certificate = header || 05 || text(user) || identity digest || i64(end of validity in seconds) || vec(signature)
+```
+
+The signature has the purpose `sender-certificate` and covers everything before it. Bob uses the name when the signature is from a server that he trusts, the
+digest is the one of `IK_A`, and the certificate is still valid. A name that Bob uses for the identity already goes first.
 
 ## Triple Ratchet
 
@@ -117,36 +138,55 @@ epoch:   RK || CK(A to B) || CK(B to A) = HKDF(epoch key, RK, label("post-quantu
 message: CK || message key = HKDF(CK, empty, text(label("post-quantum-chain")) || u32(n), 64)
 ```
 
-**Difference:** Signal gets the epoch keys from ML-KEM Braid, which encapsulates in two steps so that keys can be sent in small chunks. The ML-KEM functions of .NET
-and OpenSSL do not offer that. Lucinda uses the same alternating roles with whole keys:
+**Difference:** Signal gets the epoch keys from ML-KEM Braid, which splits the encapsulation into two steps, so that the key and the first part of the ciphertext can
+be under way at the same time. The ML-KEM functions of .NET and OpenSSL do not offer that. Lucinda uses the same alternating roles and also sends small chunks,
+but one value after the other:
 
-1. In odd epochs Alice sends an encapsulation key, in even ones Bob does. It is part of every message until the answer arrives.
-2. The other side encapsulates once and adds the ciphertext to every message until it is confirmed. These messages already use the new epoch.
-3. The first side decapsulates and answers in the new epoch, which confirms it. Then the roles change.
+1. In odd epochs Alice provides an encapsulation key, in even ones Bob does. Each message in the epoch before contains one chunk of it.
+2. When enough chunks have arrived, the other side encapsulates. It has the new epoch key now, but goes on sending in the old epoch. Each message contains one chunk of
+   the ciphertext.
+3. When enough chunks of it have arrived, the first side decapsulates and sends in the new epoch. This shows the other side that it can do the same. Then the
+   roles change.
 
 ```
 epoch key = HKDF(KEM secret, empty, text(label("post-quantum-epoch")) || u32(epoch) || H(KEM key) || H(ciphertext), 32)
 ```
 
-The exchange has no authentication of its own. It is part of the encrypted header, and a state change is only kept when the whole message is authentic. The cost
-is up to 1.6 KB per message instead of a few dozen bytes; the gain is that an exchange needs 1.5 round trips, independent of the number of messages.
+A chunk has 112 bytes with ML-KEM-1024 and 72 bytes with ML-KEM-768. An exchange takes 14 + 14 or 17 + 16 messages of the two sides, whatever gets lost in between
+only adds to it. The chunks come from a systematic Reed-Solomon code over GF(2^16) with the polynomial x^16 + x^12 + x^3 + x + 1, as the ML-KEM Braid
+specification recommends: the big-endian two-byte symbols at the same place in the chunks are the values of one polynomial at the numbers of the chunks. The first chunks
+are the value itself, filled up with zeros.
+
+The exchange has no authentication of its own. It is part of the encrypted header, and a state change is only kept when the whole message is authentic. An
+encapsulation key is checked when its last chunk arrives.
 
 ### Messages
 
 ```
-elliptic part    = DH ratchet key || u32(PN) || u32(N)
-post-quantum part = u32(epoch) || u32(PN) || u32(N) || u8(kind) || KEM key or ciphertext      (not in the classical suite)
-encrypted header = Enc(HK, label("header"), elliptic part || post-quantum part, AD)
-content          = u8(kind of content) || i64(send time) || vec(data) || zeros up to a multiple of 160 bytes
-body             = Enc(message key, label("message"), content, AD || encrypted header)
+elliptic part     = DH ratchet key || u32(PN) || u32(N)
+post-quantum part = u32(epoch) || u32(PN) || u32(N) || u8(kind) || u16(number of the chunk) || chunk      (not in the classical suite)
+encrypted header  = Enc(HK, label("header"), elliptic part || post-quantum part, AD)
+content           = u8(kind of content) || i64(send time) || vec(data) || zeros up to a multiple of 160 bytes
+body              = Enc(message key, label("message"), content, AD || encrypted header)
 
 message = header || 01 || handshake || vec(encrypted header) || body        until the peer answers
 message = header || 02 || vec(encrypted header) || body                     afterwards
 ```
 
+The kind of a chunk is `00` for none, `01` for a key and `02` for a ciphertext. A message without one contains zeros instead, so all messages of a session have the same
+size, apart from the steps of the content. Nobody sees when keys are exchanged.
+
 The kind of content is `01` for data of the application and `02` for a sender key.
 
 The send time is in milliseconds, and later than that of every earlier message to the same peer.
+
+### Finding the sender
+
+A message does not name its sender. A recipient who does not learn it from the transport tries the header keys of all sessions. This costs some microseconds per
+session. The sender of a first message is in the sealed identity.
+
+The messages that Alice sends before Bob answers repeat the handshake, so an observer sees that they belong together. The server also learns which
+pre-keys a message refers to. It should therefore hand out bundles without asking who wants them.
 
 ### Several sessions
 
@@ -157,8 +197,8 @@ then corrects it and starts again without the old state, the peer may use the ol
 
 ### Receiving
 
-A receiver works on a copy of the state and keeps it only when everything is authentic. An encapsulation key is checked before the message is accepted. An encrypted header can only have a few
-sizes, and any other size is rejected before keys are tried. Up to 1000 messages may be missing in a row. Their keys are kept for 30 days, and at most 2000 per ratchet.
+A receiver works on a copy of the state and keeps it only when everything is authentic. All encrypted headers have the same size, and any other
+size is rejected before keys are tried. Up to 1000 messages may be missing in a row. Their keys are kept for 30 days, and at most 2000 per ratchet.
 
 ## Groups
 
@@ -167,13 +207,19 @@ Each member has a chain key and a signing key pair for each sender key.
 ```
 sender key = header || 04 || text(group) || text(sender) || u32(key ID) || i64(generation)
              || u8(number of replaced keys) || (u32(key ID) || u32(messages)) for each
-             || u32(N) || vec(chain key) || u8(1 for hybrid signatures) || vec(public signing key)
-prefix     = header || 03 || text(group) || text(sender) || u32(key ID) || u32(N)
-message    = prefix || vec(Enc(message key, label("group-message"), content, prefix)) || signature
+             || u32(N) || vec(header key) || vec(chain key) || u8(1 for hybrid signatures) || vec(public signing key)
+
+encrypted header = Enc(header key, label("group-header"), u32(N), empty)
+signed data      = text(group) || text(sender) || u32(key ID) || u32(N) || content
+body             = Enc(message key, label("group-message"), signature || content, encrypted header)
+message          = header || 03 || encrypted header || body
 ```
 
-The chain works like the sending chain of the elliptic ratchet. The signature with the purpose `group-message` covers everything before it. Without hybrid signatures the suite
+The chain works like the sending chain of the elliptic ratchet. The signature with the purpose `group-message` covers the signed data. Without hybrid signatures the suite
 name in the signed message is `<suite name>/classical-signature`.
+
+A message names neither its group nor its sender. A receiver tries the header keys of all members. The signature is encrypted, because the public key of the signer can be
+computed from an ECDSA signature, which would link the messages of a member. The header key stays the same as long as the sender key.
 
 A receiver verifies the signature, moves its chain forward and deletes used keys. Sender keys are only accepted from members, which the application adds and removes.
 
@@ -201,13 +247,15 @@ With type 33 the plaintext is `signature || data`. The signature with the purpos
 |----------|--------------------|------------------|
 | Confidentiality of recorded messages | Yes | Yes |
 | Forward secrecy | Per message | Per message |
-| Recovery after a compromise | One round trip | At most two post-quantum exchanges |
+| Recovery after a compromise | One round trip | At most two post-quantum exchanges (56 round trips, or 66 with ML-KEM-768) |
+| The transport does not learn the sender | Yes | Yes |
 | Bob is authenticated to Alice (signatures) | Yes | Yes |
 | Alice is authenticated to Bob (DH1) | Yes | **No**, as in PQXDH |
 | Sender of a group message | Yes | Yes, with hybrid signatures |
 
 - An attacker with a quantum computer who is active during the handshake could pretend to be Alice. A signature would prevent this, but would take away the deniability of conversations.
-- An encrypted header has another size when it carries a KEM key or a ciphertext. An observer sees when exchanges happen.
+- The transport still sees the recipient, the time and the size of a message, and the network address of the sender. An anonymous sender can also send a lot of messages. A server can demand a
+  token that the recipient gives to its contacts in an encrypted message, and store only the hash of the token.
 - Whoever has an old copy of the storage and of the storage key can read what the keys in it could read.
 - In the browser P-384 and AES come from BouncyCastle, because .NET has none there. BouncyCastle does not promise that their running time is independent of
   the keys. Lucinda uses a multiplication with a fixed sequence of steps for ECDH, but the arithmetic below it and the tables of AES may still leak through

@@ -49,6 +49,11 @@ namespace Lucinda.Protocol.Handshake
             _highestOneTimeId = _oneTimePreKeys.Select(key => key.Id).DefaultIfEmpty().Max();
         }
 
+        internal PublicIdentity GetIdentity(SuiteContext suite)
+        {
+            return PublicIdentity.FromKeys(suite, _agreementKey, _signingKey);
+        }
+
         /// <summary>Gets the cipher suite of all keys.</summary>
         public CipherSuite Suite { get; }
 

@@ -50,9 +50,9 @@ namespace Lucinda.Tests.Providers
         {
             byte[] privateKey = PrivateKey("3cc3122a68f0d95027ad38c067916ba0eb8c38894d22e1b15618b6818a661774ad463b205da88cf699ab4d43c9cf98a1");
             byte[] publicKey = Hex(
-                "04" +
-                "a7c76b970c3b5fe8b05d2838ae04ab47697b9eaf52e764592efda27fe7513272734466b400091adbf2d68c58e0c50066" +
-                "ac68f19f2e1cb879aed43a9969b91a0839c4c38a49749b661efedf243451915ed0905a32b060992b468c64766fc8437a");
+                // The other coordinate ends with an even byte (7a).
+                "02" +
+                "a7c76b970c3b5fe8b05d2838ae04ab47697b9eaf52e764592efda27fe7513272734466b400091adbf2d68c58e0c50066");
             byte[] secret = Hex("5f9d29dc5e31a163060356213669c8ce132e22f57c9a04f40ba7fcead493b457e5621e766c40a2e3d4d6a04b25e533f1");
             Assert.Equal(SHA384.HashData(secret), Agreement(implementation).DeriveSharedSecret(privateKey, publicKey));
         }
@@ -63,9 +63,9 @@ namespace Lucinda.Tests.Providers
         public void Ecdsa_MatchesTheRfc(string implementation)
         {
             byte[] publicKey = Hex(
-                "04" +
-                "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13" +
-                "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720");
+                // The other coordinate ends with an even byte (20).
+                "02" +
+                "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13");
             byte[] signature = Hex(
                 "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46" +
                 "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8");
@@ -115,11 +115,14 @@ namespace Lucinda.Tests.Providers
             IKeyAgreement ecdh = Agreement(implementation);
             ISignatureScheme ecdsa = Signature(implementation);
             using AsymmetricKeyPair pair = ecdh.GenerateKeyPair();
-            byte[] offCurve = [.. pair.PublicKey];
-            offCurve[^1] ^= 1;
-            byte[] outOfRange = [0x04, .. Enumerable.Repeat((byte)0xFF, 96)];
-            byte[] compressed = [(byte)(2 + (pair.PublicKey[^1] & 1)), .. pair.PublicKey[1..49]];
-            foreach (byte[] publicKey in new[] { offCurve, outOfRange, compressed, new byte[97], new byte[1], [] })
+
+            // No point has x = 1. The prime stands for x = 0, which has one, but only the smallest encoding is valid.
+            byte[] offCurve = [0x02, .. new byte[47], 1];
+            byte[] notReduced = Hex("02FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF");
+            byte[] outOfRange = [0x02, .. Enumerable.Repeat((byte)0xFF, 48)];
+            byte[] wrongType = [0x04, .. pair.PublicKey[1..]];
+            byte[] uncompressed = [0x04, .. pair.PublicKey[1..], .. new byte[48]];
+            foreach (byte[] publicKey in new[] { offCurve, notReduced, outOfRange, wrongType, uncompressed, new byte[49], new byte[1], [] })
             {
                 Assert.ThrowsAny<CryptographicException>(() => ecdh.DeriveSharedSecret(pair.PrivateKey, publicKey));
                 Assert.ThrowsAny<CryptographicException>(() => ecdsa.Verify(publicKey, [1], new byte[ecdsa.SignatureSize]));

@@ -9,30 +9,39 @@ using Lucinda.Internal;
 
 namespace Lucinda.Protocol.Ratchet
 {
-    /// <summary>What a post-quantum key exchange message contains.</summary>
+    /// <summary>What the chunk in a header belongs to.</summary>
     internal enum KemMessageKind : byte
     {
-        /// <summary>No key material.</summary>
+        /// <summary>Nothing. The chunk is only there so that all headers have the same size.</summary>
         None = 0,
 
-        /// <summary>An encapsulation key for the next epoch.</summary>
+        /// <summary>The encapsulation key for the epoch after the one of the message.</summary>
         EncapsulationKey = 1,
 
-        /// <summary>A ciphertext that completes the epoch of the message.</summary>
+        /// <summary>The ciphertext for the epoch after the one of the message.</summary>
         Ciphertext = 2,
     }
+
+    /// <summary>The part of a header that carries the post-quantum key exchange.</summary>
+    /// <param name="Kind">What the chunk belongs to.</param>
+    /// <param name="Number">The number of the chunk.</param>
+    /// <param name="Chunk">The chunk, see <see cref="ErasureCode"/>.</param>
+    internal readonly record struct KemMessage(KemMessageKind Kind, ushort Number, byte[] Chunk);
 
     /// <summary>
     /// A Sparse Continuous Key Agreement (section 5.1 of the Double Ratchet specification) on top of an ordinary KEM.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Signal uses the ML-KEM Braid protocol here, which splits encapsulation into two steps to send keys in small
-    /// chunks. The ML-KEM APIs of .NET do not offer that. This class sends whole keys and ciphertexts instead, with the
-    /// same roles: the parties take turns, one sends an encapsulation key, the other answers with a ciphertext.
+    /// The parties take turns. One of them sends an encapsulation key in chunks, one per message. When enough of them have arrived, the
+    /// other one answers with a ciphertext in chunks. Signal uses the ML-KEM Braid protocol here, which splits the encapsulation into two
+    /// steps, so that both can be under way at the same time. The ML-KEM functions of .NET do not offer that.
     /// </para>
     /// <para>
-    /// Everything is repeated in each message until the other side confirms it, so lost messages do no harm.
+    /// The side that encapsulates has the key of the new epoch first. It goes on sending in the old epoch until the other side has
+    /// used the new one, which shows that the ciphertext has arrived. Every chunk is different, so it does not matter which messages get lost.
+    /// </para>
+    /// <para>
     /// The exchange has no authentication of its own. Its messages travel in the encrypted header, and the state is
     /// only kept when the whole message is authentic.
     /// </para>
@@ -45,8 +54,11 @@ namespace Lucinda.Protocol.Ratchet
         private byte[]? _ownPublic;
         private byte[]? _peerKey;
         private byte[]? _ciphertext;
-        private bool _confirmed;
-        private uint _messagesInEpoch;
+        private bool _confirmed = true;
+        private ushort _nextChunk;
+
+        // Immutable, because clones share it.
+        private IReadOnlyList<(ushort Number, byte[] Data)> _received = [];
 
         public KemExchange(SuiteContext suite, bool isInitiator)
         {
@@ -63,16 +75,18 @@ namespace Lucinda.Protocol.Ratchet
             _peerKey = source._peerKey;
             _ciphertext = source._ciphertext;
             _confirmed = source._confirmed;
-            _messagesInEpoch = source._messagesInEpoch;
+            _nextChunk = source._nextChunk;
+            _received = source._received;
             Epoch = source.Epoch;
         }
 
-        /// <summary>
-        /// Gets the latest epoch whose key both sides have after they processed the messages so far.
-        /// </summary>
+        /// <summary>Gets the latest epoch whose key this side has.</summary>
         public uint Epoch { get; private set; }
 
-        /// <summary>The initiator provides the encapsulation key in odd epochs, the responder in even ones.</summary>
+        /// <summary>Gets the latest epoch whose key both sides have for certain. Messages are sent in it.</summary>
+        public uint SendingEpoch => _confirmed ? Epoch : Epoch - 1;
+
+        /// <summary>The initiator provides the encapsulation key of odd epochs, the responder that of even ones.</summary>
         private bool ProvidesNextKey => _isInitiator == (Epoch % 2 == 0);
 
         public KemExchange Clone()
@@ -81,9 +95,9 @@ namespace Lucinda.Protocol.Ratchet
         }
 
         /// <summary>
-        /// SCKASend: returns the message to attach, and the key of a new epoch when this message completes one.
+        /// SCKASend: returns the message to attach, and the key of a new epoch when this message starts one.
         /// </summary>
-        public (KemMessageKind Kind, byte[] Data, byte[]? NewEpochKey) Send(int interval)
+        public (KemMessage Message, byte[]? NewEpochKey) Send()
         {
             byte[]? epochKey = null;
             if (_peerKey != null)
@@ -92,16 +106,15 @@ namespace Lucinda.Protocol.Ratchet
                 epochKey = DeriveEpochKey(secret, Epoch + 1, _peerKey, ciphertext);
                 _ciphertext = ciphertext;
                 _peerKey = null;
-                CompleteEpoch(confirmed: false);
+                StartEpoch(confirmed: false);
             }
 
-            _messagesInEpoch++;
             if (_ciphertext != null)
             {
-                return (KemMessageKind.Ciphertext, _ciphertext, epochKey);
+                return (NextChunk(KemMessageKind.Ciphertext, _ciphertext), epochKey);
             }
 
-            if (_confirmed && ProvidesNextKey && _messagesInEpoch > (uint)interval)
+            if (ProvidesNextKey)
             {
                 if (_ownPrivate == null)
                 {
@@ -110,50 +123,62 @@ namespace Lucinda.Protocol.Ratchet
                     _ownPublic = pair.PublicKey;
                 }
 
-                return (KemMessageKind.EncapsulationKey, _ownPublic!, null);
+                return (NextChunk(KemMessageKind.EncapsulationKey, _ownPublic!), null);
             }
 
-            return (KemMessageKind.None, [], null);
+            return (new KemMessage(KemMessageKind.None, 0, new byte[_suite.KemChunkSize]), null);
         }
 
         /// <summary>
         /// SCKAReceive: processes a message that was sent in <paramref name="epoch"/>, and returns the key of a new epoch
         /// when it completes one.
         /// </summary>
-        public byte[]? Receive(uint epoch, KemMessageKind kind, byte[] data)
+        public byte[]? Receive(uint epoch, KemMessage message)
         {
-            byte[]? epochKey = null;
-            if (kind == KemMessageKind.Ciphertext && epoch == Epoch + 1 && _ownPrivate != null)
-            {
-                byte[] secret = _suite.Kem!.Decapsulate(_ownPrivate, data);
-                epochKey = DeriveEpochKey(secret, epoch, _ownPublic!, data);
-                _ownPrivate = null;
-                _ownPublic = null;
-                CompleteEpoch(confirmed: true);
-            }
-
             if (epoch > Epoch)
             {
                 throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The message belongs to an unknown post-quantum epoch.");
             }
 
-            if (epoch == Epoch)
+            if (epoch < Epoch)
             {
-                // The other side sends in this epoch, so it has the key and needs no more ciphertexts.
+                return null;
+            }
+
+            // The other side sends in this epoch, so it has the key and needs no more chunks of the ciphertext.
+            if (!_confirmed)
+            {
                 _confirmed = true;
                 _ciphertext = null;
-                _messagesInEpoch++;
+                _nextChunk = 0;
+            }
 
-                if (kind == KemMessageKind.EncapsulationKey && !ProvidesNextKey && _peerKey == null)
+            if (message.Kind == KemMessageKind.EncapsulationKey && !ProvidesNextKey && _peerKey == null)
+            {
+                byte[]? key = Collect(message, _suite.Kem!.EncapsulationKeySize);
+                if (key != null)
                 {
-                    // An invalid key has to be rejected together with its message. Later it would make sending fail.
-                    _suite.Kem!.Encapsulate(data, out _, out byte[] unused);
+                    // An invalid key has to be rejected together with its last chunk. Later it would make sending fail.
+                    _suite.Kem.Encapsulate(key, out _, out byte[] unused);
                     Utilities.CryptoHelpers.SecureClear(unused);
-                    _peerKey = data;
+                    _peerKey = key;
+                }
+            }
+            else if (message.Kind == KemMessageKind.Ciphertext && _ownPrivate != null)
+            {
+                byte[]? ciphertext = Collect(message, _suite.Kem!.CiphertextSize);
+                if (ciphertext != null)
+                {
+                    byte[] secret = _suite.Kem.Decapsulate(_ownPrivate, ciphertext);
+                    byte[] epochKey = DeriveEpochKey(secret, Epoch + 1, _ownPublic!, ciphertext);
+                    _ownPrivate = null;
+                    _ownPublic = null;
+                    StartEpoch(confirmed: true);
+                    return epochKey;
                 }
             }
 
-            return epochKey;
+            return null;
         }
 
         public IEnumerable<byte[]?> Secrets()
@@ -171,12 +196,17 @@ namespace Lucinda.Protocol.Ratchet
                 .Optional(_peerKey)
                 .Optional(_ciphertext)
                 .Bool(_confirmed)
-                .UInt32(_messagesInEpoch);
+                .UInt16(_nextChunk)
+                .UInt32((uint)_received.Count);
+            foreach ((ushort number, byte[] data) in _received)
+            {
+                writer.UInt16(number).Raw(data);
+            }
         }
 
         public static KemExchange Read(SuiteContext suite, WireReader reader)
         {
-            return new KemExchange(suite, reader.Bool())
+            KemExchange exchange = new(suite, reader.Bool())
             {
                 Epoch = reader.UInt32(),
                 _ownPrivate = reader.Optional(),
@@ -184,27 +214,49 @@ namespace Lucinda.Protocol.Ratchet
                 _peerKey = reader.Optional(),
                 _ciphertext = reader.Optional(),
                 _confirmed = reader.Bool(),
-                _messagesInEpoch = reader.UInt32(),
+                _nextChunk = reader.UInt16(),
             };
-        }
-
-        /// <summary>Returns the size of the data for a kind of message.</summary>
-        public static int DataSize(SuiteContext suite, KemMessageKind kind)
-        {
-            return kind switch
+            (ushort, byte[])[] received = new (ushort, byte[])[reader.Count(2 + suite.KemChunkSize)];
+            for (int i = 0; i < received.Length; i++)
             {
-                KemMessageKind.None => 0,
-                KemMessageKind.EncapsulationKey => suite.Kem!.EncapsulationKeySize,
-                KemMessageKind.Ciphertext => suite.Kem!.CiphertextSize,
-                _ => throw new ProtocolException(CryptoErrorCode.InvalidFormat, "Unknown kind of post-quantum message."),
-            };
+                received[i] = (reader.UInt16(), reader.Raw(suite.KemChunkSize));
+            }
+
+            exchange._received = received;
+            return exchange;
         }
 
-        private void CompleteEpoch(bool confirmed)
+        private KemMessage NextChunk(KemMessageKind kind, byte[] data)
+        {
+            ushort number = _nextChunk;
+            _nextChunk = unchecked((ushort)(number + 1));
+            return new KemMessage(kind, number, ErasureCode.Encode(data, _suite.KemChunkSize, number));
+        }
+
+        /// <summary>Keeps a chunk, and returns the whole value when there are enough of them.</summary>
+        private byte[]? Collect(KemMessage message, int size)
+        {
+            if (_received.Any(chunk => chunk.Number == message.Number))
+            {
+                return null;
+            }
+
+            _received = [.. _received, (message.Number, message.Chunk)];
+            if (_received.Count < ErasureCode.RequiredChunks(size, _suite.KemChunkSize))
+            {
+                return null;
+            }
+
+            byte[] value = ErasureCode.Decode(_received, size, _suite.KemChunkSize);
+            _received = [];
+            return value;
+        }
+
+        private void StartEpoch(bool confirmed)
         {
             Epoch++;
             _confirmed = confirmed;
-            _messagesInEpoch = 0;
+            _nextChunk = 0;
         }
 
         private byte[] DeriveEpochKey(byte[] secret, uint epoch, byte[] encapsulationKey, byte[] ciphertext)

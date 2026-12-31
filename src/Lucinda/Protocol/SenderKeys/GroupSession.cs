@@ -150,6 +150,7 @@ namespace Lucinda.Protocol.SenderKeys
                 ReplacedSenderKey.WriteList(writer, own.Replaced);
                 return writer
                     .UInt32(own.Next)
+                    .Vector(own.HeaderKey)
                     .Vector(own.ChainKey)
                     .Bool(own.IsHybrid)
                     .Vector(own.SigningPublic)
@@ -198,11 +199,12 @@ namespace Lucinda.Protocol.SenderKeys
                 long generation = reader.Int64();
                 IReadOnlyList<ReplacedSenderKey> replaced = ReplacedSenderKey.ReadList(reader);
                 uint next = reader.UInt32();
+                byte[] headerKey = reader.Vector(Kdf.KeySize);
                 byte[] chainKey = reader.Vector(Kdf.KeySize);
                 bool isHybrid = reader.Bool();
                 byte[] signingPublic = reader.Vector(OwnSenderKey.SignerFor(_suite, isHybrid).PublicKeySize);
                 reader.End();
-                if (chainKey.Length != Kdf.KeySize || signingPublic.Length != OwnSenderKey.SignerFor(_suite, isHybrid).PublicKeySize)
+                if (headerKey.Length != Kdf.KeySize || chainKey.Length != Kdf.KeySize || signingPublic.Length != OwnSenderKey.SignerFor(_suite, isHybrid).PublicKeySize)
                 {
                     throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The sender key has an unexpected size.");
                 }
@@ -212,7 +214,7 @@ namespace Lucinda.Protocol.SenderKeys
                     throw new ProtocolException(CryptoErrorCode.OutdatedKey, "The sender key claims to be from the future.");
                 }
 
-                RemoteSenderKey key = new(new SenderKeyInfo(keyId, generation, replaced, signingPublic, isHybrid), chainKey, next, new SkippedKeys());
+                RemoteSenderKey key = new(new SenderKeyInfo(keyId, generation, replaced, headerKey, signingPublic, isHybrid), chainKey, next, new SkippedKeys());
                 RequireUseful(_members[participantId], key);
                 return () =>
                 {
@@ -234,20 +236,31 @@ namespace Lucinda.Protocol.SenderKeys
                 OwnSenderKey own = RequireUsableKey();
                 (byte[] nextChainKey, byte[] messageKey) = EllipticRatchet.ChainKdf(own.ChainKey);
 
+                // The signature covers the group, the sender, the position and the content. It is encrypted, because the public key of the
+                // signer can be computed from an ECDSA signature. Everybody could then see which messages have the same sender.
+                byte[] content = MessageContent.Encode(ContentKind.Application, _options.Clock().ToUnixTimeMilliseconds(), plaintext);
+                byte[] signature = OwnSenderKey.SignerFor(_suite, own.IsHybrid)
+                    .Sign(own.SigningPrivate, SignaturePurpose, SignedData(LocalParticipantId, own.KeyId, own.Next, content));
+                byte[] signedContent = CryptoHelpers.Concatenate(signature, content);
+
+                using WireWriter number = new();
                 using WireWriter writer = new();
                 _suite.WriteHeader(writer);
-                writer.Byte(GroupMessageType).Text(GroupId).Text(LocalParticipantId).UInt32(own.KeyId).UInt32(own.Next);
-                byte[] content = MessageContent.Encode(ContentKind.Application, _options.Clock().ToUnixTimeMilliseconds(), plaintext);
-                writer.Vector(_suite.Cipher.Encrypt(messageKey, _suite.Label("group-message"), content, writer.ToArray()));
+                byte[] header = _suite.Cipher.Encrypt(own.HeaderKey, _suite.Label("group-header"), number.UInt32(own.Next).ToArray(), []);
+                byte[] body = _suite.Cipher.Encrypt(messageKey, _suite.Label("group-message"), signedContent, header);
                 CryptoHelpers.SecureClear(content);
+                CryptoHelpers.SecureClear(signedContent);
                 CryptoHelpers.SecureClear(messageKey);
-
-                // The signature covers everything: the group, the sender, the position and the whole ciphertext.
-                writer.Raw(OwnSenderKey.SignerFor(_suite, own.IsHybrid).Sign(own.SigningPrivate, SignaturePurpose, writer.ToArray()));
                 _own = own with { ChainKey = nextChainKey, Next = own.Next + 1 };
                 CryptoHelpers.SecureClear(own.ChainKey);
-                return writer.ToArray();
+                return writer.Byte(GroupMessageType).Raw(header).Raw(body).ToArray();
             });
+        }
+
+        /// <inheritdoc/>
+        public bool Recognizes(byte[] message)
+        {
+            return Run("Reading the group message", () => FindKey(Parse(message).Header) != null) is { IsSuccess: true, Value: true };
         }
 
         /// <inheritdoc/>
@@ -255,53 +268,35 @@ namespace Lucinda.Protocol.SenderKeys
         {
             return Run("Decrypting the group message", () =>
             {
-                WireReader reader = new(Required(message, nameof(message)));
-                _suite.ReadHeader(reader);
-                if (reader.Byte() != GroupMessageType)
-                {
-                    throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The data is not a group message.");
-                }
-
-                if (reader.Text(MaxIdSize) != GroupId)
-                {
-                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The message belongs to another group.");
-                }
-
-                string senderId = reader.Text(MaxIdSize);
-                if (senderId == LocalParticipantId)
-                {
-                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Own messages cannot be decrypted, because their keys are deleted.");
-                }
-
-                uint keyId = reader.UInt32();
-                uint number = reader.UInt32();
-                byte[] associatedData = message[..reader.Position];
-                byte[] ciphertext = reader.Vector();
-                byte[] signedData = message[..reader.Position];
-                byte[] signature = reader.Rest();
-
+                (byte[] header, byte[] body) = Parse(message);
                 DropExpiredKeys();
-                List<RemoteSenderKey>? keys = _members.GetValueOrDefault(senderId);
-                int index = keys == null ? -1 : FindKey(keys, keyId, number);
-                if (index < 0)
-                {
-                    throw new ProtocolException(CryptoErrorCode.NoSession, $"The sender key of '{senderId}' is missing.");
-                }
+                (string senderId, int index, uint number) = FindKey(header)
+                    ?? throw new ProtocolException(
+                        CryptoErrorCode.NoSession,
+                        "The sender key of the message is missing, or the message belongs to another group.");
 
-                RemoteSenderKey key = keys![index];
-                if (!OwnSenderKey.SignerFor(_suite, key.Info.IsHybrid).Verify(key.Info.SigningPublic, SignaturePurpose, signedData, signature))
-                {
-                    throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The signature of the message is invalid.");
-                }
-
+                List<RemoteSenderKey> keys = _members[senderId];
+                RemoteSenderKey key = keys[index];
                 RemoteSenderKey next = key.Clone();
                 try
                 {
                     byte[] messageKey = next.TakeMessageKey(number, Limits());
-                    byte[] content = _suite.Cipher.Decrypt(messageKey, _suite.Label("group-message"), ciphertext, associatedData);
-                    byte[] data = MessageContent.Decode(content, ContentKind.Application).Data;
+                    byte[] signedContent = _suite.Cipher.Decrypt(messageKey, _suite.Label("group-message"), body, header);
                     CryptoHelpers.SecureClear(messageKey);
+
+                    // Every member could have encrypted this. Only the signature shows who did.
+                    HybridSigner signer = OwnSenderKey.SignerFor(_suite, key.Info.IsHybrid);
+                    WireReader reader = new(signedContent);
+                    byte[] signature = reader.Raw(signer.SignatureSize);
+                    byte[] content = reader.Rest();
+                    if (!signer.Verify(key.Info.SigningPublic, SignaturePurpose, SignedData(senderId, key.Info.KeyId, number, content), signature))
+                    {
+                        throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The signature of the message is invalid.");
+                    }
+
+                    byte[] data = MessageContent.Decode(content).Require(ContentKind.Application).Data;
                     CryptoHelpers.SecureClear(content);
+                    CryptoHelpers.SecureClear(signedContent);
                     keys[index] = next;
                     key.WipeExcept(next);
                     return new ReceivedGroupMessage(senderId, data);
@@ -454,6 +449,16 @@ namespace Lucinda.Protocol.SenderKeys
             }
         }
 
+        /// <summary>Reads for which group a sender key is.</summary>
+        internal static string ReadGroupId(SuiteContext suite, byte[] distributionData)
+        {
+            WireReader reader = new(distributionData);
+            suite.ReadHeader(reader);
+            return reader.Byte() == DistributionType
+                ? reader.Text(MaxIdSize)
+                : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The data is not a sender key.");
+        }
+
         private static string CheckId(string value, string name)
         {
             try
@@ -516,7 +521,6 @@ namespace Lucinda.Protocol.SenderKeys
                 _options.MaxSkippedMessages,
                 _options.MaxSkippedMessages,
                 (long)_options.MessageKeyLifetime.TotalSeconds,
-                0,
                 Now());
         }
 
@@ -548,6 +552,49 @@ namespace Lucinda.Protocol.SenderKeys
             _own = next;
             _rekeyRequired = false;
             return true;
+        }
+
+        private (byte[] Header, byte[] Body) Parse(byte[] message)
+        {
+            WireReader reader = new(Required(message, nameof(message)));
+            _suite.ReadHeader(reader);
+            return reader.Byte() == GroupMessageType
+                ? (reader.Raw(AuthenticatedCipher.EncryptedSize(sizeof(uint))), reader.Rest())
+                : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The data is not a group message.");
+        }
+
+        private byte[] SignedData(string senderId, uint keyId, uint number, byte[] content)
+        {
+            using WireWriter writer = new();
+            return writer.Text(GroupId).Text(senderId).UInt32(keyId).UInt32(number).Raw(content).ToArray();
+        }
+
+        /// <summary>
+        /// Finds the sender key of a message. All known ones have to be tried, because the message does not show its sender.
+        /// </summary>
+        private (string SenderId, int Index, uint Number)? FindKey(byte[] header)
+        {
+            foreach (KeyValuePair<string, List<RemoteSenderKey>> member in _members)
+            {
+                foreach (SenderKeyInfo info in member.Value.Select(key => key.Info).DistinctBy(info => info.KeyId))
+                {
+                    uint? number = OpenHeader(info.HeaderKey, header);
+                    if (number != null)
+                    {
+                        return (member.Key, FindKey(member.Value, info.KeyId, number.Value), number.Value);
+                    }
+                }
+            }
+
+            return _own == null || OpenHeader(_own.HeaderKey, header) == null
+                ? null
+                : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Own messages cannot be decrypted, because their keys are deleted.");
+        }
+
+        private uint? OpenHeader(byte[] headerKey, byte[] header)
+        {
+            byte[]? number = _suite.Cipher.TryDecrypt(headerKey, _suite.Label("group-header"), header, []);
+            return number == null ? null : new WireReader(number).UInt32();
         }
 
         /// <summary>Finds the part of a sender key that a message number belongs to.</summary>
@@ -596,7 +643,8 @@ namespace Lucinda.Protocol.SenderKeys
             if (index >= 0)
             {
                 RemoteSenderKey known = keys[index];
-                if (!CryptoHelpers.ConstantTimeEquals(known.Info.SigningPublic, key.Info.SigningPublic))
+                if (!CryptoHelpers.ConstantTimeEquals(known.Info.SigningPublic, key.Info.SigningPublic)
+                    || !CryptoHelpers.ConstantTimeEquals(known.Info.HeaderKey, key.Info.HeaderKey))
                 {
                     throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The sender key contradicts an earlier one.");
                 }

@@ -25,7 +25,7 @@ namespace Lucinda.BouncyCastle
     internal static class P384
     {
         private const int CoordinateSize = 48;
-        private const int EncodedPointSize = 1 + (2 * CoordinateSize);
+        private const int EncodedPointSize = 1 + CoordinateSize;
 
         private static readonly ECDomainParameters Domain = ECNamedDomainParameters.LookupOid(SecObjectIdentifiers.SecP384r1);
 
@@ -33,14 +33,14 @@ namespace Lucinda.BouncyCastle
 
         public static ISignatureScheme Signature { get; } = new Ecdsa();
 
-        /// <summary>Generates an uncompressed point and a private key in PKCS #8.</summary>
+        /// <summary>Generates a compressed point and a private key in PKCS #8.</summary>
         private static AsymmetricKeyPair GenerateKeyPair()
         {
             ECKeyPairGenerator generator = new();
             generator.Init(new ECKeyGenerationParameters(Domain, Primitives.Random));
             AsymmetricCipherKeyPair pair = generator.GenerateKeyPair();
             return new AsymmetricKeyPair(
-                ((ECPublicKeyParameters)pair.Public).Q.GetEncoded(compressed: false),
+                ((ECPublicKeyParameters)pair.Public).Q.GetEncoded(compressed: true),
                 PrivateKeyInfoFactory.CreatePrivateKeyInfo(pair.Private).GetDerEncoded());
         }
 
@@ -66,9 +66,9 @@ namespace Lucinda.BouncyCastle
         /// <summary>Reads a public key. This fails when the point is not on the curve, which rules out invalid-curve attacks.</summary>
         private static ECPublicKeyParameters PublicKey(byte[] key)
         {
-            return key?.Length == EncodedPointSize && key[0] == 0x04
+            return key?.Length == EncodedPointSize && key[0] is 2 or 3
                 ? new ECPublicKeyParameters(Domain.Curve.DecodePoint(key), Domain)
-                : throw new CryptographicException("The P-384 public key is not a valid uncompressed point.");
+                : throw new CryptographicException("The P-384 public key is not a valid compressed point.");
         }
 
         private sealed class Ecdh : IKeyAgreement

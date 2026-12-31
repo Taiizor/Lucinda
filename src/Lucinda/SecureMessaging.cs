@@ -65,6 +65,7 @@ namespace Lucinda
         private readonly SealedStorage? _storage;
         private readonly Dictionary<string, PeerRecord> _peers = new(StringComparer.Ordinal);
         private IdentityKeys? _identity;
+        private SenderCertificate? _certificate;
         private PreKeyStore _preKeys = new();
         private bool _running;
         private bool _disposed;
@@ -223,14 +224,14 @@ namespace Lucinda
                 Required(bundle, nameof(bundle));
                 IdentityKeys identity = RequireIdentity();
 
-                (HandshakeSecrets secrets, HandshakeHeader header) = Pqxdh.Initiate(_suite, identity, bundle);
+                (HandshakeSecrets secrets, HandshakeHeader header) = Pqxdh.Initiate(_suite, identity, bundle, _certificate?.ToBytes());
                 PublicIdentity remote = PublicIdentity.FromKeys(_suite, bundle.AgreementKey, bundle.SigningKey);
                 PeerRecord? record = CheckIdentity(peerId, remote);
 
                 byte[] serializedHeader = header.ToBytes();
                 long now = Now();
                 Session session = new(
-                    new SessionOrigin(HandshakeHeader.GetId(serializedHeader), 0, 0),
+                    new SessionOrigin(header.GetId(), 0, 0),
                     TripleRatchet.CreateInitiator(_suite, secrets, bundle.SignedPreKey.AgreementKey),
                     serializedHeader,
                     now,
@@ -268,7 +269,7 @@ namespace Lucinda
         /// <returns>The text.</returns>
         public CryptoResult<string> ReceiveMessage(string peerId, byte[] message)
         {
-            return Run("Decrypting the message", () => Encoding.UTF8.GetString(Receive<byte[]>(peerId, message, ContentKind.Application, static data => () => data)));
+            return Run("Decrypting the message", () => Encoding.UTF8.GetString(Receive<byte[]>(peerId, message, static (_, content) => ReturnData(content))));
         }
 
         /// <summary>
@@ -279,7 +280,7 @@ namespace Lucinda
         /// <returns>The data.</returns>
         public CryptoResult<byte[]> ReceiveData(string peerId, byte[] message)
         {
-            return Run("Decrypting the message", () => Receive<byte[]>(peerId, message, ContentKind.Application, static data => () => data));
+            return Run("Decrypting the message", () => Receive<byte[]>(peerId, message, static (_, content) => ReturnData(content)));
         }
 
         /// <summary>
@@ -298,11 +299,103 @@ namespace Lucinda
             return Run("Decrypting the message", () =>
             {
                 Required(store, nameof(store));
-                return Receive<bool>(peerId, message, ContentKind.Application, data =>
+                return Receive<bool>(peerId, message, (_, content) =>
                 {
-                    store(data);
+                    store(content.Require(ContentKind.Application).Data);
                     return () => true;
                 });
+            });
+        }
+
+        /// <summary>
+        /// Gets or sets the certificate that goes, encrypted, into the first messages of new sessions. It tells recipients who do not know the
+        /// local user yet how a server that they trust calls this user. It is not kept in the storage.
+        /// </summary>
+        public SenderCertificate? SenderCertificate
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _certificate;
+                }
+            }
+
+            set
+            {
+                lock (_lock)
+                {
+                    _certificate = value;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Decrypts a message when the transport does not know who sent it. Every message that this class creates can be sent this way,
+        /// because it does not show its sender. The first message of a sender who is not known yet needs a <see cref="SenderCertificate"/>
+        /// from a server in <see cref="SecureMessagingOptions.SenderCertificateKeys"/>. Without one the method fails with
+        /// <see cref="CryptoErrorCode.UnknownSender"/>.
+        /// </summary>
+        /// <param name="message">The received message.</param>
+        /// <param name="findGroup">
+        /// Returns the group session for a group identifier, or <c>null</c> when there is none. It is needed when group members send their
+        /// sender keys with <see cref="SendGroupKey"/>.
+        /// </param>
+        /// <returns>The sender and the data.</returns>
+        public CryptoResult<SealedMessage> ReceiveSealed(byte[] message, Func<string, GroupSession?>? findGroup = null)
+        {
+            return Run("Decrypting the message", () => Receive<SealedMessage>(null, message, (peerId, content) =>
+            {
+                if (content.Kind != ContentKind.GroupKey)
+                {
+                    SealedMessage received = new(peerId, content.Require(ContentKind.Application).Data, null);
+                    return () => received;
+                }
+
+                string groupId = GroupSession.ReadGroupId(_suite, content.Data);
+                GroupSession group = findGroup?.Invoke(groupId)
+                    ?? throw new ProtocolException(CryptoErrorCode.NotAMember, $"The message contains a sender key for the unknown group '{groupId}'.");
+                Func<bool> add = group.PrepareDistribution(peerId, content.Data);
+                return () =>
+                {
+                    add();
+                    return new SealedMessage(peerId, [], groupId);
+                };
+            }));
+        }
+
+        /// <summary>Decrypts a message as <see cref="ReceiveSealed(byte[], Func{string, GroupSession?}?)"/> does, and lets the application store it before its key is deleted.</summary>
+        /// <param name="message">The received message.</param>
+        /// <param name="store">Stores the message. See <see cref="ReceiveData(string, byte[], Action{byte[]})"/> for the rules.</param>
+        /// <returns><c>true</c>, or a failure.</returns>
+        public CryptoResult<bool> ReceiveSealed(byte[] message, Action<SealedMessage> store)
+        {
+            return Run("Decrypting the message", () =>
+            {
+                Required(store, nameof(store));
+                return Receive<bool>(null, message, (peerId, content) =>
+                {
+                    store(new SealedMessage(peerId, content.Require(ContentKind.Application).Data, null));
+                    return () => true;
+                });
+            });
+        }
+
+        /// <summary>
+        /// Finds out who sent a message, without receiving it. The application can use this to choose a name for an unknown sender, and pass it
+        /// to <see cref="ReceiveMessage"/> together with the message.
+        /// </summary>
+        /// <param name="message">The received message.</param>
+        /// <returns>What is known about the sender.</returns>
+        public CryptoResult<SealedSender> IdentifySender(byte[] message)
+        {
+            return Run("Identifying the sender", () =>
+            {
+                (HandshakeHeader? handshake, byte[] body) = Parse(message);
+                (PeerRecord Record, Session Session)? known = FindSession(null, handshake, body);
+                return known != null
+                    ? new SealedSender(known.Value.Record.PeerId, null)
+                    : handshake != null ? IdentifyInitiator(handshake) : throw NoSessionFor(null);
             });
         }
 
@@ -346,7 +439,7 @@ namespace Lucinda
             return Run("Decrypting the group key", () =>
             {
                 Required(group, nameof(group));
-                return Receive(peerId, message, ContentKind.GroupKey, data => group.PrepareDistribution(peerId, data));
+                return Receive(peerId, message, (_, content) => group.PrepareDistribution(peerId, content.Require(ContentKind.GroupKey).Data));
             });
         }
 
@@ -369,9 +462,9 @@ namespace Lucinda
             {
                 Required(group, nameof(group));
                 Required(storeGroup, nameof(storeGroup));
-                return Receive<bool>(peerId, message, ContentKind.GroupKey, data =>
+                return Receive<bool>(peerId, message, (_, content) =>
                 {
-                    bool result = group.PrepareDistribution(peerId, data)();
+                    bool result = group.PrepareDistribution(peerId, content.Require(ContentKind.GroupKey).Data)();
                     storeGroup();
                     return () => result;
                 });
@@ -640,7 +733,6 @@ namespace Lucinda
                 _options.MaxSkippedMessages,
                 _options.MaxStoredMessageKeys,
                 (long)_options.MessageKeyLifetime.TotalSeconds,
-                _options.PostQuantumRatchetInterval,
                 Now());
         }
 
@@ -958,7 +1050,7 @@ namespace Lucinda
                 RatchetLimits limits = Limits();
                 long sentAt = Math.Max(NowInMilliseconds(), record.LastSentAt + 1);
                 byte[] content = MessageContent.Encode(kind, sentAt, data);
-                byte[] body = ratchet.Encrypt(content, limits);
+                byte[] body = ratchet.Encrypt(content);
                 ratchet.Prune(limits);
                 CryptoHelpers.SecureClear(content);
 
@@ -985,49 +1077,87 @@ namespace Lucinda
             }
         }
 
-        private T Receive<T>(string peerId, byte[] message, ContentKind expected, Func<byte[], Func<T>> handler)
+        private static Func<byte[]> ReturnData(MessageContent content)
         {
-            // The handler gets the data before the state changes, and the function that it returns runs afterwards.
-            Guarded.RequireName(peerId, nameof(peerId));
+            byte[] data = content.Require(ContentKind.Application).Data;
+            return () => data;
+        }
+
+        /// <summary>Decrypts a message.</summary>
+        /// <param name="peerId">The name of the peer, or <c>null</c> to find out who sent the message.</param>
+        /// <param name="message">The message.</param>
+        /// <param name="handler">
+        /// Gets the name of the peer and the content before the state changes. The function that it returns runs afterwards.
+        /// </param>
+        private T Receive<T>(string? peerId, byte[] message, Func<string, MessageContent, Func<T>> handler)
+        {
+            (HandshakeHeader? handshake, byte[] body) = Parse(message);
+            (PeerRecord Record, Session Session)? known = FindSession(peerId, handshake, body);
+            if (known != null)
+            {
+                return ReceiveInSession(known.Value.Record, known.Value.Session, body, handler);
+            }
+
+            return handshake != null
+                ? ReceiveHandshake(peerId, handshake, body, handler)
+                : throw NoSessionFor(peerId);
+        }
+
+        private (HandshakeHeader? Handshake, byte[] Body) Parse(byte[] message)
+        {
             WireReader reader = new(Required(message, nameof(message)));
             _suite.ReadHeader(reader);
             byte type = reader.Byte();
-            _peers.TryGetValue(peerId, out PeerRecord? record);
-
-            if (type == HandshakeMessage)
+            HandshakeHeader? handshake = type switch
             {
-                byte[] serializedHeader = reader.Raw(HandshakeHeader.Size(_suite));
-                byte[] handshakeId = HandshakeHeader.GetId(serializedHeader);
-                Session? known = record?.Sessions.FirstOrDefault(session => CryptoHelpers.ConstantTimeEquals(session.Origin.HandshakeId, handshakeId));
-                return known == null
-                    ? ReceiveHandshake(peerId, serializedHeader, handshakeId, reader.Rest(), expected, handler)
-                    : ReceiveInSession(record!, known, reader.Rest(), expected, handler);
-            }
-
-            if (type != RatchetMessage)
-            {
-                throw new ProtocolException(CryptoErrorCode.InvalidFormat, "Unknown type of message.");
-            }
-
-            if (record == null || record.Sessions.Count == 0)
-            {
-                throw new ProtocolException(CryptoErrorCode.NoSession, "There is no session with the peer.");
-            }
-
-            byte[] body = reader.Rest();
-            Session match = record.Sessions.FirstOrDefault(session => session.Ratchet.Recognizes(body))
-                ?? throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The message does not belong to a session with the peer.");
-            return ReceiveInSession(record, match, body, expected, handler);
+                HandshakeMessage => HandshakeHeader.Read(_suite, reader),
+                RatchetMessage => null,
+                _ => throw new ProtocolException(CryptoErrorCode.InvalidFormat, "Unknown type of message."),
+            };
+            return (handshake, reader.Rest());
         }
 
-        private T ReceiveInSession<T>(PeerRecord record, Session session, byte[] body, ContentKind expected, Func<byte[], Func<T>> handler)
+        /// <summary>
+        /// Finds the session of a message. Without the name of the peer all sessions have to be tried, because nothing outside of the
+        /// encrypted header tells them apart.
+        /// </summary>
+        private (PeerRecord Record, Session Session)? FindSession(string? peerId, HandshakeHeader? handshake, byte[] body)
+        {
+            IEnumerable<PeerRecord> records = peerId == null
+                ? _peers.Values.OrderByDescending(record => record.PeerSentAt)
+                : _peers.TryGetValue(Guarded.RequireName(peerId, nameof(peerId)), out PeerRecord? named) ? [named] : [];
+            byte[]? handshakeId = handshake?.GetId();
+            foreach (PeerRecord record in records)
+            {
+                Session? session = record.Sessions.FirstOrDefault(session => handshakeId == null
+                    ? session.Ratchet.Recognizes(body)
+                    : CryptoHelpers.ConstantTimeEquals(session.Origin.HandshakeId, handshakeId));
+                if (session != null)
+                {
+                    return (record, session);
+                }
+            }
+
+            return null;
+        }
+
+        private ProtocolException NoSessionFor(string? peerId)
+        {
+            return peerId != null && _peers.TryGetValue(peerId, out PeerRecord? record) && record.Sessions.Count > 0
+                ? new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The message does not belong to a session with the peer.")
+                : new ProtocolException(
+                    CryptoErrorCode.NoSession,
+                    peerId == null ? "The message does not belong to any session." : "There is no session with the peer.");
+        }
+
+        private T ReceiveInSession<T>(PeerRecord record, Session session, byte[] body, Func<string, MessageContent, Func<T>> handler)
         {
             TripleRatchet ratchet = session.Ratchet.Clone();
             Func<T> complete;
             try
             {
-                MessageContent content = Decrypt(ratchet, body, expected);
-                complete = handler(content.Data);
+                MessageContent content = Decrypt(ratchet, body);
+                complete = handler(record.PeerId, content);
 
                 // The peer has the session, so the handshake is no longer needed.
                 Session next = session with { Ratchet = ratchet, PendingHandshake = null, LastUsedAt = Now() };
@@ -1042,41 +1172,31 @@ namespace Lucinda
             return complete();
         }
 
-        private T ReceiveHandshake<T>(
-            string peerId,
-            byte[] serializedHeader,
-            byte[] handshakeId,
-            byte[] body,
-            ContentKind expected,
-            Func<byte[], Func<T>> handler)
+        private T ReceiveHandshake<T>(string? peerId, HandshakeHeader header, byte[] body, Func<string, MessageContent, Func<T>> handler)
         {
-            IdentityKeys identity = RequireIdentity();
-            HandshakeHeader header = HandshakeHeader.Read(_suite, serializedHeader);
-            PreKeyRecord signedPreKey = _preKeys.GetSigned(header.SignedPreKeyId, Now(), (long)_options.SignedPreKeyRetention.TotalSeconds);
-            if (_preKeys.WasUsed(header.SignedPreKeyId, handshakeId))
-            {
-                throw new ProtocolException(CryptoErrorCode.DuplicateMessage, "The session was started before and has been deleted.");
-            }
-
-            PreKeyRecord? oneTimePreKey = header.OneTimePreKeyId == 0 ? null : _preKeys.GetOneTime(header.OneTimePreKeyId);
-            PublicIdentity remote = new(_suite, header.IdentityKey, header.IdentitySigningKeyHash);
-            HandshakeSecrets secrets = Pqxdh.Respond(_suite, identity, remote, header, signedPreKey, oneTimePreKey);
+            (HandshakeSecrets secrets, SealedIdentity initiator, PreKeyRecord signedPreKey) = OpenHandshake(header);
             TripleRatchet initial = TripleRatchet.CreateResponder(_suite, secrets, signedPreKey);
             TripleRatchet ratchet = initial.Clone();
             Func<T> complete;
             try
             {
                 // Nothing is stored and no pre-key is used up until the first message has proven to be authentic.
-                MessageContent content = Decrypt(ratchet, body, expected);
-                PeerRecord? record = CheckIdentity(peerId, remote);
-                complete = handler(content.Data);
+                MessageContent content = Decrypt(ratchet, body);
+                SealedSender sender = Describe(initiator);
+                string name = peerId ?? sender.PeerId ?? sender.CertifiedName
+                    ?? throw new ProtocolException(
+                        CryptoErrorCode.UnknownSender,
+                        "The sender is unknown. Choose a name with the help of IdentifySender, and pass it to the method for a named peer.");
+                PeerRecord? record = CheckIdentity(name, initiator.Identity);
+                complete = handler(name, content);
 
                 long now = Now();
+                byte[] handshakeId = header.GetId();
                 SessionOrigin origin = new(handshakeId, header.SignedPreKeyId, header.OneTimePreKeyId);
                 PreKeyStore preKeys = _preKeys.Clone();
                 preKeys.MarkUsed(header.SignedPreKeyId, header.OneTimePreKeyId, handshakeId);
                 CommitPeerAndPreKeys(
-                    WithSession(peerId, remote, record, new Session(origin, ratchet, null, now, now), content.SentAt),
+                    WithSession(name, initiator.Identity, record, new Session(origin, ratchet, null, now, now), content.SentAt),
                     preKeys);
             }
             catch
@@ -1090,12 +1210,50 @@ namespace Lucinda
             return complete();
         }
 
-        private MessageContent Decrypt(TripleRatchet ratchet, byte[] body, ContentKind expected)
+        private (HandshakeSecrets Secrets, SealedIdentity Initiator, PreKeyRecord SignedPreKey) OpenHandshake(HandshakeHeader header)
+        {
+            IdentityKeys identity = RequireIdentity();
+            PreKeyRecord signedPreKey = _preKeys.GetSigned(header.SignedPreKeyId, Now(), (long)_options.SignedPreKeyRetention.TotalSeconds);
+            if (_preKeys.WasUsed(header.SignedPreKeyId, header.GetId()))
+            {
+                throw new ProtocolException(CryptoErrorCode.DuplicateMessage, "The session was started before and has been deleted.");
+            }
+
+            PreKeyRecord? oneTimePreKey = header.OneTimePreKeyId == 0 ? null : _preKeys.GetOneTime(header.OneTimePreKeyId);
+            (HandshakeSecrets secrets, SealedIdentity initiator) = Pqxdh.Respond(_suite, identity, header, signedPreKey, oneTimePreKey);
+            return (secrets, initiator, signedPreKey);
+        }
+
+        private SealedSender IdentifyInitiator(HandshakeHeader handshake)
+        {
+            (HandshakeSecrets secrets, SealedIdentity initiator, _) = OpenHandshake(handshake);
+            secrets.Wipe();
+            return Describe(initiator);
+        }
+
+        private SealedSender Describe(SealedIdentity initiator)
+        {
+            string? peerId = _peers.Values
+                .FirstOrDefault(record => CryptoHelpers.ConstantTimeEquals(record.Identity, initiator.Identity.Digest))?.PeerId;
+            string? certifiedName = null;
+            if (initiator.Certificate != null)
+            {
+                SenderCertificate certificate = SenderCertificate.Read(initiator.Certificate);
+                if (certificate.Certifies(_suite, initiator.Identity, _options.SenderCertificateKeys, _options.Clock()))
+                {
+                    certifiedName = certificate.UserId;
+                }
+            }
+
+            return new SealedSender(peerId, certifiedName);
+        }
+
+        private MessageContent Decrypt(TripleRatchet ratchet, byte[] body)
         {
             RatchetLimits limits = Limits();
             byte[] plaintext = ratchet.Decrypt(body, limits);
             ratchet.Prune(limits);
-            MessageContent content = MessageContent.Decode(plaintext, expected);
+            MessageContent content = MessageContent.Decode(plaintext);
             CryptoHelpers.SecureClear(plaintext);
             return content;
         }

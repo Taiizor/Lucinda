@@ -69,17 +69,29 @@ namespace Lucinda.Tests.Messaging
         /// The attacker breaks every elliptic-curve key, as a quantum computer could: the ephemeral keys of the elliptic ratchet
         /// are fixed. Only the post-quantum ratchet protects the session.
         /// </summary>
-        [Fact]
-        public void PostCompromiseSecurity_HoldsWithoutTheEllipticRatchet()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(7)]
+        [InlineData(20)]
+        [InlineData(29)]
+        [InlineData(50)]
+        public void PostCompromiseSecurity_HoldsWithoutTheEllipticRatchet(int roundTripsBefore)
         {
             (PostQuantumRatchet alice, PostQuantumRatchet bob) = CreatePair();
-            RoundTrips(alice, bob, 2);
+            RoundTrips(alice, bob, roundTripsBefore);
             PostQuantumRatchet stolen = bob.Clone();
             uint epoch = bob.Epoch;
-            RoundTrips(alice, bob, 4);
-            Assert.True(bob.Epoch >= epoch + 2);
 
-            (PostQuantumHeader header, byte[] key) = alice.NextSend(0);
+            // The rest of the exchange that was under way, and a whole new one.
+            while (alice.Epoch < epoch + 2 || bob.Epoch < epoch + 2)
+            {
+                (PostQuantumHeader next, _) = alice.NextSend();
+                bob.Receive(next, Limits);
+                alice.Receive(bob.NextSend().Header, Limits);
+            }
+
+            RoundTrips(alice, bob, 1);
+            (PostQuantumHeader header, byte[] key) = alice.NextSend();
             Assert.Equal(key, bob.Receive(header, Limits));
             Assert.Throws<ProtocolException>(() => stolen.Receive(header, Limits));
         }
@@ -93,12 +105,12 @@ namespace Lucinda.Tests.Messaging
         {
             (PostQuantumRatchet alice, PostQuantumRatchet bob) = CreatePair();
             (PostQuantumRatchet otherAlice, PostQuantumRatchet otherBob) = CreatePair();
-            Assert.Equal(alice.Clone().NextSend(0).MessageKey, otherAlice.Clone().NextSend(0).MessageKey);
-            RoundTrips(alice, bob, 3);
-            RoundTrips(otherAlice, otherBob, 3);
+            Assert.Equal(alice.Clone().NextSend().MessageKey, otherAlice.Clone().NextSend().MessageKey);
+            RoundTrips(alice, bob, 30);
+            RoundTrips(otherAlice, otherBob, 30);
             Assert.True(alice.Epoch > 0);
             Assert.Equal(alice.Epoch, otherAlice.Epoch);
-            Assert.NotEqual(alice.NextSend(0).MessageKey, otherAlice.NextSend(0).MessageKey);
+            Assert.NotEqual(alice.NextSend().MessageKey, otherAlice.NextSend().MessageKey);
         }
 
         /// <summary>A message can only be read with the secrets of both ratchets and the same handshake.</summary>
@@ -125,7 +137,7 @@ namespace Lucinda.Tests.Messaging
             // The secrets are wiped when they are used, so each side needs its own copy.
             TripleRatchet bob = TripleRatchet.CreateResponder(suite, Copy(different), record);
             TripleRatchet alice = TripleRatchet.CreateInitiator(suite, Copy(original), preKey.PublicKey);
-            byte[] message = alice.Encrypt([1, 2, 3], Limits);
+            byte[] message = alice.Encrypt([1, 2, 3]);
             if (changed == 0)
             {
                 Assert.Equal([1, 2, 3], bob.Decrypt(message, Limits));
@@ -142,18 +154,19 @@ namespace Lucinda.Tests.Messaging
         {
             (PostQuantumRatchet alice, PostQuantumRatchet bob) = CreatePair();
             HashSet<string> keys = [];
-            for (int i = 0; i < 30; i++)
+            for (int i = 0; i < 100; i++)
             {
-                (PostQuantumHeader header, byte[] key) = alice.NextSend(0);
+                (PostQuantumHeader header, byte[] key) = alice.NextSend();
                 Assert.Equal(key, bob.Receive(header, Limits));
                 Assert.True(keys.Add(Convert.ToHexString(key)));
-                (header, key) = bob.NextSend(0);
+                (header, key) = bob.NextSend();
                 Assert.Equal(key, alice.Receive(header, Limits));
                 Assert.True(keys.Add(Convert.ToHexString(key)));
             }
 
-            Assert.Equal(alice.Epoch, bob.Epoch);
-            Assert.True(alice.Epoch >= 14, $"Only {alice.Epoch} exchanges in 30 round trips.");
+            // An exchange takes 28 round trips: 14 chunks of the key, and 14 of the ciphertext.
+            Assert.InRange(alice.Epoch, 3u, 4u);
+            Assert.InRange(bob.Epoch, 3u, 4u);
         }
 
         /// <summary>One side sends for a long time without an answer. The exchange waits and then continues.</summary>
@@ -162,12 +175,12 @@ namespace Lucinda.Tests.Messaging
         {
             (PostQuantumRatchet alice, PostQuantumRatchet bob) = CreatePair();
             Random random = new(7);
-            for (int round = 0; round < 60; round++)
+            for (int round = 0; round < 600; round++)
             {
                 (PostQuantumRatchet sender, PostQuantumRatchet receiver) = random.Next(2) == 0 ? (alice, bob) : (bob, alice);
                 for (int i = random.Next(8); i >= 0; i--)
                 {
-                    (PostQuantumHeader header, byte[] key) = sender.NextSend(0);
+                    (PostQuantumHeader header, byte[] key) = sender.NextSend();
                     if (random.Next(3) == 0)
                     {
                         Assert.Equal(key, receiver.Receive(header, Limits));
@@ -175,7 +188,7 @@ namespace Lucinda.Tests.Messaging
                 }
             }
 
-            Assert.True(alice.Epoch > 3);
+            Assert.True(alice.Epoch > 5, $"Only {alice.Epoch} exchanges.");
             Assert.InRange((int)alice.Epoch - (int)bob.Epoch, -1, 1);
         }
 
@@ -189,7 +202,7 @@ namespace Lucinda.Tests.Messaging
                 secrets.AssociatedData);
         }
 
-        private static RatchetLimits Limits => new(1000, 1000, 1000, 0, 0);
+        private static RatchetLimits Limits => new(1000, 1000, 1000, 0);
 
         private static (PostQuantumRatchet Alice, PostQuantumRatchet Bob) CreatePair()
         {
@@ -202,8 +215,8 @@ namespace Lucinda.Tests.Messaging
         {
             for (int i = 0; i < count; i++)
             {
-                bob.Receive(alice.NextSend(0).Header, Limits);
-                alice.Receive(bob.NextSend(0).Header, Limits);
+                bob.Receive(alice.NextSend().Header, Limits);
+                alice.Receive(bob.NextSend().Header, Limits);
             }
         }
     }

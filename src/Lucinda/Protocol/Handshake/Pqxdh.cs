@@ -18,67 +18,92 @@ namespace Lucinda.Protocol.Handshake
         byte[] PostQuantumRootKey,
         byte[] InitiatorHeaderKey,
         byte[] ResponderNextHeaderKey,
-        byte[] AssociatedData);
+        byte[] AssociatedData)
+    {
+        public void Wipe()
+        {
+            Array.ForEach([ClassicalRootKey, PostQuantumRootKey, InitiatorHeaderKey, ResponderNextHeaderKey], CryptoHelpers.SecureClear);
+        }
+    }
+
+    /// <summary>What only the recipient of a handshake can read: who sent it.</summary>
+    /// <param name="Identity">The identity of the initiator.</param>
+    /// <param name="Certificate">A serialized <see cref="SenderCertificate"/>, if the initiator has one.</param>
+    internal sealed record SealedIdentity(PublicIdentity Identity, byte[]? Certificate)
+    {
+        // The size of the encrypted value reveals the length of a certificate only in steps of this size.
+        private const int PaddingSize = 160;
+
+        public byte[] ToBytes()
+        {
+            using WireWriter writer = new();
+            byte[] content = writer.Raw(Identity.AgreementKey).Raw(Identity.SigningKeyHash).Optional(Certificate).ToArray();
+            Array.Resize(ref content, (content.Length + PaddingSize - 1) / PaddingSize * PaddingSize);
+            return content;
+        }
+
+        public static SealedIdentity Read(SuiteContext suite, byte[] data)
+        {
+            WireReader reader = new(data);
+            PublicIdentity identity = new(suite, reader.Raw(suite.Agreement.PublicKeySize), reader.Raw(PublicIdentity.SigningKeyHashSize));
+            return new SealedIdentity(identity, reader.Optional());
+        }
+    }
 
     /// <summary>
-    /// The part of the handshake that the initiator sends in front of its messages until it gets an answer.
+    /// The part of the handshake that the initiator sends in front of its messages until it gets an answer. Nobody except the recipient
+    /// learns from it who the initiator is.
     /// </summary>
     internal sealed class HandshakeHeader(
         long signedPreKeyId,
         long oneTimePreKeyId,
-        byte[] identityKey,
-        byte[] identitySigningKeyHash,
         byte[] ephemeralKey,
-        byte[]? kemCiphertext)
+        byte[]? kemCiphertext,
+        byte[] sealedIdentity)
     {
+        // The sealed identity can contain a certificate with two signatures.
+        private const int MaxSealedIdentitySize = 16384;
+
         public long SignedPreKeyId { get; } = signedPreKeyId;
 
         /// <summary>Gets the identifier of the one-time pre-key, or zero when none was used.</summary>
         public long OneTimePreKeyId { get; } = oneTimePreKeyId;
 
-        public byte[] IdentityKey { get; } = identityKey;
-
-        public byte[] IdentitySigningKeyHash { get; } = identitySigningKeyHash;
-
         public byte[] EphemeralKey { get; } = ephemeralKey;
 
         public byte[]? KemCiphertext { get; } = kemCiphertext;
 
+        /// <summary>Gets the encrypted <see cref="Handshake.SealedIdentity"/>.</summary>
+        public byte[] SealedIdentity { get; } = sealedIdentity;
+
+        /// <summary>Returns everything except the sealed identity.</summary>
+        public byte[] GetOpenPart()
+        {
+            using WireWriter writer = new();
+            return writer.Int64(SignedPreKeyId).Int64(OneTimePreKeyId).Raw(EphemeralKey).Raw(KemCiphertext ?? []).ToArray();
+        }
+
         public byte[] ToBytes()
         {
             using WireWriter writer = new();
-            writer.Int64(SignedPreKeyId).Int64(OneTimePreKeyId).Raw(IdentityKey).Raw(IdentitySigningKeyHash).Raw(EphemeralKey);
-            if (KemCiphertext != null)
-            {
-                writer.Raw(KemCiphertext);
-            }
-
-            return writer.ToArray();
+            return writer.Raw(GetOpenPart()).Vector(SealedIdentity).ToArray();
         }
 
-        public static int Size(SuiteContext suite)
+        /// <summary>Reads a header at the start of the data, which the message follows.</summary>
+        public static HandshakeHeader Read(SuiteContext suite, WireReader reader)
         {
-            return 16 + (2 * suite.Agreement.PublicKeySize) + PublicIdentity.SigningKeyHashSize + (suite.Kem?.CiphertextSize ?? 0);
-        }
-
-        public static HandshakeHeader Read(SuiteContext suite, byte[] data)
-        {
-            WireReader reader = new(data);
-            HandshakeHeader header = new(
+            return new HandshakeHeader(
                 reader.Int64(),
                 reader.Int64(),
                 reader.Raw(suite.Agreement.PublicKeySize),
-                reader.Raw(PublicIdentity.SigningKeyHashSize),
-                reader.Raw(suite.Agreement.PublicKeySize),
-                suite.Kem == null ? null : reader.Raw(suite.Kem.CiphertextSize));
-            reader.End();
-            return header;
+                suite.Kem == null ? null : reader.Raw(suite.Kem.CiphertextSize),
+                reader.Vector(MaxSealedIdentitySize));
         }
 
         /// <summary>Identifies the handshake, so that repeated headers lead to the same session.</summary>
-        public static byte[] GetId(byte[] serializedHeader)
+        public byte[] GetId()
         {
-            return CryptoHelpers.ComputeSha256(serializedHeader);
+            return CryptoHelpers.ComputeSha256(ToBytes());
         }
     }
 
@@ -88,7 +113,11 @@ namespace Lucinda.Protocol.Handshake
     /// </summary>
     internal static class Pqxdh
     {
-        public static (HandshakeSecrets Secrets, HandshakeHeader Header) Initiate(SuiteContext suite, IdentityKeys local, PreKeyBundle bundle)
+        public static (HandshakeSecrets Secrets, HandshakeHeader Header) Initiate(
+            SuiteContext suite,
+            IdentityKeys local,
+            PreKeyBundle bundle,
+            byte[]? certificate)
         {
             bundle.Verify(suite);
             PublicIdentity remote = PublicIdentity.FromKeys(suite, bundle.AgreementKey, bundle.SigningKey);
@@ -98,14 +127,13 @@ namespace Lucinda.Protocol.Handshake
             using AsymmetricKeyPair ephemeral = suite.Agreement.GenerateKeyPair();
             byte[] ephemeralPrivate = ephemeral.PrivateKey;
             byte[] ephemeralPublic = ephemeral.PublicKey;
-            byte[]? kemKey = oneTimePreKey?.KemKey ?? signedPreKey.KemKey;
             byte[]? kemCiphertext = null;
             byte[]? kemSecret = null;
-            suite.Kem?.Encapsulate(kemKey!, out kemCiphertext, out kemSecret);
+            suite.Kem?.Encapsulate((oneTimePreKey?.KemKey ?? signedPreKey.KemKey)!, out kemCiphertext, out kemSecret);
 
-            byte[]?[] secrets =
+            byte[] identitySecret = suite.DiffieHellman(local.AgreementPrivate, signedPreKey.AgreementKey);
+            byte[]?[] ephemeralSecrets =
             [
-                suite.DiffieHellman(local.AgreementPrivate, signedPreKey.AgreementKey),
                 suite.DiffieHellman(ephemeralPrivate, remote.AgreementKey),
                 suite.DiffieHellman(ephemeralPrivate, signedPreKey.AgreementKey),
                 oneTimePreKey == null ? null : suite.DiffieHellman(ephemeralPrivate, oneTimePreKey.AgreementKey),
@@ -113,44 +141,58 @@ namespace Lucinda.Protocol.Handshake
             ];
             CryptoHelpers.SecureClear(ephemeralPrivate);
 
-            HandshakeHeader header = new(
-                signedPreKey.Id,
-                oneTimePreKey?.Id ?? 0,
-                local.Public.AgreementKey,
-                local.Public.SigningKeyHash,
-                ephemeralPublic,
-                kemCiphertext);
-            byte[] associatedData = ComputeAssociatedData(suite, local.Public, remote, header, signedPreKey, oneTimePreKey, kemKey);
-            return (Derive(suite, secrets, associatedData), header);
+            HandshakeHeader open = new(signedPreKey.Id, oneTimePreKey?.Id ?? 0, ephemeralPublic, kemCiphertext, []);
+            byte[] sealKey = DeriveSealKey(suite, ephemeralSecrets, open, remote);
+            byte[] sealedIdentity = suite.Cipher.Encrypt(
+                sealKey, suite.Label("sealed-identity"), new SealedIdentity(local.Public, certificate).ToBytes(), open.GetOpenPart());
+            CryptoHelpers.SecureClear(sealKey);
+
+            HandshakeHeader header = new(open.SignedPreKeyId, open.OneTimePreKeyId, ephemeralPublic, kemCiphertext, sealedIdentity);
+            byte[] associatedData = ComputeAssociatedData(suite, local.Public, remote, header, signedPreKey, oneTimePreKey);
+            return (Derive(suite, identitySecret, ephemeralSecrets, associatedData), header);
         }
 
-        public static HandshakeSecrets Respond(
+        /// <summary>Finds out who started the session, and derives its keys.</summary>
+        public static (HandshakeSecrets Secrets, SealedIdentity Initiator) Respond(
             SuiteContext suite,
             IdentityKeys local,
-            PublicIdentity remote,
             HandshakeHeader header,
             PreKeyRecord signedPreKey,
             PreKeyRecord? oneTimePreKey)
         {
-            PreKeyRecord kemRecord = oneTimePreKey ?? signedPreKey;
-            byte[]?[] secrets =
+            byte[]?[] ephemeralSecrets =
             [
-                suite.DiffieHellman(signedPreKey.AgreementPrivate, header.IdentityKey),
                 suite.DiffieHellman(local.AgreementPrivate, header.EphemeralKey),
                 suite.DiffieHellman(signedPreKey.AgreementPrivate, header.EphemeralKey),
                 oneTimePreKey == null ? null : suite.DiffieHellman(oneTimePreKey.AgreementPrivate, header.EphemeralKey),
-                suite.Kem?.Decapsulate(kemRecord.KemPrivate!, header.KemCiphertext!),
+                suite.Kem?.Decapsulate((oneTimePreKey ?? signedPreKey).KemPrivate!, header.KemCiphertext!),
             ];
 
-            byte[] associatedData = ComputeAssociatedData(
-                suite,
-                remote,
-                local.Public,
-                header,
-                signedPreKey.Public,
-                oneTimePreKey?.Public,
-                kemRecord.Public.KemKey);
-            return Derive(suite, secrets, associatedData);
+            byte[] sealKey = DeriveSealKey(suite, ephemeralSecrets, header, local.Public);
+            try
+            {
+                byte[] opened = suite.Cipher.Decrypt(sealKey, suite.Label("sealed-identity"), header.SealedIdentity, header.GetOpenPart());
+                SealedIdentity initiator = SealedIdentity.Read(suite, opened);
+                byte[] identitySecret = suite.DiffieHellman(signedPreKey.AgreementPrivate, initiator.Identity.AgreementKey);
+                byte[] associatedData = ComputeAssociatedData(suite, initiator.Identity, local.Public, header, signedPreKey.Public, oneTimePreKey?.Public);
+                return (Derive(suite, identitySecret, ephemeralSecrets, associatedData), initiator);
+            }
+            finally
+            {
+                CryptoHelpers.SecureClear(sealKey);
+                Array.ForEach(ephemeralSecrets, CryptoHelpers.SecureClear);
+            }
+        }
+
+        /// <summary>
+        /// Derives the key that hides the identity of the initiator. It depends on everything except DH1, which the responder can only
+        /// compute when it knows the initiator.
+        /// </summary>
+        private static byte[] DeriveSealKey(SuiteContext suite, byte[]?[] ephemeralSecrets, HandshakeHeader header, PublicIdentity responder)
+        {
+            using WireWriter info = new();
+            info.Text(suite.Label("sealed-identity-key")).Raw(Kdf.Hash(header.GetOpenPart())).Raw(responder.Digest);
+            return DeriveKeys(ephemeralSecrets, info.ToArray(), Kdf.KeySize);
         }
 
         /// <summary>
@@ -163,8 +205,7 @@ namespace Lucinda.Protocol.Handshake
             PublicIdentity responder,
             HandshakeHeader header,
             PublicPreKey signedPreKey,
-            PublicPreKey? oneTimePreKey,
-            byte[]? kemKey)
+            PublicPreKey? oneTimePreKey)
         {
             using WireWriter writer = new();
             writer
@@ -175,34 +216,43 @@ namespace Lucinda.Protocol.Handshake
                 .Vector(signedPreKey.AgreementKey)
                 .Int64(oneTimePreKey?.Id ?? 0)
                 .Optional(oneTimePreKey?.AgreementKey)
-                .Optional(kemKey)
+                .Optional(oneTimePreKey == null ? signedPreKey.KemKey : oneTimePreKey.KemKey)
                 .Vector(header.EphemeralKey)
-                .Optional(header.KemCiphertext);
+                .Optional(header.KemCiphertext)
+                .Vector(header.SealedIdentity);
             return Kdf.Hash(writer.ToArray());
         }
 
-        private static HandshakeSecrets Derive(SuiteContext suite, byte[]?[] secrets, byte[] associatedData)
+        private static HandshakeSecrets Derive(SuiteContext suite, byte[] identitySecret, byte[]?[] ephemeralSecrets, byte[] associatedData)
         {
             // SK = KDF(F || DH1 || DH2 || DH3 [|| DH4] [|| SS])
+            byte[]?[] secrets = [identitySecret, .. ephemeralSecrets];
+            using WireWriter info = new();
+            info.Text(suite.Label("handshake")).Raw(associatedData);
+            byte[][] keys = Kdf.SplitKeys(DeriveKeys(secrets, info.ToArray(), 4 * Kdf.KeySize));
+            foreach (byte[]? secret in secrets)
+            {
+                CryptoHelpers.SecureClear(secret);
+            }
+
+            return new HandshakeSecrets(keys[0], keys[1], keys[2], keys[3], associatedData);
+        }
+
+        private static byte[] DeriveKeys(byte[]?[] secrets, byte[] info, int length)
+        {
             using WireWriter keyMaterial = new();
             byte[] prefix = new byte[32];
             Array.Fill(prefix, (byte)0xFF);
             keyMaterial.Raw(prefix);
             foreach (byte[]? secret in secrets)
             {
-                if (secret != null)
-                {
-                    keyMaterial.Raw(secret);
-                    CryptoHelpers.SecureClear(secret);
-                }
+                keyMaterial.Raw(secret ?? []);
             }
 
-            using WireWriter info = new();
-            info.Text(suite.Label("handshake")).Raw(associatedData);
             byte[] input = keyMaterial.ToArray();
-            byte[][] keys = Kdf.SplitKeys(Kdf.Hkdf(input, new byte[64], info.ToArray(), 4 * Kdf.KeySize));
+            byte[] keys = Kdf.Hkdf(input, new byte[64], info, length);
             CryptoHelpers.SecureClear(input);
-            return new HandshakeSecrets(keys[0], keys[1], keys[2], keys[3], associatedData);
+            return keys;
         }
     }
 }

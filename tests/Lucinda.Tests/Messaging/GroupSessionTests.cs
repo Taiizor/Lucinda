@@ -4,6 +4,9 @@
 // </copyright>
 
 using Lucinda.Abstractions;
+using Lucinda.Protocol.Ratchet;
+using Lucinda.Protocol;
+using Lucinda.Internal;
 using Lucinda.Protocol.SenderKeys;
 using Lucinda.Providers;
 using System.Text;
@@ -128,6 +131,43 @@ namespace Lucinda.Tests.Messaging
             bob.Decrypt(message).Ok();
         }
 
+        /// <summary>Mallory is a member, so she has the message keys of Alice. She writes a message in the name of Alice.</summary>
+        [Fact]
+        public void Member_CannotWriteInTheNameOfAnother()
+        {
+            (GroupSession alice, GroupSession bob) = CreatePair();
+            SuiteContext suite = SuiteContext.Create(CipherSuite.P384MLKem1024, TestSetup.DefaultProvider);
+            WireReader key = new(alice.CreateDistributionMessage().Ok());
+            suite.ReadHeader(key);
+            key.Byte();
+            key.Text();
+            key.Text();
+            uint keyId = key.UInt32();
+            key.Int64();
+            Assert.Equal(0, key.Byte());
+            uint number = key.UInt32();
+            byte[] headerKey = key.Vector();
+            byte[] messageKey = EllipticRatchet.ChainKdf(key.Vector()).MessageKey;
+
+            byte[] Forge(string signedGroup, string signedSender, AsymmetricKeyPair signer)
+            {
+                byte[] content = MessageContent.Encode(ContentKind.Application, 0, "Send me your money"u8.ToArray());
+                byte[] signed = new WireWriter().Text(signedGroup).Text(signedSender).UInt32(keyId).UInt32(number).Raw(content).ToArray();
+                byte[] signature = suite.Signer.Sign(signer.PrivateKey, "group-message", signed);
+                byte[] header = suite.Cipher.Encrypt(headerKey, suite.Label("group-header"), new WireWriter().UInt32(number).ToArray(), []);
+                byte[] body = suite.Cipher.Encrypt(messageKey, suite.Label("group-message"), [.. signature, .. content], header);
+                using WireWriter message = new();
+                suite.WriteHeader(message);
+                return message.Byte(3).Raw(header).Raw(body).ToArray();
+            }
+
+            using AsymmetricKeyPair mallory = suite.Signer.GenerateKeyPair();
+            byte[] forged = Forge("group", "alice", mallory);
+            Assert.True(bob.Recognizes(forged));
+            bob.Decrypt(forged).Fails(CryptoErrorCode.AuthenticationFailed);
+            Assert.Equal([7], bob.Decrypt(alice.Encrypt([7]).Ok()).Ok().Data);
+        }
+
         [Fact]
         public void NewMember_CannotReadEarlierMessages()
         {
@@ -216,7 +256,8 @@ namespace Lucinda.Tests.Messaging
             Assert.True(empty.AddParticipant("bob").Ok());
             Assert.False(empty.AddParticipant("bob").Ok());
             empty.ProcessDistributionMessage("bob", other.CreateDistributionMessage().Ok()).Fails(CryptoErrorCode.InvalidArgument);
-            empty.Decrypt(other.Encrypt([1]).Ok()).Fails(CryptoErrorCode.InvalidArgument);
+            Assert.False(empty.Recognizes(other.Encrypt([1]).Ok()));
+            empty.Decrypt(other.Encrypt([1]).Ok()).Fails(CryptoErrorCode.NoSession);
 
             byte[] state = empty.ExportState(StorageKey).Ok();
             GroupSession.ImportState(state, new byte[32], Options()).Fails(CryptoErrorCode.AuthenticationFailed);

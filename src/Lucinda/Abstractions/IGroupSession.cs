@@ -74,6 +74,14 @@ namespace Lucinda.Abstractions
         CryptoResult<byte[]> Encrypt(byte[] plaintext);
 
         /// <summary>
+        /// Checks whether a message belongs to this group. Messages show neither their group nor their sender, so an application that is in several
+        /// groups can find the right one this way.
+        /// </summary>
+        /// <param name="message">The received message.</param>
+        /// <returns><c>true</c> when the sender key of the message is known.</returns>
+        bool Recognizes(byte[] message);
+
+        /// <summary>
         /// Verifies and decrypts a message of another member. Every message can be decrypted once.
         /// </summary>
         /// <param name="message">The received message.</param>

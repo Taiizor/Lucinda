@@ -17,6 +17,7 @@ namespace Lucinda.Protocol.Handshake
     internal sealed class PublicIdentity
     {
         public const int SigningKeyHashSize = 64;
+        public const int DigestSize = 64;
 
         public PublicIdentity(SuiteContext suite, byte[] agreementKey, byte[] signingKeyHash)
         {

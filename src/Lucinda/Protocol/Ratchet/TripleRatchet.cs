@@ -22,9 +22,9 @@ namespace Lucinda.Protocol.Ratchet
     /// </remarks>
     internal sealed class TripleRatchet
     {
-        // Two counters, and three counters with the kind of message.
+        // Two counters, and three counters with the kind and the number of a chunk.
         private const int EllipticFieldsSize = 8;
-        private const int PostQuantumFieldsSize = 13;
+        private const int PostQuantumFieldsSize = 15;
         private readonly SuiteContext _suite;
         private readonly byte[] _associatedData;
         private readonly EllipticRatchet _elliptic;
@@ -91,7 +91,7 @@ namespace Lucinda.Protocol.Ratchet
             return new TripleRatchet(_suite, _associatedData, _elliptic.Clone(), _postQuantum?.Clone());
         }
 
-        public byte[] Encrypt(byte[] plaintext, RatchetLimits limits)
+        public byte[] Encrypt(byte[] plaintext)
         {
             EllipticSendStep step = _elliptic.NextSend();
             using WireWriter header = new();
@@ -100,8 +100,14 @@ namespace Lucinda.Protocol.Ratchet
             byte[]? postQuantumKey = null;
             if (_postQuantum != null)
             {
-                (PostQuantumHeader fields, postQuantumKey) = _postQuantum.NextSend(limits.PostQuantumInterval);
-                header.UInt32(fields.Epoch).UInt32(fields.PreviousSent).UInt32(fields.Number).Byte((byte)fields.Kind).Raw(fields.Data);
+                (PostQuantumHeader fields, postQuantumKey) = _postQuantum.NextSend();
+                header
+                    .UInt32(fields.Epoch)
+                    .UInt32(fields.PreviousSent)
+                    .UInt32(fields.Number)
+                    .Byte((byte)fields.Exchange.Kind)
+                    .UInt16(fields.Exchange.Number)
+                    .Raw(fields.Exchange.Chunk);
             }
 
             byte[] encryptedHeader = _suite.Cipher.Encrypt(step.HeaderKey, _suite.Label("header"), header.ToArray(), _associatedData);
@@ -147,9 +153,8 @@ namespace Lucinda.Protocol.Ratchet
                 uint epoch = fields.UInt32();
                 uint previousSent = fields.UInt32();
                 uint number = fields.UInt32();
-                KemMessageKind kind = (KemMessageKind)fields.Byte();
-                byte[] data = fields.Raw(KemExchange.DataSize(_suite, kind));
-                postQuantumKey = _postQuantum.Receive(new PostQuantumHeader(epoch, previousSent, number, kind, data), limits);
+                KemMessage exchange = new((KemMessageKind)fields.Byte(), fields.UInt16(), fields.Raw(_suite.KemChunkSize));
+                postQuantumKey = _postQuantum.Receive(new PostQuantumHeader(epoch, previousSent, number, exchange), limits);
             }
 
             fields.End();
@@ -224,9 +229,9 @@ namespace Lucinda.Protocol.Ratchet
             header = null;
             headerKey = null;
 
-            // Only a few sizes are possible. Checking them first keeps a large forged header from being authenticated with every
+            // All headers have the same size. Checking it first keeps a large forged header from being authenticated with every
             // stored header key.
-            if (!IsHeaderSize(encryptedHeader.Length))
+            if (encryptedHeader.Length != HeaderSize(_suite))
             {
                 return HeaderSource.None;
             }
@@ -240,13 +245,10 @@ namespace Lucinda.Protocol.Ratchet
             return source;
         }
 
-        private bool IsHeaderSize(int encryptedSize)
+        private static int HeaderSize(SuiteContext suite)
         {
-            int fixedSize = _suite.Agreement.PublicKeySize + EllipticFieldsSize;
-            return _suite.Kem == null
-                ? encryptedSize == AuthenticatedCipher.EncryptedSize(fixedSize)
-                : Enum.GetValues<KemMessageKind>().Any(kind => encryptedSize
-                    == AuthenticatedCipher.EncryptedSize(fixedSize + PostQuantumFieldsSize + KemExchange.DataSize(_suite, kind)));
+            int size = suite.Agreement.PublicKeySize + EllipticFieldsSize;
+            return AuthenticatedCipher.EncryptedSize(suite.Kem == null ? size : size + PostQuantumFieldsSize + suite.KemChunkSize);
         }
 
         /// <summary>KDF_HYBRID.</summary>

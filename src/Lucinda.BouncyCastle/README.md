@@ -20,6 +20,8 @@ Keys and messages are the same with every provider, so a user with this package 
 The package also enables the smaller cipher suite, and offers the algorithms on their own:
 
 ```csharp
+using Lucinda;
+using Lucinda.BouncyCastle;
 using Lucinda.Providers;
 
 SecureMessagingOptions options = new()

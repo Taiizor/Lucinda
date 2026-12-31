@@ -6,6 +6,7 @@
 #if NET6_0_OR_GREATER
 using Lucinda.Abstractions;
 using Lucinda.Internal;
+using System.Numerics;
 using System.Security.Cryptography;
 
 namespace Lucinda.Providers
@@ -97,20 +98,26 @@ namespace Lucinda.Providers
             return !OperatingSystem.IsBrowser() ? DotNetAesCbc.Instance : null;
         }
 
-        /// <summary>Encodes and decodes P-384 public keys as uncompressed points.</summary>
+        /// <summary>
+        /// Encodes and decodes P-384 public keys as compressed points (SEC 1, section 2.3). .NET only imports uncompressed ones, so the other
+        /// coordinate is computed here. Public keys are not secret, so this does not have to run in constant time.
+        /// </summary>
         private static class P384Point
         {
             public const int CoordinateSize = 48;
-            public const int EncodedSize = 1 + (2 * CoordinateSize);
+            public const int EncodedSize = 1 + CoordinateSize;
             public const int KeySizeInBits = 384;
+
+            // FIPS 186-4, section D.1.2.4. The curve is y^2 = x^3 - 3x + b.
+            private static readonly BigInteger P = BigInteger.Pow(2, 384) - BigInteger.Pow(2, 128) - BigInteger.Pow(2, 96) + BigInteger.Pow(2, 32) - 1;
+            private static readonly BigInteger B = new(
+                Convert.FromHexString("B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF"),
+                isUnsigned: true,
+                isBigEndian: true);
 
             public static byte[] Encode(ECParameters parameters)
             {
-                byte[] encoded = new byte[EncodedSize];
-                encoded[0] = 0x04;
-                parameters.Q.X!.CopyTo(encoded, 1);
-                parameters.Q.Y!.CopyTo(encoded, 1 + CoordinateSize);
-                return encoded;
+                return [(byte)(2 + (parameters.Q.Y![^1] & 1)), .. parameters.Q.X!];
             }
 
             /// <summary>
@@ -132,19 +139,33 @@ namespace Lucinda.Providers
 
             private static ECParameters Decode(byte[] encoded)
             {
-                if (encoded == null || encoded.Length != EncodedSize || encoded[0] != 0x04)
+                if (encoded == null || encoded.Length != EncodedSize || encoded[0] is not (2 or 3))
                 {
-                    throw new CryptographicException("The P-384 public key is not a valid uncompressed point.");
+                    throw new CryptographicException("The P-384 public key is not a valid compressed point.");
                 }
 
+                BigInteger x = new(encoded.AsSpan(1), isUnsigned: true, isBigEndian: true);
+                BigInteger square = ((x * x * x) - (3 * x) + B) % P;
+
+                // P is 3 modulo 4, so this is a root when there is one.
+                BigInteger y = BigInteger.ModPow(square < 0 ? square + P : square, (P + 1) / 4, P);
+                if (x >= P || y * y % P != (square < 0 ? square + P : square))
+                {
+                    throw new CryptographicException("The P-384 public key is not a point on the curve.");
+                }
+
+                if (y.IsEven != (encoded[0] == 2))
+                {
+                    y = P - y;
+                }
+
+                byte[] coordinate = new byte[CoordinateSize];
+                byte[] value = y.ToByteArray(isUnsigned: true, isBigEndian: true);
+                value.CopyTo(coordinate, CoordinateSize - value.Length);
                 return new ECParameters
                 {
                     Curve = ECCurve.NamedCurves.nistP384,
-                    Q = new ECPoint
-                    {
-                        X = encoded[1..(1 + CoordinateSize)],
-                        Y = encoded[(1 + CoordinateSize)..],
-                    },
+                    Q = new ECPoint { X = encoded[1..], Y = coordinate },
                 };
             }
         }

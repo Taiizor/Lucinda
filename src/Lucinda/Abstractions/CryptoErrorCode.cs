@@ -60,5 +60,8 @@ namespace Lucinda.Abstractions
 
         /// <summary>The sender key is older than the known ones, or claims to be from the future.</summary>
         OutdatedKey = 16,
+
+        /// <summary>The sender of the message is unknown, and nobody has certified a name.</summary>
+        UnknownSender = 17,
     }
 }

@@ -10,7 +10,7 @@ namespace Lucinda.Tests.Messaging
     /// <summary>A user with an identity, a storage and a clock.</summary>
     internal sealed class MessagingUser : IDisposable
     {
-        private static readonly byte[] StorageKey = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+        public static readonly byte[] StorageKey = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
         private readonly Action<SecureMessagingOptions>? _configure;
         private readonly CipherSuite _suite;
         private readonly ICryptoProvider _provider;

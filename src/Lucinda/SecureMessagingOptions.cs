@@ -66,15 +66,6 @@ namespace Lucinda
         public TimeSpan MessageKeyLifetime { get; set; } = TimeSpan.FromDays(30);
 
         /// <summary>
-        /// Gets or sets the number of messages between two post-quantum key exchanges in a session. Each exchange makes the
-        /// session recover from a compromise against quantum attackers, and adds about 1.6 KB to the messages that carry it
-        /// (about 1.2 KB with <see cref="CipherSuite.X25519MLKem768"/>). Zero exchanges keys all the time.
-        /// The two sides may use different values.
-        /// </summary>
-        /// <value>The default is 0.</value>
-        public int PostQuantumRatchetInterval { get; set; }
-
-        /// <summary>
         /// Gets or sets how many one-time pre-keys <see cref="SecureMessaging.CreatePreKeyPublication"/> creates by default.
         /// </summary>
         /// <value>The default is 100.</value>
@@ -113,6 +104,14 @@ namespace Lucinda
         /// <value>The default is 30 days.</value>
         public TimeSpan StaleSessionLifetime { get; set; } = TimeSpan.FromDays(30);
 
+        /// <summary>
+        /// Gets or sets the public keys of the servers whose <see cref="SenderCertificate"/> is trusted. With them
+        /// <see cref="SecureMessaging.ReceiveSealed(byte[], Func{string, Protocol.SenderKeys.GroupSession?}?)"/> accepts first messages from
+        /// senders that the local user does not know yet.
+        /// </summary>
+        /// <value>The default is no key.</value>
+        public IReadOnlyList<byte[]> SenderCertificateKeys { get; set; } = [];
+
         /// <summary>Gets or sets the clock, so that tests can control it.</summary>
         internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
 
@@ -120,6 +119,7 @@ namespace Lucinda
         {
             SecureMessagingOptions copy = (SecureMessagingOptions)MemberwiseClone();
             copy.StorageKey = StorageKey == null ? null : [.. StorageKey];
+            copy.SenderCertificateKeys = [.. SenderCertificateKeys.Select(key => key.ToArray())];
             return copy;
         }
 
@@ -127,7 +127,6 @@ namespace Lucinda
         {
             RequireRange(MaxSkippedMessages, 0, 100_000, nameof(MaxSkippedMessages));
             RequireRange(MaxStoredMessageKeys, 0, 1_000_000, nameof(MaxStoredMessageKeys));
-            RequireRange(PostQuantumRatchetInterval, 0, 1_000_000, nameof(PostQuantumRatchetInterval));
             RequireRange(OneTimePreKeyCount, 0, 10_000, nameof(OneTimePreKeyCount));
             RequireRange(MaxOneTimePreKeys, 1, 1_000_000, nameof(MaxOneTimePreKeys));
             RequireRange(MaxArchivedSessions, 1, 1000, nameof(MaxArchivedSessions));
@@ -135,6 +134,7 @@ namespace Lucinda
             RequirePositive(SignedPreKeyRotationInterval, nameof(SignedPreKeyRotationInterval));
             RequirePositive(SignedPreKeyRetention, nameof(SignedPreKeyRetention));
             RequirePositive(StaleSessionLifetime, nameof(StaleSessionLifetime));
+            ArgumentNullException.ThrowIfNull(SenderCertificateKeys);
             if (SessionStorage != null && StorageKey?.Length != 32)
             {
                 throw new ArgumentException("SessionStorage needs a StorageKey of 32 bytes.", nameof(StorageKey));
