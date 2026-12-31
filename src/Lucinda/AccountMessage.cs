@@ -1,0 +1,48 @@
+// <copyright file="AccountMessage.cs" company="Lucinda">
+// Copyright (c) Lucinda. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+
+#if NET6_0_OR_GREATER
+using Lucinda.Protocol.Accounts;
+
+namespace Lucinda
+{
+    /// <summary>A device of a contact, or another device of the local user.</summary>
+    /// <param name="Contact">The name of the contact, or <c>null</c> for the local user.</param>
+    /// <param name="DeviceId">The number of the device.</param>
+    public sealed record AccountDevice(string? Contact, uint DeviceId);
+
+    /// <summary>An encrypted message for one device.</summary>
+    /// <param name="Recipient">The device that can decrypt it.</param>
+    /// <param name="Message">The message to transport.</param>
+    public sealed record DeviceMessage(AccountDevice Recipient, byte[] Message);
+
+    /// <summary>The result of sending something to all devices.</summary>
+    /// <param name="Messages">The messages to transport.</param>
+    /// <param name="DevicesWithoutSession">
+    /// The devices that get nothing, because there is no session with them. Get a bundle for each of them from the server, call
+    /// <see cref="AccountMessaging.InitializeSession"/>, and send again if they must not miss the message.
+    /// </param>
+    public sealed record AccountSendResult(IReadOnlyList<DeviceMessage> Messages, IReadOnlyList<AccountDevice> DevicesWithoutSession);
+
+    /// <summary>A decrypted message from a device of a contact, or from another device of the local user.</summary>
+    /// <param name="Sender">The device that sent the message.</param>
+    /// <param name="Data">The data. It is empty when the message contained a sender key.</param>
+    /// <param name="SentTo">For a copy from another own device: the contact to whom the local user sent the message.</param>
+    /// <param name="GroupId">The group whose sender key the message contained, or <c>null</c>.</param>
+    /// <param name="DevicesChanged">
+    /// Whether the message brought a new device list of the sender. Call <see cref="AccountMessaging.UpdateGroup"/> for the common groups in this case.
+    /// </param>
+    public sealed record AccountMessage(AccountDevice Sender, byte[] Data, string? SentTo, string? GroupId, bool DevicesChanged);
+
+    /// <summary>What is known about the sender of a message between accounts.</summary>
+    /// <param name="Sender">The device, when the account is known.</param>
+    /// <param name="CertifiedName">The name that a trusted server has certified in the message, or <c>null</c>.</param>
+    /// <param name="Devices">
+    /// The device list in the message, or <c>null</c> when it has none. Pass it to <see cref="AccountMessaging.SetDevices"/> together with a name to
+    /// accept an unknown account.
+    /// </param>
+    public sealed record AccountSender(AccountDevice? Sender, string? CertifiedName, DeviceList? Devices);
+}
+#endif

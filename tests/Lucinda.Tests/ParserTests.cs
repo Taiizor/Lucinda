@@ -5,6 +5,7 @@
 
 using Lucinda.Abstractions;
 using Lucinda.Asymmetric;
+using Lucinda.Protocol.Accounts;
 using Lucinda.Protocol.Handshake;
 using Lucinda.Protocol.SenderKeys;
 using Lucinda.Tests.Messaging;
@@ -18,7 +19,7 @@ namespace Lucinda.Tests
     /// </summary>
     public class ParserTests
     {
-        private const int Rounds = 400;
+        private const int Rounds = 800;
 
         [Fact]
         public void DamagedInput_NeverThrowsOrAllocatesMuch()
@@ -43,6 +44,21 @@ namespace Lucinda.Tests
             byte[] hybrid = new HybridEncryptedData([1, 2], [3, 4]).ToBytes();
             byte[] publication = bob.Messaging.CreatePreKeyPublication(1).Ok().ToBytes();
 
+            SecureMessagingOptions accountOptions = new() { CryptoProvider = TestSetup.DefaultProvider };
+            using AccountMessaging phone = new(accountOptions);
+            using AccountMessaging laptop = new(accountOptions);
+            using AccountMessaging newDevice = new(accountOptions);
+            phone.CreateAccount().Ok();
+            laptop.CompleteLink(phone.AddDevice(laptop.CreateLinkRequest().Ok()).Ok()).Ok();
+            byte[] request = newDevice.CreateLinkRequest().Ok();
+            byte[] response = phone.AddDevice(request).Ok();
+            byte[] list = phone.GetDeviceList().Ok().ToBytes();
+            phone.InitializeSession(null, laptop.DeviceId, laptop.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
+            byte[] copy = phone.Send(null, [1]).Ok().Messages[0].Message;
+            SenderCertificateIssuer issuer = new(provider: TestSetup.DefaultProvider);
+            using AsymmetricKeyPair server = issuer.GenerateKeyPair().Ok();
+            byte[] certificate = issuer.Issue("alice", phone.GetDeviceList().Ok(), server.PrivateKey, TimeSpan.FromDays(1)).Ok().ToBytes();
+
             (byte[] Valid, Func<byte[], bool> Parse)[] targets =
             [
                 (publication, data => PreKeyPublication.FromBytes(data).IsSuccess),
@@ -56,6 +72,15 @@ namespace Lucinda.Tests
                 (alice.Messaging.ExportIdentity().Ok(), data => alice.Messaging.ImportIdentity(data).IsSuccess),
                 (rsaKey, data => rsa?.ImportPublicKey(data, KeyFormat.RsaParameters).IsSuccess == true),
                 (hybrid, data => HybridEncryptedData.FromBytes(data).IsSuccess),
+                (first, data => bob.Messaging.ReceiveSealed(data).IsSuccess),
+                (first, data => bob.Messaging.IdentifySender(data).IsSuccess),
+                (groupMessage, bobGroup.Recognizes),
+                (list, data => DeviceList.FromBytes(data) is { IsSuccess: true } parsed && phone.SetDevices("x", parsed.Value).IsSuccess),
+                (request, data => phone.AddDevice(data).IsSuccess),
+                (response, data => newDevice.CompleteLink(data).IsSuccess),
+                (certificate, data => SenderCertificate.FromBytes(data).IsSuccess),
+                (copy, data => laptop.Receive(data).IsSuccess),
+                (copy, data => laptop.IdentifySender(data).IsSuccess),
             ];
 
             Random random = new(1);

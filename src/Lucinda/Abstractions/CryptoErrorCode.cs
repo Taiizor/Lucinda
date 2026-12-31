@@ -63,5 +63,8 @@ namespace Lucinda.Abstractions
 
         /// <summary>The sender of the message is unknown, and nobody has certified a name.</summary>
         UnknownSender = 17,
+
+        /// <summary>The device does not belong to the account, or was removed from it.</summary>
+        UnknownDevice = 18,
     }
 }

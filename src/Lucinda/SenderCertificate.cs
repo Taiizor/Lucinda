@@ -6,6 +6,7 @@
 #if NET6_0_OR_GREATER
 using Lucinda.Abstractions;
 using Lucinda.Internal;
+using Lucinda.Protocol.Accounts;
 using Lucinda.Protocol.Handshake;
 using Lucinda.Providers;
 using Lucinda.Utilities;
@@ -63,13 +64,13 @@ namespace Lucinda
         internal static SenderCertificate Create(
             SuiteContext suite,
             string userId,
-            PublicIdentity identity,
+            byte[] identityDigest,
             DateTimeOffset expiresAt,
             byte[] privateKey)
         {
             long expires = expiresAt.ToUnixTimeSeconds();
-            byte[] signature = suite.Signer.Sign(privateKey, SignaturePurpose, SignedPart(suite.Id, userId, identity.Digest, expires));
-            return new SenderCertificate(suite.Id, userId, identity.Digest, expires, signature);
+            byte[] signature = suite.Signer.Sign(privateKey, SignaturePurpose, SignedPart(suite.Id, userId, identityDigest, expires));
+            return new SenderCertificate(suite.Id, userId, identityDigest, expires, signature);
         }
 
         internal static SenderCertificate Read(byte[] data)
@@ -94,12 +95,12 @@ namespace Lucinda
             return certificate;
         }
 
-        /// <summary>Tells whether one of the servers has certified the identity, and the certificate is still valid.</summary>
-        internal bool Certifies(SuiteContext suite, PublicIdentity identity, IEnumerable<byte[]> trustedKeys, DateTimeOffset now)
+        /// <summary>Tells whether one of the servers has certified the identity or account, and the certificate is still valid.</summary>
+        internal bool Certifies(SuiteContext suite, byte[] identityDigest, IEnumerable<byte[]> trustedKeys, DateTimeOffset now)
         {
             return _suite == suite.Id
                 && now < ExpiresAt
-                && CryptoHelpers.ConstantTimeEquals(IdentityDigest, identity.Digest)
+                && CryptoHelpers.ConstantTimeEquals(IdentityDigest, identityDigest)
                 && trustedKeys.Any(key => suite.Signer.Verify(
                     key, SignaturePurpose, SignedPart(_suite, UserId, IdentityDigest, ExpiresAt.ToUnixTimeSeconds()), _signature));
         }
@@ -163,16 +164,32 @@ namespace Lucinda
         /// <returns>The certificate for the user.</returns>
         public CryptoResult<SenderCertificate> Issue(string userId, PreKeyPublication publication, byte[] privateKey, TimeSpan lifetime)
         {
+            return Issue(userId, publication?.Suite, () => publication!.GetIdentity(_suite).Digest, privateKey, lifetime);
+        }
+
+        /// <summary>Certifies an account with all of its devices, for <see cref="AccountMessaging"/>.</summary>
+        /// <param name="userId">The name of the user, which the server has checked.</param>
+        /// <param name="devices">The device list that this user has uploaded.</param>
+        /// <param name="privateKey">The private signing key of the server.</param>
+        /// <param name="lifetime">How long the certificate is valid.</param>
+        /// <returns>The certificate for all devices of the user.</returns>
+        public CryptoResult<SenderCertificate> Issue(string userId, DeviceList devices, byte[] privateKey, TimeSpan lifetime)
+        {
+            return Issue(userId, devices?.Suite, () => devices!.Verify(_suite).GetAccountDigest(_suite), privateKey, lifetime);
+        }
+
+        private CryptoResult<SenderCertificate> Issue(string userId, CipherSuite? suite, Func<byte[]> digest, byte[] privateKey, TimeSpan lifetime)
+        {
             return Guarded.Run("Creating the sender certificate", () =>
             {
                 Guarded.RequireName(userId, nameof(userId));
-                if (publication == null || privateKey == null || publication.Suite != _suite.Id)
+                if (privateKey == null || suite != _suite.Id)
                 {
-                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "A publication of the same cipher suite and a private key are required.");
+                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Keys of the same cipher suite and a private key are required.");
                 }
 
                 return lifetime > TimeSpan.Zero && lifetime <= MaxLifetime
-                    ? SenderCertificate.Create(_suite, userId, publication.GetIdentity(_suite), Clock() + lifetime, privateKey)
+                    ? SenderCertificate.Create(_suite, userId, digest(), Clock() + lifetime, privateKey)
                     : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The lifetime must be between 0 and 366 days.");
             });
         }

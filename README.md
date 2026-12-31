@@ -130,6 +130,35 @@ static void Receive(SecureMessaging bob, byte[] message, GroupSession bookClub)
 
 The [sample](samples/Lucinda.Samples.SealedSender) also shows how the server keeps out spam without knowing the senders.
 
+### Several devices
+
+`AccountMessaging` is for users with a phone, a laptop and a browser. Every device has keys of its own, and the key of the account signs the list of the devices. A
+message goes to all devices of the contact, and a copy to the other own devices. There is one safety number per contact, whatever devices come and go.
+
+```csharp
+using Lucinda;
+
+static void Link(AccountMessaging phone, AccountMessaging laptop)
+{
+    // The laptop shows the request as a QR code. The response may travel through the server.
+    byte[] request = laptop.CreateLinkRequest().Value;
+    byte[] response = phone.AddDevice(request).Value;
+    laptop.CompleteLink(response);
+}
+
+static void Send(AccountMessaging phone, Action<AccountDevice, byte[]> transport)
+{
+    AccountSendResult result = phone.Send("bob", "Hello on all devices!"u8.ToArray()).Value;
+    foreach (DeviceMessage message in result.Messages)
+    {
+        transport(message.Recipient, message.Message);
+    }
+}
+```
+
+The server stores the device lists and the pre-keys. It cannot add a device, and it cannot hide that one was removed, because the lists also travel in the messages.
+The [sample](samples/Lucinda.Samples.MultiDevice) shows everything together, including a stolen laptop.
+
 ### Keeping sessions
 
 ```csharp
@@ -335,7 +364,7 @@ static string Read(SecureMessaging messaging, byte[] message)
 ## What Lucinda does not do
 
 - It hides the sender, but not the recipient, the time, the approximate size and the network addresses.
-- It does not synchronize several devices of one user. Treat every device as a peer of its own.
+- It does not transfer earlier messages to a new device.
 - It does not exchange messages with the Signal app.
 - It does not limit how often somebody starts a session. Your server should, because each start costs the recipient some milliseconds.
 - It cannot protect a device that an attacker controls. Clearing keys from memory is best effort in .NET.

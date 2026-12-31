@@ -176,7 +176,7 @@ message = header || 02 || vec(encrypted header) || body                     afte
 The kind of a chunk is `00` for none, `01` for a key and `02` for a ciphertext. A message without one contains zeros instead, so all messages of a session have the same
 size, apart from the steps of the content. Nobody sees when keys are exchanged.
 
-The kind of content is `01` for data of the application and `02` for a sender key.
+The kind of content is `01` for data of the application, `02` for a sender key and `03` for a message between devices of accounts. A receiver does not accept a kind that it does not expect.
 
 The send time is in milliseconds, and later than that of every earlier message to the same peer.
 
@@ -229,6 +229,50 @@ in another order. One that is more than a day in the future is rejected. A sende
 
 Groups have forward secrecy. They recover from a compromise only through new sender keys, which are required after 7 days, after 1000 messages, and when a member is removed. This is the same
 as with Signal. Group messages are signed, so in contrast to conversations they are not deniable.
+
+## Accounts with several devices
+
+Every device has an identity as described above, and every two devices have a session. An account has a hybrid signing key, which signs the list of its devices.
+
+```
+account digest = H(text(label("account")) || vec(account key))
+device list    = header || 06 || vec(account key) || i64(version) || u32(next device ID)
+                 || u16(number of devices) || (u32(device ID) || identity digest) for each || vec(signature)
+```
+
+The signature has the purpose `device-list` and covers everything before it. The version is the time of the change in milliseconds, or one more than the previous version. A device
+ID is never used again. Contacts only take over a list of the same account key with a higher version. They compare safety numbers of accounts instead of devices.
+
+**Difference:** Signal shares the identity key between the devices of an account. Whoever gets this key can add a device
+([analysis](https://eprint.iacr.org/2021/626)). Here only the devices that have the key of the account can do that, by default the first one.
+
+Devices send each other messages with the kind of content `03`:
+
+```
+content data = i64(known version of the device list of the recipient, or 0) || opt(device list of the sender) || u8(type) || [recipient of a copy] || vec(data)
+recipient of a copy = 00, or 01 || text(name) || account digest || u8(verified)        (only with type 02)
+```
+
+The type is `01` for data, `02` for a copy to another device of the sender, and `03` for a sender key. The device list of the sender is part of every message to a device until this device has shown
+that it knows the version. So a contact learns that a device was removed from the first message of any other device, even when the server does not tell. A recipient rejects messages from
+devices that are not in the latest list it knows, and deletes its sessions with them.
+
+A bundle is only used when its identity is the one in the signed list. A server can therefore replace neither devices nor bundles, except for the account key at the first contact, which
+the safety number protects.
+
+Sender keys belong to devices. The participant ID is `<first 16 bytes of the account digest in hexadecimal>-<device ID>`.
+
+### Adding a device
+
+The new device shows a QR code with its identity and a random secret, and another device with the account key reads it:
+
+```
+request  = header || 07 || IK || H(signing key) || secret (32)
+response = header || 08 || Enc(HKDF(secret, empty, label("device-link-key"), 32), label("device-link"),
+                               vec(device list) || opt(private account key) || u32(number) || vec(contact) for each, identity digest)
+```
+
+The secret never goes through the server. It proves to the new device that the response comes from the device that has read the code, so nobody can add it to a wrong account.
 
 ## Encryption without sessions
 

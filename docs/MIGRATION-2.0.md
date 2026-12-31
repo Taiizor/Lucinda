@@ -37,6 +37,7 @@ Sessions of version 1 end. All users need version 2.0, a new identity and new se
 | `ListActiveSessions()` | `ListPeers()` |
 | Sessions were lost with the process | `SessionStorage` and `StorageKey` |
 | No check of the identity | `GetSafetyNumber`, `VerifySafetyNumber`, `AcceptNewIdentity` |
+| One device per user | `AccountMessaging` for users with several devices |
 | The transport had to know the sender | `ReceiveSealed` finds the sender, `SenderCertificate` names a new one |
 
 ## Options

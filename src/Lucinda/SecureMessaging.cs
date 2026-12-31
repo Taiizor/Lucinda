@@ -1077,6 +1077,69 @@ namespace Lucinda
             }
         }
 
+        // ---------- For AccountMessaging ----------
+        internal SuiteContext Suite => _suite;
+
+        internal SealedStorage? Storage => _storage;
+
+        internal PublicIdentity? LocalIdentity => _identity?.Public;
+
+        internal CryptoResult<byte[]> SendAccountContent(string peerId, byte[] data)
+        {
+            return Run("Encrypting the message", () => Send(peerId, ContentKind.Account, data));
+        }
+
+        /// <summary>Decrypts a message between accounts.</summary>
+        /// <param name="message">The message.</param>
+        /// <param name="nameFor">Returns the name for the sender of a first message.</param>
+        /// <param name="handler">Gets the name and the data before the state changes. The function that it returns runs afterwards.</param>
+        internal CryptoResult<T> ReceiveAccountContent<T>(
+            byte[] message,
+            Func<SealedIdentity, byte[], string> nameFor,
+            Func<string, byte[], Func<T>> handler)
+        {
+            return Run("Decrypting the message", () => Receive(
+                null,
+                message,
+                (name, content) => handler(name, content.Require(ContentKind.Account).Data),
+                (initiator, content) => nameFor(initiator, content.Require(ContentKind.Account).Data)));
+        }
+
+        /// <summary>Decrypts a message between accounts without changing anything.</summary>
+        internal CryptoResult<T> PeekAccountContent<T>(byte[] message, Func<string?, SealedIdentity?, byte[], T> handler)
+        {
+            return Run("Identifying the sender", () =>
+            {
+                (HandshakeHeader? handshake, byte[] body) = Parse(message);
+                (PeerRecord Record, Session Session)? known = FindSession(null, handshake, body);
+                SealedIdentity? initiator = null;
+                TripleRatchet original;
+                if (known != null)
+                {
+                    original = known.Value.Session.Ratchet;
+                }
+                else
+                {
+                    (HandshakeSecrets secrets, initiator, PreKeyRecord signedPreKey) = OpenHandshake(handshake ?? throw NoSessionFor(null));
+                    original = TripleRatchet.CreateResponder(_suite, secrets, signedPreKey);
+                }
+
+                TripleRatchet ratchet = original.Clone();
+                try
+                {
+                    return handler(known?.Record.PeerId, initiator, Decrypt(ratchet, body).Require(ContentKind.Account).Data);
+                }
+                finally
+                {
+                    ratchet.WipeExcept(original);
+                    if (known == null)
+                    {
+                        original.WipeExcept(null);
+                    }
+                }
+            });
+        }
+
         private static Func<byte[]> ReturnData(MessageContent content)
         {
             byte[] data = content.Require(ContentKind.Application).Data;
@@ -1089,7 +1152,12 @@ namespace Lucinda
         /// <param name="handler">
         /// Gets the name of the peer and the content before the state changes. The function that it returns runs afterwards.
         /// </param>
-        private T Receive<T>(string? peerId, byte[] message, Func<string, MessageContent, Func<T>> handler)
+        /// <param name="nameFor">Returns the name for the sender of a first message, when <paramref name="peerId"/> is <c>null</c>.</param>
+        private T Receive<T>(
+            string? peerId,
+            byte[] message,
+            Func<string, MessageContent, Func<T>> handler,
+            Func<SealedIdentity, MessageContent, string>? nameFor = null)
         {
             (HandshakeHeader? handshake, byte[] body) = Parse(message);
             (PeerRecord Record, Session Session)? known = FindSession(peerId, handshake, body);
@@ -1099,7 +1167,7 @@ namespace Lucinda
             }
 
             return handshake != null
-                ? ReceiveHandshake(peerId, handshake, body, handler)
+                ? ReceiveHandshake(peerId, handshake, body, handler, nameFor ?? ((initiator, _) => NameOf(initiator)))
                 : throw NoSessionFor(peerId);
         }
 
@@ -1172,7 +1240,12 @@ namespace Lucinda
             return complete();
         }
 
-        private T ReceiveHandshake<T>(string? peerId, HandshakeHeader header, byte[] body, Func<string, MessageContent, Func<T>> handler)
+        private T ReceiveHandshake<T>(
+            string? peerId,
+            HandshakeHeader header,
+            byte[] body,
+            Func<string, MessageContent, Func<T>> handler,
+            Func<SealedIdentity, MessageContent, string> nameFor)
         {
             (HandshakeSecrets secrets, SealedIdentity initiator, PreKeyRecord signedPreKey) = OpenHandshake(header);
             TripleRatchet initial = TripleRatchet.CreateResponder(_suite, secrets, signedPreKey);
@@ -1182,11 +1255,7 @@ namespace Lucinda
             {
                 // Nothing is stored and no pre-key is used up until the first message has proven to be authentic.
                 MessageContent content = Decrypt(ratchet, body);
-                SealedSender sender = Describe(initiator);
-                string name = peerId ?? sender.PeerId ?? sender.CertifiedName
-                    ?? throw new ProtocolException(
-                        CryptoErrorCode.UnknownSender,
-                        "The sender is unknown. Choose a name with the help of IdentifySender, and pass it to the method for a named peer.");
+                string name = peerId ?? nameFor(initiator, content);
                 PeerRecord? record = CheckIdentity(name, initiator.Identity);
                 complete = handler(name, content);
 
@@ -1231,6 +1300,15 @@ namespace Lucinda
             return Describe(initiator);
         }
 
+        private string NameOf(SealedIdentity initiator)
+        {
+            SealedSender sender = Describe(initiator);
+            return sender.PeerId ?? sender.CertifiedName
+                ?? throw new ProtocolException(
+                    CryptoErrorCode.UnknownSender,
+                    "The sender is unknown. Choose a name with the help of IdentifySender, and pass it to the method for a named peer.");
+        }
+
         private SealedSender Describe(SealedIdentity initiator)
         {
             string? peerId = _peers.Values
@@ -1239,7 +1317,7 @@ namespace Lucinda
             if (initiator.Certificate != null)
             {
                 SenderCertificate certificate = SenderCertificate.Read(initiator.Certificate);
-                if (certificate.Certifies(_suite, initiator.Identity, _options.SenderCertificateKeys, _options.Clock()))
+                if (certificate.Certifies(_suite, initiator.Identity.Digest, _options.SenderCertificateKeys, _options.Clock()))
                 {
                     certifiedName = certificate.UserId;
                 }

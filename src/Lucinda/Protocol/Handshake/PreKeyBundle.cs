@@ -48,6 +48,11 @@ namespace Lucinda.Protocol.Handshake
 
         internal PublicPreKey SignedPreKey { get; }
 
+        internal byte[] GetIdentityDigest(SuiteContext suite)
+        {
+            return PublicIdentity.FromKeys(suite, _agreementKey, _signingKey).Digest;
+        }
+
         internal PublicPreKey? OneTimePreKey { get; }
 
         /// <summary>Serializes the bundle. It contains only public keys.</summary>

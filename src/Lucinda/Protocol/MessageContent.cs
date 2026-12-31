@@ -17,6 +17,9 @@ namespace Lucinda.Protocol
 
         /// <summary>A sender key for a group.</summary>
         GroupKey = 2,
+
+        /// <summary>A message between devices of accounts, see <see cref="Accounts.AccountContent"/>.</summary>
+        Account = 3,
     }
 
     /// <summary>
