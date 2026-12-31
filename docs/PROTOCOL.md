@@ -306,6 +306,11 @@ With type 33 the plaintext is `signature || data`. The signature with the purpos
   timing. On all other platforms both come from the operating system.
 - .NET may copy memory. Lucinda clears keys that it no longer needs, but cannot guarantee that no copy remains.
 
+## Stability
+
+Version 2.0 fixes this format. The files in [`tests/Lucinda.Tests/Formats`](../tests/Lucinda.Tests/Formats) contain sessions, groups, accounts, keys and messages of
+2.0 for each suite, and every later version has to continue them. A change that breaks this needs a new version number in the header, and must still read the old one.
+
 ## Storage
 
 Every record is `Enc(storage key, "Lucinda-2.0/storage", data, name of the record)`. The names contain an HMAC of the peer name instead of the name itself. An encrypted index lists all records, so a wrong

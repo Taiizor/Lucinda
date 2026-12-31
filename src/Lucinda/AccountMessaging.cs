@@ -51,7 +51,6 @@ namespace Lucinda
         // The names of the contacts by the first part of their device addresses.
         private readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
         private OwnAccount? _own;
-        private byte[]? _linkSecret;
         private bool _running;
 
         /// <summary>Initializes a new instance of the <see cref="AccountMessaging"/> class with default options.</summary>
@@ -165,6 +164,9 @@ namespace Lucinda
         /// <summary>Gets the sessions between the devices, so that tests can send unusual messages.</summary>
         internal SecureMessaging Messaging => _messaging;
 
+        /// <summary>Gets or sets the secret of the pending link request. It is only kept in memory. Tests restore the one of an earlier version.</summary>
+        internal byte[]? LinkSecret { get; set; }
+
         // ---------- Devices of the local user ----------
 
         /// <summary>Creates an account with this device as its first one.</summary>
@@ -195,11 +197,11 @@ namespace Lucinda
             {
                 RequireNoAccount();
                 PublicIdentity identity = EnsureIdentity();
-                CryptoHelpers.SecureClear(_linkSecret);
-                _linkSecret = SecureRandom.GenerateBytes(LinkSecretSize);
+                CryptoHelpers.SecureClear(LinkSecret);
+                LinkSecret = SecureRandom.GenerateBytes(LinkSecretSize);
                 using WireWriter writer = new();
                 _suite.WriteHeader(writer);
-                return writer.Byte(LinkRequestType).Raw(identity.AgreementKey).Raw(identity.SigningKeyHash).Raw(_linkSecret).ToArray();
+                return writer.Byte(LinkRequestType).Raw(identity.AgreementKey).Raw(identity.SigningKeyHash).Raw(LinkSecret).ToArray();
             });
         }
 
@@ -265,7 +267,7 @@ namespace Lucinda
                 RequireNoAccount();
                 PublicIdentity identity = _messaging.LocalIdentity
                     ?? throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Call CreateLinkRequest first.");
-                byte[] secret = _linkSecret
+                byte[] secret = LinkSecret
                     ?? throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Call CreateLinkRequest first.");
                 WireReader reader = new(Required(linkResponse, nameof(linkResponse)));
                 _suite.ReadHeader(reader);
@@ -288,8 +290,8 @@ namespace Lucinda
                 payload.End();
                 Array.ForEach(contacts, CommitContact);
                 CommitOwn(new OwnAccount(deviceId, Contact.Create(_suite, string.Empty, devices), privateKey));
-                CryptoHelpers.SecureClear(_linkSecret);
-                _linkSecret = null;
+                CryptoHelpers.SecureClear(LinkSecret);
+                LinkSecret = null;
                 return true;
             });
         }
@@ -671,7 +673,7 @@ namespace Lucinda
             lock (_lock)
             {
                 CryptoHelpers.SecureClear(_own?.PrivateKey);
-                CryptoHelpers.SecureClear(_linkSecret);
+                CryptoHelpers.SecureClear(LinkSecret);
                 _messaging.Dispose();
             }
         }
