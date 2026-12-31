@@ -127,4 +127,77 @@ namespace Lucinda.Tests
             return CryptoResult<string[]>.Success([.. Records.Keys]);
         }
     }
+
+    /// <summary>
+    /// A storage whose operations never complete at once. It fails when two operations overlap, and can be stopped for a while.
+    /// </summary>
+    internal sealed class AsyncTestStorage(TestStorage? content = null) : IAsyncSessionStorage
+    {
+        private TaskCompletionSource? _held;
+        private int _running;
+
+        public TestStorage Content { get; } = content ?? new TestStorage();
+
+        /// <summary>Gets or sets the number of operations that succeed before all others fail.</summary>
+        public int CallsUntilFailure { get; set; } = int.MaxValue;
+
+        /// <summary>Lets all operations wait for <see cref="Release"/>.</summary>
+        public void Hold()
+        {
+            _held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public void Release()
+        {
+            TaskCompletionSource? held = _held;
+            _held = null;
+            held?.SetResult();
+        }
+
+        public ValueTask StoreAsync(string name, byte[] data)
+        {
+            return new ValueTask(Run(() => Content.StoreSession(name, data).Ok()));
+        }
+
+        public ValueTask<byte[]?> LoadAsync(string name)
+        {
+            return new ValueTask<byte[]?>(Run(() => Content.Records.TryGetValue(name, out byte[]? data) ? data.ToArray() : null));
+        }
+
+        public ValueTask DeleteAsync(string name)
+        {
+            return new ValueTask(Run(() => Content.DeleteSession(name).Ok()));
+        }
+
+        public ValueTask<IReadOnlyCollection<string>> ListAsync()
+        {
+            return new ValueTask<IReadOnlyCollection<string>>(Run<IReadOnlyCollection<string>>(() => Content.GetAllSessionIds().Ok()));
+        }
+
+        private Task<T> Run<T>(Func<T> action)
+        {
+            if (Interlocked.Increment(ref _running) != 1)
+            {
+                throw new InvalidOperationException("Two operations use the storage at the same time.");
+            }
+
+            // Like a real storage it does not need the thread of the caller.
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    if (_held is { } held)
+                    {
+                        await held.Task;
+                    }
+
+                    return CallsUntilFailure-- > 0 ? action() : throw new IOException("The disk is full.");
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _running);
+                }
+            });
+        }
+    }
 }

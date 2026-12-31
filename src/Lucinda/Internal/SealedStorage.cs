@@ -10,7 +10,7 @@ using System.Text;
 namespace Lucinda.Internal
 {
     /// <summary>
-    /// Encrypts records before they reach an <see cref="ISessionStorage"/>. The name of a record is authenticated, so
+    /// Encrypts records before they reach an <see cref="IAsyncSessionStorage"/>. The name of a record is authenticated, so
     /// records cannot be exchanged, and it does not reveal the name of the peer.
     /// </summary>
     /// <remarks>
@@ -24,37 +24,44 @@ namespace Lucinda.Internal
         private const string Prefix = "lucinda2-";
         private const string IndexName = Prefix + "index";
         private const string OwnerName = Prefix + "owner";
-        private readonly ISessionStorage _storage;
+        private readonly IAsyncSessionStorage _storage;
         private readonly AuthenticatedCipher _cipher;
         private readonly byte[] _key;
         private readonly byte[] _owner = Utilities.SecureRandom.GenerateBytes(16);
         private readonly SortedSet<string> _names = new(StringComparer.Ordinal);
 
-        public SealedStorage(ISessionStorage storage, AuthenticatedCipher cipher, byte[] key)
+        private SealedStorage(IAsyncSessionStorage storage, AuthenticatedCipher cipher, byte[] key)
         {
             _storage = storage;
             _cipher = cipher;
             _key = key;
-            string[] existing = [.. Check(storage.GetAllSessionIds()).Where(name => name.StartsWith(Prefix, StringComparison.Ordinal))];
+        }
+
+        public static async ValueTask<SealedStorage> Open(IAsyncSessionStorage storage, AuthenticatedCipher cipher, byte[] key)
+        {
+            SealedStorage opened = new(storage, cipher, key);
+            IReadOnlyCollection<string> names = await Access(storage.ListAsync).ConfigureAwait(false);
+            string[] existing = [.. names.Where(name => name.StartsWith(Prefix, StringComparison.Ordinal))];
             if (existing.Length == 0)
             {
-                Seal(IndexName, SerializeIndex(_names));
-                Seal(OwnerName, _owner);
-                return;
+                await opened.WriteIndex(opened._names).ConfigureAwait(false);
             }
-
-            if (!existing.Contains(IndexName))
+            else if (existing.Contains(IndexName))
+            {
+                await opened.ReadIndex(existing).ConfigureAwait(false);
+            }
+            else
             {
                 throw new ProtocolException(CryptoErrorCode.StorageFailed, "The index of the storage is missing.");
             }
 
-            ReadIndex(existing);
-            Seal(OwnerName, _owner);
+            await opened.Write(OwnerName, opened._owner).ConfigureAwait(false);
+            return opened;
         }
 
-        private void ReadIndex(string[] existing)
+        private async ValueTask ReadIndex(string[] existing)
         {
-            WireReader reader = new(Open(IndexName));
+            WireReader reader = new(await Read(IndexName).ConfigureAwait(false));
             int count = reader.Count(4);
             for (int i = 0; i < count; i++)
             {
@@ -71,20 +78,24 @@ namespace Lucinda.Internal
             string[] unlisted = [.. existing.Where(name => name != IndexName && name != OwnerName && !_names.Contains(name))];
             if (unlisted.Length > 0)
             {
-                Array.ForEach(unlisted, name => Open(name));
+                foreach (string name in unlisted)
+                {
+                    await Read(name).ConfigureAwait(false);
+                }
+
                 _names.UnionWith(unlisted);
-                Seal(IndexName, SerializeIndex(_names));
+                await WriteIndex(_names).ConfigureAwait(false);
             }
         }
 
-        public void Store(string kind, string id, byte[] data)
+        public async ValueTask Store(string kind, string id, byte[] data)
         {
             string name = NameFor(kind, id);
-            RequireOwnership();
-            Seal(name, data);
+            await RequireOwnership().ConfigureAwait(false);
+            await Write(name, data).ConfigureAwait(false);
 
             // Another instance may have opened the storage in the meantime. Then the caller must not use the new state.
-            RequireOwnership();
+            await RequireOwnership().ConfigureAwait(false);
             Utilities.CryptoHelpers.SecureClear(data);
             if (_names.Contains(name))
             {
@@ -93,37 +104,48 @@ namespace Lucinda.Internal
 
             try
             {
-                Seal(IndexName, SerializeIndex(_names.Append(name)));
+                await WriteIndex(_names.Append(name)).ConfigureAwait(false);
             }
             catch
             {
-                _storage.DeleteSession(name);
+                try
+                {
+                    await _storage.DeleteAsync(name).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // The first error is the one that matters.
+                }
+
                 throw;
             }
 
             _names.Add(name);
         }
 
-        public byte[]? Load(string kind, string id)
+        public async ValueTask<byte[]?> Load(string kind, string id)
         {
             string name = NameFor(kind, id);
-            return _names.Contains(name) ? Open(name) : null;
+            return _names.Contains(name) ? await Read(name).ConfigureAwait(false) : null;
         }
 
-        public IEnumerable<byte[]> LoadAll(string kind)
+        public async IAsyncEnumerable<byte[]> LoadAll(string kind)
         {
-            return _names.Where(name => name.StartsWith($"{Prefix}{kind}-", StringComparison.Ordinal)).Select(Open);
+            foreach (string name in _names.Where(name => name.StartsWith($"{Prefix}{kind}-", StringComparison.Ordinal)).ToArray())
+            {
+                yield return await Read(name).ConfigureAwait(false);
+            }
         }
 
-        public void Delete(string kind, string id)
+        public async ValueTask Delete(string kind, string id)
         {
             string name = NameFor(kind, id);
             if (_names.Contains(name))
             {
-                RequireOwnership();
-                Seal(IndexName, SerializeIndex(_names.Where(other => other != name)));
+                await RequireOwnership().ConfigureAwait(false);
+                await WriteIndex(_names.Where(other => other != name)).ConfigureAwait(false);
                 _names.Remove(name);
-                Check(_storage.DeleteSession(name));
+                await Access(() => _storage.DeleteAsync(name)).ConfigureAwait(false);
             }
         }
 
@@ -133,39 +155,63 @@ namespace Lucinda.Internal
             return $"{Prefix}{kind}-{Convert.ToHexString(hash, 0, 16).ToLowerInvariant()}";
         }
 
-        private void RequireOwnership()
+        private async ValueTask RequireOwnership()
         {
-            if (!Check(_storage.SessionExists(OwnerName)) || !Utilities.CryptoHelpers.ConstantTimeEquals(Open(OwnerName), _owner))
+            byte[]? owner = await Access(() => _storage.LoadAsync(OwnerName)).ConfigureAwait(false);
+            if (owner == null || !Utilities.CryptoHelpers.ConstantTimeEquals(Decrypt(OwnerName, owner), _owner))
             {
                 throw new ProtocolException(CryptoErrorCode.StorageFailed, "Another instance has opened the storage.");
             }
         }
 
-        private static byte[] SerializeIndex(IEnumerable<string> names)
+        private ValueTask WriteIndex(IEnumerable<string> names)
         {
             string[] all = [.. names];
             using WireWriter writer = new();
             writer.UInt32((uint)all.Length);
             Array.ForEach(all, name => writer.Text(name));
-            return writer.ToArray();
+            return Write(IndexName, writer.ToArray());
         }
 
-        private void Seal(string name, byte[] data)
+        private ValueTask Write(string name, byte[] data)
         {
-            Check(_storage.StoreSession(name, _cipher.Encrypt(_key, Label, data, Encoding.UTF8.GetBytes(name))));
+            byte[] record = _cipher.Encrypt(_key, Label, data, Encoding.UTF8.GetBytes(name));
+            return Access(() => _storage.StoreAsync(name, record));
         }
 
-        private byte[] Open(string name)
+        private async ValueTask<byte[]> Read(string name)
         {
-            return _cipher.TryDecrypt(_key, Label, Check(_storage.LoadSession(name)), Encoding.UTF8.GetBytes(name))
+            byte[]? record = await Access(() => _storage.LoadAsync(name)).ConfigureAwait(false);
+            return record != null
+                ? Decrypt(name, record)
+                : throw new ProtocolException(CryptoErrorCode.StorageFailed, "A stored record is missing.");
+        }
+
+        private byte[] Decrypt(string name, byte[] record)
+        {
+            return _cipher.TryDecrypt(_key, Label, record, Encoding.UTF8.GetBytes(name))
                 ?? throw new ProtocolException(CryptoErrorCode.StorageFailed, "A stored record is damaged, or the storage key is wrong.");
         }
 
-        private static T Check<T>(CryptoResult<T> result)
+        private static async ValueTask<T> Access<T>(Func<ValueTask<T>> action)
         {
-            return result.IsSuccess
-                ? result.Value
-                : throw new ProtocolException(CryptoErrorCode.StorageFailed, result.Error);
+            try
+            {
+                return await action().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not ProtocolException)
+            {
+                throw new ProtocolException(CryptoErrorCode.StorageFailed, ex.Message);
+            }
+        }
+
+        private static async ValueTask Access(Func<ValueTask> action)
+        {
+            await Access(async () =>
+            {
+                await action().ConfigureAwait(false);
+                return true;
+            }).ConfigureAwait(false);
         }
     }
 }

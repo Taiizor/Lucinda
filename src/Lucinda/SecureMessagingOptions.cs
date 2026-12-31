@@ -41,8 +41,14 @@ namespace Lucinda
         public ISessionStorage? SessionStorage { get; set; }
 
         /// <summary>
-        /// Gets or sets the 32-byte key that encrypts the content of <see cref="SessionStorage"/>. It is required together
-        /// with it. Keep the key in the key store of the operating system, or derive it from a password.
+        /// Gets or sets a storage that takes a while, instead of <see cref="SessionStorage"/>. It has the same purpose and needs the same
+        /// <see cref="StorageKey"/>. Create the instance with <see cref="SecureMessaging.OpenAsync"/> or <see cref="AccountMessaging.OpenAsync"/>.
+        /// </summary>
+        /// <value>The default is <c>null</c>.</value>
+        public IAsyncSessionStorage? AsyncSessionStorage { get; set; }
+
+        /// <summary>
+        /// Gets or sets the 32-byte key that encrypts the content of the storage. It is required together with one. Keep the key in the key store of the operating system, or derive it from a password.
         /// </summary>
         public byte[]? StorageKey { get; set; }
 
@@ -135,9 +141,14 @@ namespace Lucinda
             RequirePositive(SignedPreKeyRetention, nameof(SignedPreKeyRetention));
             RequirePositive(StaleSessionLifetime, nameof(StaleSessionLifetime));
             ArgumentNullException.ThrowIfNull(SenderCertificateKeys);
-            if (SessionStorage != null && StorageKey?.Length != 32)
+            if (SessionStorage != null && AsyncSessionStorage != null)
             {
-                throw new ArgumentException("SessionStorage needs a StorageKey of 32 bytes.", nameof(StorageKey));
+                throw new ArgumentException("Only one of SessionStorage and AsyncSessionStorage can be used.", nameof(AsyncSessionStorage));
+            }
+
+            if ((SessionStorage != null || AsyncSessionStorage != null) && StorageKey?.Length != 32)
+            {
+                throw new ArgumentException("A storage needs a StorageKey of 32 bytes.", nameof(StorageKey));
             }
         }
 

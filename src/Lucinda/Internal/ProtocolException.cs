@@ -5,7 +5,6 @@
 
 using Lucinda.Abstractions;
 using System;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace Lucinda.Internal
@@ -51,26 +50,34 @@ namespace Lucinda.Internal
             {
                 return CryptoResult<T>.Success(action());
             }
-            catch (ProtocolException ex)
+            catch (Exception ex) when (ex is not ObjectDisposedException)
             {
-                return CryptoResult<T>.Failure($"{operation} failed: {ex.Message}", ex.Code);
+                return Describe<T>(operation, ex);
             }
-            catch (PlatformNotSupportedException ex)
+        }
+
+#if NET6_0_OR_GREATER
+        public static async ValueTask<CryptoResult<T>> RunAsync<T>(string operation, Func<ValueTask<T>> action)
+        {
+            try
             {
-                return CryptoResult<T>.Failure($"{operation} failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
+                return CryptoResult<T>.Success(await action().ConfigureAwait(false));
             }
-            catch (CryptographicException ex)
+            catch (Exception ex) when (ex is not ObjectDisposedException)
             {
-                return CryptoResult<T>.Failure($"{operation} failed: {ex.Message}", CryptoErrorCode.General);
+                return Describe<T>(operation, ex);
             }
-            catch (ObjectDisposedException)
+        }
+#endif
+
+        private static CryptoResult<T> Describe<T>(string operation, Exception exception)
+        {
+            return CryptoResult<T>.Failure($"{operation} failed: {exception.Message}", exception switch
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                return CryptoResult<T>.Failure($"{operation} failed: {ex.Message}", CryptoErrorCode.General);
-            }
+                ProtocolException protocol => protocol.Code,
+                PlatformNotSupportedException => CryptoErrorCode.AlgorithmUnavailable,
+                _ => CryptoErrorCode.General,
+            });
         }
     }
 }

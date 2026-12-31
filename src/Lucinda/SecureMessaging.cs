@@ -47,7 +47,7 @@ namespace Lucinda
     /// string text = bob.ReceiveMessage("alice", message).Value;
     /// </code>
     /// </example>
-    public sealed class SecureMessaging : IDisposable
+    public sealed partial class SecureMessaging : IDisposable, IAsyncDisposable
     {
         private const string IdentityRecord = "identity";
         private const string PreKeyRecordName = "prekeys";
@@ -59,16 +59,17 @@ namespace Lucinda
         // How far the clock of a peer may be ahead, in milliseconds, before a jump back is taken for a correction.
         private const long MaxClockDifference = 60 * 60 * 1000;
 
+        // Operations that change something run one after the other in the gate. They hold the lock only while they replace the state, so that
+        // reading never waits for the storage.
+        private readonly OperationGate _gate;
         private readonly object _lock = new();
         private readonly SecureMessagingOptions _options;
         private readonly SuiteContext _suite;
-        private readonly SealedStorage? _storage;
+        private SealedStorage? _storage;
         private readonly Dictionary<string, PeerRecord> _peers = new(StringComparer.Ordinal);
         private IdentityKeys? _identity;
         private SenderCertificate? _certificate;
         private PreKeyStore _preKeys = new();
-        private bool _running;
-        private bool _disposed;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="SecureMessaging"/> class with default options.
@@ -88,27 +89,31 @@ namespace Lucinda
         /// <exception cref="PlatformNotSupportedException">An algorithm of the cipher suite is not available.</exception>
         /// <exception cref="InvalidOperationException">The storage cannot be read, or the storage key is wrong.</exception>
         public SecureMessaging(SecureMessagingOptions options)
+            : this(Prepare(options), isAsync: false)
         {
-            ArgumentNullException.ThrowIfNull(options);
-            options.Validate();
-            _options = options.Clone();
+            if (_options.AsyncSessionStorage != null)
+            {
+                throw new ArgumentException("An AsyncSessionStorage needs OpenAsync instead of the constructor.", nameof(options));
+            }
 
+            if (_options.SessionStorage != null)
+            {
+                // The storage is synchronous, so the task is complete already.
+                Open(new SynchronousStorage(_options.SessionStorage)).AsTask().GetAwaiter().GetResult();
+            }
+        }
+
+        private SecureMessaging(SecureMessagingOptions options, bool isAsync)
+        {
+            _options = options;
+            _gate = new OperationGate(nameof(SecureMessaging), isAsync);
             try
             {
                 _suite = SuiteContext.Create(_options.Suite, _options.CryptoProvider);
-                if (_options.SessionStorage != null)
-                {
-                    _storage = new SealedStorage(_options.SessionStorage, _suite.Cipher, _options.StorageKey!);
-                    Load(_storage);
-                }
             }
             catch (ProtocolException ex) when (ex.Code == CryptoErrorCode.AlgorithmUnavailable)
             {
                 throw new PlatformNotSupportedException(ex.Message);
-            }
-            catch (ProtocolException ex)
-            {
-                throw new InvalidOperationException(ex.Message, ex);
             }
         }
 
@@ -144,7 +149,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure when there is an identity already.</returns>
         public CryptoResult<bool> CreateIdentity()
         {
-            return Run("Creating the identity", () => SetIdentity(IdentityKeys.Generate(_suite)));
+            return _gate.Run("Creating the identity", () => CreateIdentityCore());
         }
 
         /// <summary>
@@ -153,7 +158,7 @@ namespace Lucinda
         /// <returns>The serialized identity.</returns>
         public CryptoResult<byte[]> ExportIdentity()
         {
-            return Run("Exporting the identity", () => RequireIdentity().Serialize(_suite));
+            return Read("Exporting the identity", () => RequireIdentity().Serialize(_suite));
         }
 
         /// <summary>
@@ -163,7 +168,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure when there is an identity already.</returns>
         public CryptoResult<bool> ImportIdentity(byte[] identity)
         {
-            return Run("Importing the identity", () => SetIdentity(IdentityKeys.Deserialize(_suite, Required(identity, nameof(identity)))));
+            return _gate.Run("Importing the identity", () => ImportIdentityCore(identity));
         }
 
         /// <summary>
@@ -172,7 +177,7 @@ namespace Lucinda
         /// <returns>The bundle, which contains only public keys.</returns>
         public CryptoResult<PreKeyBundle> CreatePreKeyBundle()
         {
-            return Run("Creating the pre-key bundle", () => CreatePreKeys(1).TakeBundle());
+            return _gate.Run("Creating the pre-key bundle", () => CreatePreKeyBundleCore());
         }
 
         /// <summary>
@@ -182,13 +187,7 @@ namespace Lucinda
         /// <returns>The publication, which contains only public keys.</returns>
         public CryptoResult<PreKeyPublication> CreatePreKeyPublication(int? oneTimePreKeyCount = null)
         {
-            return Run("Creating the pre-key publication", () =>
-            {
-                int count = oneTimePreKeyCount ?? _options.OneTimePreKeyCount;
-                return count >= 0 && count <= _options.MaxOneTimePreKeys
-                    ? CreatePreKeys(count)
-                    : throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"The count must be between 0 and {_options.MaxOneTimePreKeys}.");
-            });
+            return _gate.Run("Creating the pre-key publication", () => CreatePreKeyPublicationCore(oneTimePreKeyCount));
         }
 
         /// <summary>
@@ -198,13 +197,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure.</returns>
         public CryptoResult<bool> RotateSignedPreKey()
         {
-            return Run("Rotating the signed pre-key", () =>
-            {
-                PreKeyStore next = _preKeys.Clone();
-                Rotate(next, force: true);
-                CommitPreKeys(next);
-                return true;
-            });
+            return _gate.Run("Rotating the signed pre-key", () => RotateSignedPreKeyCore());
         }
 
         /// <summary>
@@ -218,27 +211,7 @@ namespace Lucinda
         /// </returns>
         public CryptoResult<bool> InitializeSession(string peerId, PreKeyBundle bundle)
         {
-            return Run("Starting the session", () =>
-            {
-                Guarded.RequireName(peerId, nameof(peerId));
-                Required(bundle, nameof(bundle));
-                IdentityKeys identity = RequireIdentity();
-
-                (HandshakeSecrets secrets, HandshakeHeader header) = Pqxdh.Initiate(_suite, identity, bundle, _certificate?.ToBytes());
-                PublicIdentity remote = PublicIdentity.FromKeys(_suite, bundle.AgreementKey, bundle.SigningKey);
-                PeerRecord? record = CheckIdentity(peerId, remote);
-
-                byte[] serializedHeader = header.ToBytes();
-                long now = Now();
-                Session session = new(
-                    new SessionOrigin(header.GetId(), 0, 0),
-                    TripleRatchet.CreateInitiator(_suite, secrets, bundle.SignedPreKey.AgreementKey),
-                    serializedHeader,
-                    now,
-                    now);
-                CommitPeer(WithSession(peerId, remote, record, session, null));
-                return true;
-            });
+            return _gate.Run("Starting the session", () => InitializeSessionCore(peerId, bundle));
         }
 
         /// <summary>Encrypts a text message.</summary>
@@ -247,9 +220,7 @@ namespace Lucinda
         /// <returns>The message to transport.</returns>
         public CryptoResult<byte[]> SendMessage(string peerId, string message)
         {
-            return message == null
-                ? CryptoResult<byte[]>.Failure("The message cannot be null.", CryptoErrorCode.InvalidArgument)
-                : SendMessage(peerId, Encoding.UTF8.GetBytes(message));
+            return _gate.Run("Encrypting the message", () => SendText(peerId, message));
         }
 
         /// <summary>Encrypts a binary message.</summary>
@@ -258,7 +229,7 @@ namespace Lucinda
         /// <returns>The message to transport.</returns>
         public CryptoResult<byte[]> SendMessage(string peerId, byte[] data)
         {
-            return Run("Encrypting the message", () => Send(peerId, ContentKind.Application, Required(data, nameof(data))));
+            return _gate.Run("Encrypting the message", () => Send(peerId, ContentKind.Application, data));
         }
 
         /// <summary>
@@ -269,7 +240,7 @@ namespace Lucinda
         /// <returns>The text.</returns>
         public CryptoResult<string> ReceiveMessage(string peerId, byte[] message)
         {
-            return Run("Decrypting the message", () => Encoding.UTF8.GetString(Receive<byte[]>(peerId, message, static (_, content) => ReturnData(content))));
+            return _gate.Run("Decrypting the message", () => ReceiveText(peerId, message));
         }
 
         /// <summary>
@@ -280,7 +251,7 @@ namespace Lucinda
         /// <returns>The data.</returns>
         public CryptoResult<byte[]> ReceiveData(string peerId, byte[] message)
         {
-            return Run("Decrypting the message", () => Receive<byte[]>(peerId, message, static (_, content) => ReturnData(content)));
+            return _gate.Run("Decrypting the message", () => Receive(peerId, message, ReturnData));
         }
 
         /// <summary>
@@ -296,15 +267,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure.</returns>
         public CryptoResult<bool> ReceiveData(string peerId, byte[] message, Action<byte[]> store)
         {
-            return Run("Decrypting the message", () =>
-            {
-                Required(store, nameof(store));
-                return Receive<bool>(peerId, message, (_, content) =>
-                {
-                    store(content.Require(ContentKind.Application).Data);
-                    return () => true;
-                });
-            });
+            return _gate.Run("Decrypting the message", () => ReceiveDataCore(peerId, message, WithTask(store)));
         }
 
         /// <summary>
@@ -344,24 +307,7 @@ namespace Lucinda
         /// <returns>The sender and the data.</returns>
         public CryptoResult<SealedMessage> ReceiveSealed(byte[] message, Func<string, GroupSession?>? findGroup = null)
         {
-            return Run("Decrypting the message", () => Receive<SealedMessage>(null, message, (peerId, content) =>
-            {
-                if (content.Kind != ContentKind.GroupKey)
-                {
-                    SealedMessage received = new(peerId, content.Require(ContentKind.Application).Data, null);
-                    return () => received;
-                }
-
-                string groupId = GroupSession.ReadGroupId(_suite, content.Data);
-                GroupSession group = findGroup?.Invoke(groupId)
-                    ?? throw new ProtocolException(CryptoErrorCode.NotAMember, $"The message contains a sender key for the unknown group '{groupId}'.");
-                Func<bool> add = group.PrepareDistribution(peerId, content.Data);
-                return () =>
-                {
-                    add();
-                    return new SealedMessage(peerId, [], groupId);
-                };
-            }));
+            return _gate.Run("Decrypting the message", () => ReceiveSealedCore(message, findGroup));
         }
 
         /// <summary>Decrypts a message as <see cref="ReceiveSealed(byte[], Func{string, GroupSession?}?)"/> does, and lets the application store it before its key is deleted.</summary>
@@ -370,15 +316,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure.</returns>
         public CryptoResult<bool> ReceiveSealed(byte[] message, Action<SealedMessage> store)
         {
-            return Run("Decrypting the message", () =>
-            {
-                Required(store, nameof(store));
-                return Receive<bool>(null, message, (peerId, content) =>
-                {
-                    store(new SealedMessage(peerId, content.Require(ContentKind.Application).Data, null));
-                    return () => true;
-                });
-            });
+            return _gate.Run("Decrypting the message", () => ReceiveSealedCore(message, WithTask(store)));
         }
 
         /// <summary>
@@ -389,7 +327,7 @@ namespace Lucinda
         /// <returns>What is known about the sender.</returns>
         public CryptoResult<SealedSender> IdentifySender(byte[] message)
         {
-            return Run("Identifying the sender", () =>
+            return Read("Identifying the sender", () =>
             {
                 (HandshakeHeader? handshake, byte[] body) = Parse(message);
                 (PeerRecord Record, Session Session)? known = FindSession(null, handshake, body);
@@ -409,18 +347,7 @@ namespace Lucinda
         /// <returns>The message to transport.</returns>
         public CryptoResult<byte[]> SendGroupKey(string peerId, GroupSession group)
         {
-            return Run("Encrypting the group key", () =>
-            {
-                if (!Required(group, nameof(group)).HasParticipant(peerId))
-                {
-                    throw new ProtocolException(CryptoErrorCode.NotAMember, "The peer is not a member of the group.");
-                }
-
-                CryptoResult<byte[]> key = group.CreateDistributionMessage();
-                return key.IsSuccess
-                    ? Send(peerId, ContentKind.GroupKey, key.Value)
-                    : throw new ProtocolException(key.ErrorCode, key.Error);
-            });
+            return _gate.Run("Encrypting the group key", () => SendGroupKeyCore(peerId, group));
         }
 
         /// <summary>
@@ -436,11 +363,7 @@ namespace Lucinda
         /// </returns>
         public CryptoResult<bool> ReceiveGroupKey(string peerId, byte[] message, GroupSession group)
         {
-            return Run("Decrypting the group key", () =>
-            {
-                Required(group, nameof(group));
-                return Receive(peerId, message, (_, content) => group.PrepareDistribution(peerId, content.Require(ContentKind.GroupKey).Data));
-            });
+            return _gate.Run("Decrypting the group key", () => ReceiveGroupKeyCore(peerId, message, group));
         }
 
         /// <summary>
@@ -458,17 +381,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure.</returns>
         public CryptoResult<bool> ReceiveGroupKey(string peerId, byte[] message, GroupSession group, Action storeGroup)
         {
-            return Run("Decrypting the group key", () =>
-            {
-                Required(group, nameof(group));
-                Required(storeGroup, nameof(storeGroup));
-                return Receive<bool>(peerId, message, (_, content) =>
-                {
-                    bool result = group.PrepareDistribution(peerId, content.Require(ContentKind.GroupKey).Data)();
-                    storeGroup();
-                    return () => result;
-                });
-            });
+            return _gate.Run("Decrypting the group key", () => ReceiveGroupKeyCore(peerId, message, group, WithTask(storeGroup)));
         }
 
         /// <summary>Checks whether there is a session with a peer.</summary>
@@ -487,7 +400,7 @@ namespace Lucinda
         /// <returns>The details, or a failure when there is no session.</returns>
         public CryptoResult<SessionInfo> GetSessionInfo(string peerId)
         {
-            return Run("Reading the session", () =>
+            return Read("Reading the session", () =>
             {
                 PeerRecord record = RequirePeer(peerId);
                 Session session = RequireSession(record);
@@ -517,16 +430,7 @@ namespace Lucinda
         /// <returns><c>true</c> when there was a session.</returns>
         public CryptoResult<bool> DeleteSession(string peerId)
         {
-            return Run("Deleting the session", () =>
-            {
-                if (!_peers.TryGetValue(Guarded.RequireName(peerId, nameof(peerId)), out PeerRecord? record) || record.Sessions.Count == 0)
-                {
-                    return false;
-                }
-
-                CommitPeer(record with { Sessions = [] });
-                return true;
-            });
+            return _gate.Run("Deleting the session", () => DeleteSessionCore(peerId));
         }
 
         /// <summary>
@@ -536,18 +440,7 @@ namespace Lucinda
         /// <returns><c>true</c> when the peer was known.</returns>
         public CryptoResult<bool> ForgetPeer(string peerId)
         {
-            return Run("Forgetting the peer", () =>
-            {
-                if (!_peers.TryGetValue(Guarded.RequireName(peerId, nameof(peerId)), out PeerRecord? record))
-                {
-                    return false;
-                }
-
-                _storage?.Delete(PeerRecordName, peerId);
-                _peers.Remove(peerId);
-                WipeSessions(record, null);
-                return true;
-            });
+            return _gate.Run("Forgetting the peer", () => ForgetPeerCore(peerId));
         }
 
         /// <summary>
@@ -558,7 +451,7 @@ namespace Lucinda
         /// <returns>The safety number.</returns>
         public CryptoResult<string> GetSafetyNumber(string peerId)
         {
-            return Run("Computing the safety number", () => SafetyNumber.Compute(RequireIdentity().Public.Digest, RequirePeer(peerId).Identity));
+            return Read("Computing the safety number", () => SafetyNumber.Compute(RequireIdentity().Public.Digest, RequirePeer(peerId).Identity));
         }
 
         /// <summary>
@@ -569,13 +462,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure when the number does not match.</returns>
         public CryptoResult<bool> VerifySafetyNumber(string peerId, string safetyNumber)
         {
-            return Run("Verifying the safety number", () =>
-            {
-                PeerRecord record = RequirePeer(peerId);
-                RequireSafetyNumber(record.Identity, Required(safetyNumber, nameof(safetyNumber)));
-                CommitPeer(record with { IsVerified = true });
-                return true;
-            });
+            return _gate.Run("Verifying the safety number", () => VerifySafetyNumberCore(peerId, safetyNumber));
         }
 
         /// <summary>Checks whether the user has compared the safety number of a peer.</summary>
@@ -597,7 +484,7 @@ namespace Lucinda
         /// <returns>The safety number that applies when the new identity is accepted.</returns>
         public CryptoResult<string> GetPendingSafetyNumber(string peerId)
         {
-            return Run("Computing the safety number", () => SafetyNumber.Compute(RequireIdentity().Public.Digest, RequirePendingIdentity(RequirePeer(peerId))));
+            return Read("Computing the safety number", () => SafetyNumber.Compute(RequireIdentity().Public.Digest, RequirePendingIdentity(RequirePeer(peerId))));
         }
 
         /// <summary>
@@ -610,14 +497,7 @@ namespace Lucinda
         /// <returns><c>true</c>, or a failure when the number does not match.</returns>
         public CryptoResult<bool> AcceptNewIdentity(string peerId, string safetyNumber)
         {
-            return Run("Accepting the identity", () =>
-            {
-                PeerRecord record = RequirePeer(peerId);
-                byte[] identity = RequirePendingIdentity(record);
-                RequireSafetyNumber(identity, Required(safetyNumber, nameof(safetyNumber)));
-                CommitPeer(new PeerRecord(peerId, identity, false, null, record.LastSentAt, 0, []));
-                return true;
-            });
+            return _gate.Run("Accepting the identity", () => AcceptNewIdentityCore(peerId, safetyNumber));
         }
 
         /// <summary>
@@ -625,19 +505,28 @@ namespace Lucinda
         /// </summary>
         public void Dispose()
         {
+            if (_gate.Close())
+            {
+                Wipe();
+            }
+        }
+
+        /// <summary>
+        /// Wipes the keys from memory after the running operation has ended. The content of the storage remains.
+        /// </summary>
+        /// <returns>A task that ends when the keys are wiped.</returns>
+        public async ValueTask DisposeAsync()
+        {
+            if (await _gate.CloseAsync().ConfigureAwait(false))
+            {
+                Wipe();
+            }
+        }
+
+        private void Wipe()
+        {
             lock (_lock)
             {
-                if (_disposed)
-                {
-                    return;
-                }
-
-                if (_running)
-                {
-                    throw new InvalidOperationException("The instance cannot be disposed by a function that it has called.");
-                }
-
-                _disposed = true;
                 foreach (PeerRecord record in _peers.Values)
                 {
                     WipeSessions(record, null);
@@ -650,6 +539,220 @@ namespace Lucinda
             }
         }
 
+        // ---------- Operations ----------
+        private async ValueTask<bool> CreateIdentityCore()
+        {
+            return await SetIdentity(IdentityKeys.Generate(_suite)).ConfigureAwait(false);
+        }
+
+        private async ValueTask<bool> ImportIdentityCore(byte[] identity)
+        {
+            return await SetIdentity(IdentityKeys.Deserialize(_suite, Required(identity, nameof(identity)))).ConfigureAwait(false);
+        }
+
+        private async ValueTask<PreKeyBundle> CreatePreKeyBundleCore()
+        {
+            return (await CreatePreKeys(1).ConfigureAwait(false)).TakeBundle();
+        }
+
+        private async ValueTask<PreKeyPublication> CreatePreKeyPublicationCore(int? oneTimePreKeyCount)
+        {
+            int count = oneTimePreKeyCount ?? _options.OneTimePreKeyCount;
+            return count >= 0 && count <= _options.MaxOneTimePreKeys
+                ? await CreatePreKeys(count).ConfigureAwait(false)
+                : throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"The count must be between 0 and {_options.MaxOneTimePreKeys}.");
+        }
+
+        private async ValueTask<bool> RotateSignedPreKeyCore()
+        {
+            PreKeyStore next = _preKeys.Clone();
+            Rotate(next, force: true);
+            await CommitPreKeys(next).ConfigureAwait(false);
+            return true;
+        }
+
+        private async ValueTask<bool> InitializeSessionCore(string peerId, PreKeyBundle bundle)
+        {
+            Guarded.RequireName(peerId, nameof(peerId));
+            Required(bundle, nameof(bundle));
+            IdentityKeys identity = RequireIdentity();
+
+            (HandshakeSecrets secrets, HandshakeHeader header) = Pqxdh.Initiate(_suite, identity, bundle, _certificate?.ToBytes());
+            PublicIdentity remote = PublicIdentity.FromKeys(_suite, bundle.AgreementKey, bundle.SigningKey);
+            PeerRecord? record = await CheckIdentity(peerId, remote).ConfigureAwait(false);
+
+            byte[] serializedHeader = header.ToBytes();
+            long now = Now();
+            Session session = new(
+                new SessionOrigin(header.GetId(), 0, 0),
+                TripleRatchet.CreateInitiator(_suite, secrets, bundle.SignedPreKey.AgreementKey),
+                serializedHeader,
+                now,
+                now);
+            await CommitPeer(WithSession(peerId, remote, record, session, null)).ConfigureAwait(false);
+            return true;
+        }
+
+        private async ValueTask<byte[]> SendGroupKeyCore(string peerId, GroupSession group)
+        {
+            if (!Required(group, nameof(group)).HasParticipant(peerId))
+            {
+                throw new ProtocolException(CryptoErrorCode.NotAMember, "The peer is not a member of the group.");
+            }
+
+            CryptoResult<byte[]> key = group.CreateDistributionMessage();
+            return key.IsSuccess
+                ? await Send(peerId, ContentKind.GroupKey, key.Value).ConfigureAwait(false)
+                : throw new ProtocolException(key.ErrorCode, key.Error);
+        }
+
+        private async ValueTask<bool> DeleteSessionCore(string peerId)
+        {
+            if (!_peers.TryGetValue(Guarded.RequireName(peerId, nameof(peerId)), out PeerRecord? record) || record.Sessions.Count == 0)
+            {
+                return false;
+            }
+
+            await CommitPeer(record with { Sessions = [] }).ConfigureAwait(false);
+            return true;
+        }
+
+        private async ValueTask<bool> ForgetPeerCore(string peerId)
+        {
+            if (!_peers.TryGetValue(Guarded.RequireName(peerId, nameof(peerId)), out PeerRecord? record))
+            {
+                return false;
+            }
+
+            if (_storage != null)
+            {
+                await _storage.Delete(PeerRecordName, peerId).ConfigureAwait(false);
+            }
+
+            lock (_lock)
+            {
+                _peers.Remove(peerId);
+                WipeSessions(record, null);
+            }
+
+            return true;
+        }
+
+        private async ValueTask<bool> VerifySafetyNumberCore(string peerId, string safetyNumber)
+        {
+            PeerRecord record = RequirePeer(peerId);
+            RequireSafetyNumber(record.Identity, Required(safetyNumber, nameof(safetyNumber)));
+            await CommitPeer(record with { IsVerified = true }).ConfigureAwait(false);
+            return true;
+        }
+
+        private async ValueTask<bool> AcceptNewIdentityCore(string peerId, string safetyNumber)
+        {
+            PeerRecord record = RequirePeer(peerId);
+            byte[] identity = RequirePendingIdentity(record);
+            RequireSafetyNumber(identity, Required(safetyNumber, nameof(safetyNumber)));
+            await CommitPeer(new PeerRecord(peerId, identity, false, null, record.LastSentAt, 0, [])).ConfigureAwait(false);
+            return true;
+        }
+
+        private ValueTask<byte[]> SendText(string peerId, string message)
+        {
+            return message == null
+                ? throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The message cannot be null.")
+                : Send(peerId, ContentKind.Application, Encoding.UTF8.GetBytes(message));
+        }
+
+        private async ValueTask<string> ReceiveText(string peerId, byte[] message)
+        {
+            return Encoding.UTF8.GetString(await Receive(peerId, message, ReturnData).ConfigureAwait(false));
+        }
+
+        private ValueTask<bool> ReceiveDataCore(string peerId, byte[] message, Func<byte[], Task>? store)
+        {
+            Required(store, nameof(store));
+            return Receive<bool>(peerId, message, async (_, content) =>
+            {
+                await store!(content.Require(ContentKind.Application).Data).ConfigureAwait(false);
+                return () => true;
+            });
+        }
+
+        private ValueTask<SealedMessage> ReceiveSealedCore(byte[] message, Func<string, GroupSession?>? findGroup)
+        {
+            return Receive(null, message, (peerId, content) =>
+            {
+                if (content.Kind != ContentKind.GroupKey)
+                {
+                    SealedMessage received = new(peerId, content.Require(ContentKind.Application).Data, null);
+                    return Completed(() => received);
+                }
+
+                string groupId = GroupSession.ReadGroupId(_suite, content.Data);
+                GroupSession group = findGroup?.Invoke(groupId)
+                    ?? throw new ProtocolException(CryptoErrorCode.NotAMember, $"The message contains a sender key for the unknown group '{groupId}'.");
+                Func<bool> add = group.PrepareDistribution(peerId, content.Data);
+                return Completed(() =>
+                {
+                    add();
+                    return new SealedMessage(peerId, [], groupId);
+                });
+            });
+        }
+
+        private ValueTask<bool> ReceiveSealedCore(byte[] message, Func<SealedMessage, Task>? store)
+        {
+            Required(store, nameof(store));
+            return Receive<bool>(null, message, async (peerId, content) =>
+            {
+                await store!(new SealedMessage(peerId, content.Require(ContentKind.Application).Data, null)).ConfigureAwait(false);
+                return () => true;
+            });
+        }
+
+        private ValueTask<bool> ReceiveGroupKeyCore(string peerId, byte[] message, GroupSession group)
+        {
+            Required(group, nameof(group));
+            return Receive(peerId, message, (_, content) =>
+                Completed(group.PrepareDistribution(peerId, content.Require(ContentKind.GroupKey).Data)));
+        }
+
+        private ValueTask<bool> ReceiveGroupKeyCore(string peerId, byte[] message, GroupSession group, Func<Task>? storeGroup)
+        {
+            Required(group, nameof(group));
+            Required(storeGroup, nameof(storeGroup));
+            return Receive<bool>(peerId, message, async (_, content) =>
+            {
+                bool result = group.PrepareDistribution(peerId, content.Require(ContentKind.GroupKey).Data)();
+                await storeGroup!().ConfigureAwait(false);
+                return () => result;
+            });
+        }
+
+        /// <summary>Lets the synchronous methods use the code for asynchronous callbacks.</summary>
+        private static Func<T, Task>? WithTask<T>(Action<T>? action)
+        {
+            return action == null ? null : value =>
+            {
+                action(value);
+                return Task.CompletedTask;
+            };
+        }
+
+        private static Func<Task>? WithTask(Action? action)
+        {
+            return action == null ? null : () =>
+            {
+                action();
+                return Task.CompletedTask;
+            };
+        }
+
+        private static ValueTask<Func<T>> Completed<T>(Func<T> complete)
+        {
+            return new ValueTask<Func<T>>(complete);
+        }
+
+        // ---------- Helpers ----------
         private static T Required<T>(T? value, string name)
             where T : class
         {
@@ -684,36 +787,15 @@ namespace Lucinda
                 : throw new ProtocolException(CryptoErrorCode.NoSession, "There is no session with the peer.");
         }
 
-        private CryptoResult<T> Run<T>(string operation, Func<T> action)
+        /// <summary>
+        /// Runs a function that only reads. It sees the state after the latest complete operation, and does not wait for the storage.
+        /// </summary>
+        private CryptoResult<T> Read<T>(string operation, Func<T> action)
         {
             lock (_lock)
             {
-#if NET7_0_OR_GREATER
-                ObjectDisposedException.ThrowIf(_disposed, this);
-#else
-                if (_disposed)
-                {
-                    throw new ObjectDisposedException(nameof(SecureMessaging));
-                }
-#endif
-                // The lock lets the same thread in again, for example from a storage or a callback. The outer call would then overwrite the
-                // changes of the inner one, and use keys that are wiped already.
-                if (_running)
-                {
-                    return CryptoResult<T>.Failure(
-                        $"{operation} failed: The instance is in use by the function that called this one.",
-                        CryptoErrorCode.InvalidArgument);
-                }
-
-                _running = true;
-                try
-                {
-                    return Guarded.Run(operation, action);
-                }
-                finally
-                {
-                    _running = false;
-                }
+                _gate.ThrowIfClosed();
+                return Guarded.Run(operation, action);
             }
         }
 
@@ -756,7 +838,7 @@ namespace Lucinda
             }
         }
 
-        private bool SetIdentity(IdentityKeys identity)
+        private async ValueTask<bool> SetIdentity(IdentityKeys identity)
         {
             if (_identity != null)
             {
@@ -764,21 +846,29 @@ namespace Lucinda
                 throw new ProtocolException(CryptoErrorCode.InvalidArgument, "There is an identity already.");
             }
 
-            _storage?.Store(IdentityRecord, string.Empty, identity.Serialize(_suite));
-            _identity = identity;
+            if (_storage != null)
+            {
+                await _storage.Store(IdentityRecord, string.Empty, identity.Serialize(_suite)).ConfigureAwait(false);
+            }
+
+            lock (_lock)
+            {
+                _identity = identity;
+            }
+
             return true;
         }
 
-        private void Load(SealedStorage storage)
+        private async ValueTask Load(SealedStorage storage)
         {
-            byte[]? identity = storage.Load(IdentityRecord, string.Empty);
+            byte[]? identity = await storage.Load(IdentityRecord, string.Empty).ConfigureAwait(false);
             if (identity != null)
             {
                 _identity = IdentityKeys.Deserialize(_suite, identity);
                 CryptoHelpers.SecureClear(identity);
             }
 
-            byte[]? preKeys = storage.Load(PreKeyRecordName, string.Empty);
+            byte[]? preKeys = await storage.Load(PreKeyRecordName, string.Empty).ConfigureAwait(false);
             if (preKeys != null)
             {
                 WireReader reader = new(preKeys);
@@ -788,7 +878,7 @@ namespace Lucinda
                 CryptoHelpers.SecureClear(preKeys);
             }
 
-            byte[]? handshakes = storage.Load(HandshakeRecordName, string.Empty);
+            byte[]? handshakes = await storage.Load(HandshakeRecordName, string.Empty).ConfigureAwait(false);
             if (handshakes != null)
             {
                 WireReader reader = new(handshakes);
@@ -797,21 +887,21 @@ namespace Lucinda
                 reader.End();
             }
 
-            foreach (byte[] data in storage.LoadAll(PeerRecordName))
+            await foreach (byte[] data in storage.LoadAll(PeerRecordName).ConfigureAwait(false))
             {
                 PeerRecord record = PeerRecord.Deserialize(_suite, data);
                 _peers.Add(record.PeerId, record);
                 CryptoHelpers.SecureClear(data);
             }
 
-            CleanUp();
+            await CleanUp().ConfigureAwait(false);
         }
 
         /// <summary>
         /// Deletes what expired while the application was not running, and completes a change that a crash interrupted: a session is
         /// stored before its pre-key is marked as used.
         /// </summary>
-        private void CleanUp()
+        private async ValueTask CleanUp()
         {
             PreKeyStore preKeys = _preKeys.Clone();
             bool changed = preKeys.RemoveExpired(Now(), (long)_options.SignedPreKeyRetention.TotalSeconds);
@@ -822,7 +912,7 @@ namespace Lucinda
 
             if (changed)
             {
-                CommitPreKeys(preKeys);
+                await CommitPreKeys(preKeys).ConfigureAwait(false);
             }
 
             foreach (PeerRecord record in _peers.Values.ToArray())
@@ -830,7 +920,7 @@ namespace Lucinda
                 PeerRecord tidy = Tidy(record);
                 if (!ReferenceEquals(tidy, record))
                 {
-                    CommitPeer(tidy);
+                    await CommitPeer(tidy).ConfigureAwait(false);
                 }
             }
         }
@@ -876,13 +966,13 @@ namespace Lucinda
             store.RemoveExpired(Now(), (long)_options.SignedPreKeyRetention.TotalSeconds);
         }
 
-        private PreKeyPublication CreatePreKeys(int count)
+        private async ValueTask<PreKeyPublication> CreatePreKeys(int count)
         {
             IdentityKeys identity = RequireIdentity();
             PreKeyStore next = _preKeys.Clone();
             Rotate(next, force: false);
             List<PublicPreKey> created = next.AddOneTime(_suite, identity, count, _options.MaxOneTimePreKeys, Now());
-            CommitPreKeys(next);
+            await CommitPreKeys(next).ConfigureAwait(false);
             return new PreKeyPublication(
                 _suite.Id,
                 identity.AgreementPublic,
@@ -892,35 +982,49 @@ namespace Lucinda
                 created);
         }
 
-        private void CommitPreKeys(PreKeyStore next)
+        private async ValueTask CommitPreKeys(PreKeyStore next)
         {
-            StorePreKeys(next);
+            await StorePreKeys(next).ConfigureAwait(false);
             ApplyPreKeys(next);
         }
 
-        private void CommitPeer(PeerRecord next)
+        private async ValueTask CommitPeer(PeerRecord next)
         {
-            _storage?.Store(PeerRecordName, next.PeerId, next.Serialize(_suite));
+            if (_storage != null)
+            {
+                await _storage.Store(PeerRecordName, next.PeerId, next.Serialize(_suite)).ConfigureAwait(false);
+            }
+
             ApplyPeer(next);
         }
 
         /// <summary>Stores both or none, as far as the storage permits.</summary>
-        private void CommitPeerAndPreKeys(PeerRecord peer, PreKeyStore preKeys)
+        private async ValueTask CommitPeerAndPreKeys(PeerRecord peer, PreKeyStore preKeys)
         {
-            _storage?.Store(PeerRecordName, peer.PeerId, peer.Serialize(_suite));
+            if (_storage != null)
+            {
+                await _storage.Store(PeerRecordName, peer.PeerId, peer.Serialize(_suite)).ConfigureAwait(false);
+            }
+
             try
             {
-                StorePreKeys(preKeys);
+                await StorePreKeys(preKeys).ConfigureAwait(false);
             }
             catch
             {
                 if (_peers.TryGetValue(peer.PeerId, out PeerRecord? previous))
                 {
-                    _storage?.Store(PeerRecordName, peer.PeerId, previous.Serialize(_suite));
+                    if (_storage != null)
+                    {
+                        await _storage.Store(PeerRecordName, peer.PeerId, previous.Serialize(_suite)).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
-                    _storage?.Delete(PeerRecordName, peer.PeerId);
+                    if (_storage != null)
+                    {
+                        await _storage.Delete(PeerRecordName, peer.PeerId).ConfigureAwait(false);
+                    }
                 }
 
                 throw;
@@ -930,7 +1034,7 @@ namespace Lucinda
             ApplyPreKeys(preKeys);
         }
 
-        private void StorePreKeys(PreKeyStore next)
+        private async ValueTask StorePreKeys(PreKeyStore next)
         {
             if (_storage == null)
             {
@@ -941,37 +1045,43 @@ namespace Lucinda
             using WireWriter handshakes = new();
             _suite.WriteHeader(handshakes);
             next.WriteUsedHandshakes(handshakes);
-            _storage.Store(HandshakeRecordName, string.Empty, handshakes.ToArray());
+            await _storage.Store(HandshakeRecordName, string.Empty, handshakes.ToArray()).ConfigureAwait(false);
             if (!next.HasSameKeysAs(_preKeys))
             {
                 using WireWriter keys = new();
                 _suite.WriteHeader(keys);
                 next.Write(keys);
-                _storage.Store(PreKeyRecordName, string.Empty, keys.ToArray());
+                await _storage.Store(PreKeyRecordName, string.Empty, keys.ToArray()).ConfigureAwait(false);
             }
         }
 
         private void ApplyPreKeys(PreKeyStore next)
         {
-            PreKeyStore previous = _preKeys;
-            _preKeys = next;
-            previous.WipeExcept(next);
+            lock (_lock)
+            {
+                PreKeyStore previous = _preKeys;
+                _preKeys = next;
+                previous.WipeExcept(next);
+            }
         }
 
         private void ApplyPeer(PeerRecord next)
         {
-            _peers.TryGetValue(next.PeerId, out PeerRecord? previous);
-            _peers[next.PeerId] = next;
-            if (previous != null)
+            lock (_lock)
             {
-                WipeSessions(previous, next);
+                _peers.TryGetValue(next.PeerId, out PeerRecord? previous);
+                _peers[next.PeerId] = next;
+                if (previous != null)
+                {
+                    WipeSessions(previous, next);
+                }
             }
         }
 
         /// <summary>
         /// Trusts the first identity of a peer. When a different one shows up later, it is recorded and the operation fails.
         /// </summary>
-        private PeerRecord? CheckIdentity(string peerId, PublicIdentity remote)
+        private async ValueTask<PeerRecord?> CheckIdentity(string peerId, PublicIdentity remote)
         {
             if (CryptoHelpers.ConstantTimeEquals(remote.Digest, RequireIdentity().Public.Digest))
             {
@@ -985,7 +1095,7 @@ namespace Lucinda
 
             if (!CryptoHelpers.ConstantTimeEquals(record.PendingIdentity, remote.Digest))
             {
-                CommitPeer(record with { PendingIdentity = remote.Digest });
+                await CommitPeer(record with { PendingIdentity = remote.Digest }).ConfigureAwait(false);
             }
 
             throw new ProtocolException(
@@ -1034,7 +1144,7 @@ namespace Lucinda
             return !isCorrected && sentAt <= record.PeerSentAt;
         }
 
-        private byte[] Send(string peerId, ContentKind kind, byte[] data)
+        private async ValueTask<byte[]> Send(string peerId, ContentKind kind, byte[] data)
         {
             PeerRecord record = RequirePeer(peerId);
             Session session = RequireSession(record);
@@ -1049,7 +1159,7 @@ namespace Lucinda
             {
                 RatchetLimits limits = Limits();
                 long sentAt = Math.Max(NowInMilliseconds(), record.LastSentAt + 1);
-                byte[] content = MessageContent.Encode(kind, sentAt, data);
+                byte[] content = MessageContent.Encode(kind, sentAt, Required(data, nameof(data)));
                 byte[] body = ratchet.Encrypt(content);
                 ratchet.Prune(limits);
                 CryptoHelpers.SecureClear(content);
@@ -1067,7 +1177,7 @@ namespace Lucinda
 
                 byte[] message = writer.Raw(body).ToArray();
                 Session next = session with { Ratchet = ratchet, LastUsedAt = now };
-                CommitPeer(Tidy(record with { LastSentAt = sentAt, Sessions = [next, .. record.Sessions.Skip(1)] }));
+                await CommitPeer(Tidy(record with { LastSentAt = sentAt, Sessions = [next, .. record.Sessions.Skip(1)] })).ConfigureAwait(false);
                 return message;
             }
             catch
@@ -1084,31 +1194,35 @@ namespace Lucinda
 
         internal PublicIdentity? LocalIdentity => _identity?.Public;
 
-        internal CryptoResult<byte[]> SendAccountContent(string peerId, byte[] data)
+        /// <summary>Encrypts a message between accounts. Without an asynchronous storage the task is complete.</summary>
+        internal Task<CryptoResult<byte[]>> SendAccountContent(string peerId, byte[] data)
         {
-            return Run("Encrypting the message", () => Send(peerId, ContentKind.Account, data));
+            return _gate.RunAsync("Encrypting the message", () => Send(peerId, ContentKind.Account, data), CancellationToken.None);
         }
 
-        /// <summary>Decrypts a message between accounts.</summary>
+        /// <summary>Decrypts a message between accounts. Without an asynchronous storage the task is complete.</summary>
         /// <param name="message">The message.</param>
         /// <param name="nameFor">Returns the name for the sender of a first message.</param>
         /// <param name="handler">Gets the name and the data before the state changes. The function that it returns runs afterwards.</param>
-        internal CryptoResult<T> ReceiveAccountContent<T>(
+        internal Task<CryptoResult<T>> ReceiveAccountContent<T>(
             byte[] message,
-            Func<SealedIdentity, byte[], string> nameFor,
-            Func<string, byte[], Func<T>> handler)
+            Func<SealedIdentity, byte[], ValueTask<string>> nameFor,
+            Func<string, byte[], ValueTask<Func<T>>> handler)
         {
-            return Run("Decrypting the message", () => Receive(
-                null,
-                message,
-                (name, content) => handler(name, content.Require(ContentKind.Account).Data),
-                (initiator, content) => nameFor(initiator, content.Require(ContentKind.Account).Data)));
+            return _gate.RunAsync(
+                "Decrypting the message",
+                () => Receive(
+                    null,
+                    message,
+                    (name, content) => handler(name, content.Require(ContentKind.Account).Data),
+                    (initiator, content) => nameFor(initiator, content.Require(ContentKind.Account).Data)),
+                CancellationToken.None);
         }
 
         /// <summary>Decrypts a message between accounts without changing anything.</summary>
         internal CryptoResult<T> PeekAccountContent<T>(byte[] message, Func<string?, SealedIdentity?, byte[], T> handler)
         {
-            return Run("Identifying the sender", () =>
+            return Read("Identifying the sender", () =>
             {
                 (HandshakeHeader? handshake, byte[] body) = Parse(message);
                 (PeerRecord Record, Session Session)? known = FindSession(null, handshake, body);
@@ -1140,10 +1254,10 @@ namespace Lucinda
             });
         }
 
-        private static Func<byte[]> ReturnData(MessageContent content)
+        private static ValueTask<Func<byte[]>> ReturnData(string peerId, MessageContent content)
         {
             byte[] data = content.Require(ContentKind.Application).Data;
-            return () => data;
+            return Completed(() => data);
         }
 
         /// <summary>Decrypts a message.</summary>
@@ -1153,11 +1267,11 @@ namespace Lucinda
         /// Gets the name of the peer and the content before the state changes. The function that it returns runs afterwards.
         /// </param>
         /// <param name="nameFor">Returns the name for the sender of a first message, when <paramref name="peerId"/> is <c>null</c>.</param>
-        private T Receive<T>(
+        private ValueTask<T> Receive<T>(
             string? peerId,
             byte[] message,
-            Func<string, MessageContent, Func<T>> handler,
-            Func<SealedIdentity, MessageContent, string>? nameFor = null)
+            Func<string, MessageContent, ValueTask<Func<T>>> handler,
+            Func<SealedIdentity, MessageContent, ValueTask<string>>? nameFor = null)
         {
             (HandshakeHeader? handshake, byte[] body) = Parse(message);
             (PeerRecord Record, Session Session)? known = FindSession(peerId, handshake, body);
@@ -1167,7 +1281,7 @@ namespace Lucinda
             }
 
             return handshake != null
-                ? ReceiveHandshake(peerId, handshake, body, handler, nameFor ?? ((initiator, _) => NameOf(initiator)))
+                ? ReceiveHandshake(peerId, handshake, body, handler, nameFor ?? ((initiator, _) => new ValueTask<string>(NameOf(initiator))))
                 : throw NoSessionFor(peerId);
         }
 
@@ -1218,18 +1332,18 @@ namespace Lucinda
                     peerId == null ? "The message does not belong to any session." : "There is no session with the peer.");
         }
 
-        private T ReceiveInSession<T>(PeerRecord record, Session session, byte[] body, Func<string, MessageContent, Func<T>> handler)
+        private async ValueTask<T> ReceiveInSession<T>(PeerRecord record, Session session, byte[] body, Func<string, MessageContent, ValueTask<Func<T>>> handler)
         {
             TripleRatchet ratchet = session.Ratchet.Clone();
             Func<T> complete;
             try
             {
                 MessageContent content = Decrypt(ratchet, body);
-                complete = handler(record.PeerId, content);
+                complete = await handler(record.PeerId, content).ConfigureAwait(false);
 
                 // The peer has the session, so the handshake is no longer needed.
                 Session next = session with { Ratchet = ratchet, PendingHandshake = null, LastUsedAt = Now() };
-                CommitPeer(WithReceived(record, session, next, content.SentAt));
+                await CommitPeer(WithReceived(record, session, next, content.SentAt)).ConfigureAwait(false);
             }
             catch
             {
@@ -1240,12 +1354,12 @@ namespace Lucinda
             return complete();
         }
 
-        private T ReceiveHandshake<T>(
+        private async ValueTask<T> ReceiveHandshake<T>(
             string? peerId,
             HandshakeHeader header,
             byte[] body,
-            Func<string, MessageContent, Func<T>> handler,
-            Func<SealedIdentity, MessageContent, string> nameFor)
+            Func<string, MessageContent, ValueTask<Func<T>>> handler,
+            Func<SealedIdentity, MessageContent, ValueTask<string>> nameFor)
         {
             (HandshakeSecrets secrets, SealedIdentity initiator, PreKeyRecord signedPreKey) = OpenHandshake(header);
             TripleRatchet initial = TripleRatchet.CreateResponder(_suite, secrets, signedPreKey);
@@ -1255,18 +1369,18 @@ namespace Lucinda
             {
                 // Nothing is stored and no pre-key is used up until the first message has proven to be authentic.
                 MessageContent content = Decrypt(ratchet, body);
-                string name = peerId ?? nameFor(initiator, content);
-                PeerRecord? record = CheckIdentity(name, initiator.Identity);
-                complete = handler(name, content);
+                string name = peerId ?? await nameFor(initiator, content).ConfigureAwait(false);
+                PeerRecord? record = await CheckIdentity(name, initiator.Identity).ConfigureAwait(false);
+                complete = await handler(name, content).ConfigureAwait(false);
 
                 long now = Now();
                 byte[] handshakeId = header.GetId();
                 SessionOrigin origin = new(handshakeId, header.SignedPreKeyId, header.OneTimePreKeyId);
                 PreKeyStore preKeys = _preKeys.Clone();
                 preKeys.MarkUsed(header.SignedPreKeyId, header.OneTimePreKeyId, handshakeId);
-                CommitPeerAndPreKeys(
+                await CommitPeerAndPreKeys(
                     WithSession(name, initiator.Identity, record, new Session(origin, ratchet, null, now, now), content.SentAt),
-                    preKeys);
+                    preKeys).ConfigureAwait(false);
             }
             catch
             {

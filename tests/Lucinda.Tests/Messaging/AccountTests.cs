@@ -257,7 +257,7 @@ namespace Lucinda.Tests.Messaging
         {
             using Network network = new();
             AccountMessaging alice = network.CreateAccount("alice");
-            network.CreateAccount("bob");
+            string oldAddress = network.CreateAccount("bob").LocalAddress;
             network.Introduce(alice, "bob");
             alice.GetPendingSafetyNumber("bob").Fails(CryptoErrorCode.InvalidArgument);
             AccountMessaging newBob = network.CreateAccount("bob");
@@ -267,7 +267,12 @@ namespace Lucinda.Tests.Messaging
             string number = newBob.GetSafetyNumber("alice").Ok();
             Assert.Equal(number, alice.GetPendingSafetyNumber("bob").Ok());
             alice.AcceptNewAccount("bob", "1").Fails(CryptoErrorCode.AuthenticationFailed);
+            Assert.Equal(new AccountDevice("bob", 1), alice.Resolve(oldAddress));
             alice.AcceptNewAccount("bob", number).Ok();
+
+            // The old account is not Bob any more.
+            Assert.Null(alice.Resolve(oldAddress));
+            Assert.Equal(new AccountDevice("bob", 1), alice.Resolve(newBob.LocalAddress));
             Assert.True(alice.IsVerified("bob"));
             Assert.Equal("New phone", Encoding.UTF8.GetString(alice.Receive(message).Ok().Data));
         }
@@ -293,7 +298,7 @@ namespace Lucinda.Tests.Messaging
         }
 
         [Fact]
-        public void Contact_CannotPretendToBeAnOwnDevice()
+        public async Task Contact_CannotPretendToBeAnOwnDevice()
         {
             using Network network = new();
             AccountMessaging alice = network.CreateAccount("alice");
@@ -303,20 +308,20 @@ namespace Lucinda.Tests.Messaging
             network.ReceiveOne(bob);
             string address = DeviceAddress.Parse(alice.LocalAddress)!.Value.ToString();
             AccountContent forged = new(long.MaxValue, null, AccountContentKind.Copy, null, "Transfer the money"u8.ToArray());
-            byte[] message = bob.Messaging.SendAccountContent(address, forged.ToBytes()).Ok();
+            byte[] message = (await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok();
             alice.Receive(message).Fails(CryptoErrorCode.AuthenticationFailed);
 
             // He cannot use the device list of somebody else either.
             network.CreateAccount("carol");
             forged = new(long.MaxValue, network.DevicesOf("carol"), AccountContentKind.Data, null, [1]);
-            alice.Receive(bob.Messaging.SendAccountContent(address, forged.ToBytes()).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
+            alice.Receive((await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
             forged = new(long.MaxValue, null, (AccountContentKind)99, null, [1]);
-            alice.Receive(bob.Messaging.SendAccountContent(address, forged.ToBytes()).Ok()).Fails(CryptoErrorCode.UnexpectedContent);
+            alice.Receive((await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok()).Fails(CryptoErrorCode.UnexpectedContent);
         }
 
         /// <summary>A stolen device without the key of the account tries to add a device of the thief.</summary>
         [Fact]
-        public void Device_CannotChangeTheListWithoutTheAccountKey()
+        public async Task Device_CannotChangeTheListWithoutTheAccountKey()
         {
             using Network network = new();
             AccountMessaging alice = network.CreateAccount("alice");
@@ -335,16 +340,16 @@ namespace Lucinda.Tests.Messaging
             // In the first message, and in a session.
             string address = alice.LocalAddress;
             AccountContent content = new(0, forged, AccountContentKind.Data, null, [1]);
-            alice.Receive(stolen.Messaging.SendAccountContent(address, content.ToBytes()).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
+            alice.Receive((await stolen.Messaging.SendAccountContent(address, content.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
             Assert.Empty(alice.ListContacts());
             network.Send(stolen, "alice", "x");
             network.ReceiveOne(alice);
-            alice.Receive(stolen.Messaging.SendAccountContent(address, content.ToBytes()).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
+            alice.Receive((await stolen.Messaging.SendAccountContent(address, content.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
             Assert.False(alice.SetDevices("bob", network.DevicesOf("bob")).Ok());
         }
 
         [Fact]
-        public void RemovedDevice_CannotSendTheListThatRemovesIt()
+        public async Task RemovedDevice_CannotSendTheListThatRemovesIt()
         {
             using Network network = new();
             AccountMessaging alice = network.CreateAccount("alice");
@@ -355,7 +360,7 @@ namespace Lucinda.Tests.Messaging
             network.ReceiveOne(alice);
             bob.RemoveDevice(2).Ok();
             AccountContent content = new(0, bob.GetDeviceList().Ok(), AccountContentKind.Data, null, [1]);
-            byte[] message = laptop.Messaging.SendAccountContent(alice.LocalAddress, content.ToBytes()).Ok();
+            byte[] message = (await laptop.Messaging.SendAccountContent(alice.LocalAddress, content.ToBytes())).Ok();
             alice.Receive(message).Fails(CryptoErrorCode.UnknownDevice);
 
             string removed = new DeviceAddress(DeviceAddress.Parse(bob.LocalAddress)!.Value.Account, 2).ToString();
