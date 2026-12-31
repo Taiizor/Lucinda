@@ -1,0 +1,93 @@
+// <copyright file="ParserTests.cs" company="Lucinda">
+// Copyright (c) Lucinda. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+
+using Lucinda.Abstractions;
+using Lucinda.Asymmetric;
+using Lucinda.Protocol.Handshake;
+using Lucinda.Protocol.SenderKeys;
+using Lucinda.Tests.Messaging;
+using Xunit;
+
+namespace Lucinda.Tests
+{
+    /// <summary>
+    /// Feeds random and damaged data to everything that reads bytes from outside. Nothing may throw, and lengths in the data may not
+    /// lead to large allocations.
+    /// </summary>
+    public class ParserTests
+    {
+        private const int Rounds = 400;
+
+        [Fact]
+        public void DamagedInput_NeverThrowsOrAllocatesMuch()
+        {
+            using MessagingUser alice = new();
+            using MessagingUser bob = new();
+            alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()).Ok();
+            byte[] first = alice.Messaging.SendMessage("bob", "x").Ok();
+            GroupSessionOptions options = new() { CryptoProvider = TestSetup.DefaultProvider };
+            using GroupSession aliceGroup = new("group", "alice", options);
+            using GroupSession bobGroup = new("group", "bob", options);
+            aliceGroup.Initialize().Ok();
+            bobGroup.AddParticipant("alice").Ok();
+            byte[] distribution = aliceGroup.CreateDistributionMessage().Ok();
+            bobGroup.ProcessDistributionMessage("alice", distribution).Ok();
+            byte[] groupMessage = aliceGroup.Encrypt([1]).Ok();
+            EndToEndEncryption e2ee = new(new EndToEndEncryptionOptions { CryptoProvider = TestSetup.DefaultProvider });
+            using AsymmetricKeyPair keys = e2ee.GenerateKeyPair().Ok();
+            byte[] box = e2ee.EncryptData([1], keys.PublicKey).Ok();
+            using RsaEncryption rsa = new(2048);
+            byte[] rsaKey = rsa.ExportPublicKey(KeyFormat.RsaParameters).Ok();
+            byte[] hybrid = new HybridEncryptedData([1, 2], [3, 4]).ToBytes();
+            byte[] publication = bob.Messaging.CreatePreKeyPublication(1).Ok().ToBytes();
+
+            (byte[] Valid, Func<byte[], bool> Parse)[] targets =
+            [
+                (publication, data => PreKeyPublication.FromBytes(data).IsSuccess),
+                (bob.Messaging.CreatePreKeyBundle().Ok().ToBytes(), data => PreKeyBundle.FromBytes(data).IsSuccess),
+                (first, data => bob.Messaging.ReceiveMessage("alice", data).IsSuccess),
+                (groupMessage, data => bobGroup.Decrypt(data).IsSuccess),
+                (distribution, data => bobGroup.ProcessDistributionMessage("alice", data).IsSuccess),
+                (box, data => e2ee.DecryptData(data, keys.PrivateKey).IsSuccess),
+                (keys.PublicKey, data => e2ee.EncryptData([1], data).IsSuccess),
+                (keys.PrivateKey, data => e2ee.DecryptData(box, data).IsSuccess),
+                (alice.Messaging.ExportIdentity().Ok(), data => alice.Messaging.ImportIdentity(data).IsSuccess),
+                (rsaKey, data => rsa.ImportPublicKey(data, KeyFormat.RsaParameters).IsSuccess),
+                (hybrid, data => HybridEncryptedData.FromBytes(data).IsSuccess),
+            ];
+
+            Random random = new(1);
+            foreach ((byte[] valid, Func<byte[], bool> parse) in targets)
+            {
+                for (int round = 0; round < Rounds / targets.Length; round++)
+                {
+                    byte[] data = [.. valid];
+                    switch (round % 4)
+                    {
+                        case 0:
+                            data = data[..random.Next(data.Length)];
+                            break;
+                        case 1:
+                            // Large numbers at places where lengths and counts are.
+                            data.AsSpan(random.Next(Math.Min(data.Length - 4, 200)), 4).Fill((byte)(random.Next(2) == 0 ? 0xFF : 0x7F));
+                            break;
+                        case 2:
+                            random.NextBytes(data.AsSpan(random.Next(data.Length)));
+                            break;
+                        default:
+                            data = new byte[random.Next(300)];
+                            random.NextBytes(data);
+                            break;
+                    }
+
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    parse(data);
+                    long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                    Assert.True(allocated < 50_000_000, $"{allocated} bytes were allocated for {data.Length} bytes of input.");
+                }
+            }
+        }
+    }
+}

@@ -3,227 +3,142 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 
-using FluentAssertions;
 using Lucinda.Abstractions;
+using Lucinda.Providers;
 using Xunit;
 
 namespace Lucinda.Tests
 {
     public class EndToEndEncryptionTests
     {
-        [Fact]
-        public void GenerateKeyPair_ShouldReturnValidKeyPair()
+        private static readonly byte[] Data = "The quick brown fox"u8.ToArray();
+
+        [Theory]
+        [MemberData(nameof(TestSetup.Suites), MemberType = typeof(TestSetup))]
+        public void EncryptAndDecrypt_Work(CipherSuite suite, string provider)
         {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
+            EndToEndEncryption e2ee = Create(suite, provider);
+            using AsymmetricKeyPair bob = e2ee.GenerateKeyPair().Ok();
+            using AsymmetricKeyPair eve = e2ee.GenerateKeyPair().Ok();
+            byte[] encrypted = e2ee.EncryptMessage("Merhaba dünya", bob.PublicKey).Ok();
+            Assert.Equal("Merhaba dünya", e2ee.DecryptMessage(encrypted, bob.PrivateKey).Ok());
+            e2ee.DecryptMessage(encrypted, eve.PrivateKey).Fails(CryptoErrorCode.AuthenticationFailed);
+            Assert.NotEqual(encrypted, e2ee.EncryptMessage("Merhaba dünya", bob.PublicKey).Ok());
+            Assert.Empty(e2ee.DecryptData(e2ee.EncryptData([], bob.PublicKey).Ok(), bob.PrivateKey).Ok());
+        }
 
-            // Act
-            CryptoResult<AsymmetricKeyPair> result = e2ee.GenerateKeyPair();
+        [Theory]
+        [MemberData(nameof(TestSetup.Suites), MemberType = typeof(TestSetup))]
+        public void EveryByte_IsAuthenticated(CipherSuite suite, string provider)
+        {
+            EndToEndEncryption e2ee = Create(suite, provider);
+            using AsymmetricKeyPair bob = e2ee.GenerateKeyPair().Ok();
+            byte[] encrypted = e2ee.EncryptData(Data, bob.PublicKey, [1, 2]).Ok();
+            int step = Math.Max(1, encrypted.Length / 100);
+            for (int position = 0; position < encrypted.Length; position += step)
+            {
+                byte[] forged = [.. encrypted];
+                forged[position] ^= 0x10;
+                Assert.True(e2ee.DecryptData(forged, bob.PrivateKey, [1, 2]).IsFailure, $"Byte {position} is not protected.");
+            }
 
-            // Assert
-            result.IsSuccess.Should().BeTrue();
-            result.Value.PublicKey.Should().NotBeEmpty();
-            result.Value.PrivateKey.Should().NotBeEmpty();
+            e2ee.DecryptData(encrypted, bob.PrivateKey).Fails(CryptoErrorCode.AuthenticationFailed);
+            e2ee.DecryptData(encrypted, bob.PrivateKey, [1]).Fails(CryptoErrorCode.AuthenticationFailed);
+            Assert.Equal(Data, e2ee.DecryptData(encrypted, bob.PrivateKey, [1, 2]).Ok());
         }
 
         [Fact]
-        public void EncryptMessage_AndDecryptMessage_ShouldReturnOriginalMessage()
+        public void Providers_ReadEachOthersMessages()
         {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> keyPair = e2ee.GenerateKeyPair();
-            string originalMessage = "Hello, this is a secret message!";
+            Assert.SkipUnless(DotNetCryptoProvider.IsPostQuantumSupported, "The platform has no ML-KEM.");
+            EndToEndEncryption native = Create(CipherSuite.P384MLKem1024, TestSetup.Native);
+            EndToEndEncryption managed = Create(CipherSuite.P384MLKem1024, TestSetup.Managed);
+            foreach ((EndToEndEncryption a, EndToEndEncryption b) in new[] { (native, managed), (managed, native) })
+            {
+                using AsymmetricKeyPair recipient = a.GenerateKeyPair().Ok();
+                using AsymmetricKeyPair sender = b.GenerateSigningKeyPair().Ok();
+                byte[] message = b.EncryptAndSign(Data, recipient.PublicKey, sender.PrivateKey).Ok();
+                Assert.Equal(Data, a.DecryptAndVerify(message, recipient.PrivateKey, sender.PublicKey).Ok());
 
-            // Act
-            CryptoResult<byte[]> encryptResult = e2ee.EncryptMessage(originalMessage, keyPair.Value.PublicKey);
-            CryptoResult<string> decryptResult = e2ee.DecryptMessage(encryptResult.Value, keyPair.Value.PrivateKey);
+                // Private keys can move to the other implementation as well.
+                Assert.Equal(Data, b.DecryptAndVerify(message, recipient.PrivateKey, sender.PublicKey).Ok());
+                Assert.True(b.VerifySignature(Data, a.SignData(Data, sender.PrivateKey).Ok(), sender.PublicKey).Ok());
+            }
+        }
 
-            // Assert
-            encryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.Value.Should().Be(originalMessage);
+        [Theory]
+        [MemberData(nameof(TestSetup.Suites), MemberType = typeof(TestSetup))]
+        public void Signatures_NeedEveryPart(CipherSuite suite, string provider)
+        {
+            EndToEndEncryption e2ee = Create(suite, provider);
+            using AsymmetricKeyPair alice = e2ee.GenerateSigningKeyPair().Ok();
+            using AsymmetricKeyPair eve = e2ee.GenerateSigningKeyPair().Ok();
+            byte[] signature = e2ee.SignData(Data, alice.PrivateKey).Ok();
+            Assert.True(e2ee.VerifySignature(Data, signature, alice.PublicKey).Ok());
+            Assert.False(e2ee.VerifySignature([.. Data, 0], signature, alice.PublicKey).Ok());
+            Assert.False(e2ee.VerifySignature(Data, signature, eve.PublicKey).Ok());
+
+            // The first bytes belong to the classical signature, the last ones to the post-quantum signature.
+            foreach (int position in new[] { 0, 40, signature.Length - 1 })
+            {
+                byte[] forged = [.. signature];
+                forged[position] ^= 1;
+                Assert.False(e2ee.VerifySignature(Data, forged, alice.PublicKey).Ok());
+            }
+
+            Assert.False(e2ee.VerifySignature(Data, signature[..^1], alice.PublicKey).Ok());
         }
 
         [Fact]
-        public void EncryptData_AndDecryptData_ShouldReturnOriginalData()
+        public void SignedMessage_BindsSenderAndRecipient()
         {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> keyPair = e2ee.GenerateKeyPair();
-            byte[] originalData = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            EndToEndEncryption e2ee = Create(CipherSuite.P384MLKem1024, null);
+            using AsymmetricKeyPair alice = e2ee.GenerateSigningKeyPair().Ok();
+            using AsymmetricKeyPair mallory = e2ee.GenerateSigningKeyPair().Ok();
+            using AsymmetricKeyPair bob = e2ee.GenerateKeyPair().Ok();
+            byte[] message = e2ee.EncryptAndSign(Data, bob.PublicKey, alice.PrivateKey, [7]).Ok();
+            Assert.Equal(Data, e2ee.DecryptAndVerify(message, bob.PrivateKey, alice.PublicKey, [7]).Ok());
+            e2ee.DecryptAndVerify(message, bob.PrivateKey, mallory.PublicKey, [7]).Fails(CryptoErrorCode.AuthenticationFailed);
+            e2ee.DecryptAndVerify(message, bob.PrivateKey, alice.PublicKey).Fails(CryptoErrorCode.AuthenticationFailed);
 
-            // Act
-            CryptoResult<byte[]> encryptResult = e2ee.EncryptData(originalData, keyPair.Value.PublicKey);
-            CryptoResult<byte[]> decryptResult = e2ee.DecryptData(encryptResult.Value, keyPair.Value.PrivateKey);
-
-            // Assert
-            encryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.Value.Should().BeEquivalentTo(originalData);
+            // Signed and unsigned messages are different things.
+            e2ee.DecryptData(message, bob.PrivateKey, [7]).Fails(CryptoErrorCode.InvalidFormat);
+            byte[] unsigned = e2ee.EncryptData(Data, bob.PublicKey).Ok();
+            e2ee.DecryptAndVerify(unsigned, bob.PrivateKey, alice.PublicKey).Fails(CryptoErrorCode.InvalidFormat);
         }
 
         [Fact]
-        public void EncryptData_WithAssociatedData_ShouldDecryptSuccessfully()
+        public void KeysOfAnotherKindOrSuite_AreRejected()
         {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> keyPair = e2ee.GenerateKeyPair();
-            byte[] originalData = "Secret data"u8.ToArray();
-            byte[] associatedData = "Additional authenticated data"u8.ToArray();
-
-            // Act
-            CryptoResult<byte[]> encryptResult = e2ee.EncryptData(originalData, keyPair.Value.PublicKey, associatedData);
-            CryptoResult<byte[]> decryptResult = e2ee.DecryptData(encryptResult.Value, keyPair.Value.PrivateKey, associatedData);
-
-            // Assert
-            encryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.Value.Should().BeEquivalentTo(originalData);
+            EndToEndEncryption e2ee = Create(CipherSuite.P384MLKem1024, null);
+            EndToEndEncryption classical = Create(CipherSuite.ClassicalP384, null);
+            using AsymmetricKeyPair encryption = e2ee.GenerateKeyPair().Ok();
+            using AsymmetricKeyPair signing = e2ee.GenerateSigningKeyPair().Ok();
+            e2ee.EncryptData(Data, signing.PublicKey).Fails(CryptoErrorCode.InvalidFormat);
+            e2ee.EncryptData(Data, encryption.PrivateKey).Fails(CryptoErrorCode.InvalidFormat);
+            e2ee.SignData(Data, encryption.PrivateKey).Fails(CryptoErrorCode.InvalidFormat);
+            classical.EncryptData(Data, encryption.PublicKey).Fails(CryptoErrorCode.InvalidFormat);
+            e2ee.EncryptData(null!, encryption.PublicKey).Fails(CryptoErrorCode.InvalidArgument);
+            e2ee.EncryptData(Data, null!).Fails(CryptoErrorCode.InvalidArgument);
+            e2ee.EncryptMessage(null!, encryption.PublicKey).Fails(CryptoErrorCode.InvalidArgument);
         }
 
         [Fact]
-        public void Encrypt_WithAliceAndBob_ShouldAllowBobToDecrypt()
+        public void DeriveKeyFromPassword_IsRepeatable()
         {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-
-            // Generate key pairs for Alice and Bob
-            CryptoResult<AsymmetricKeyPair> aliceKeyPair = e2ee.GenerateKeyPair();
-            CryptoResult<AsymmetricKeyPair> bobKeyPair = e2ee.GenerateKeyPair();
-
-            string secretMessage = "Hello Bob, this is Alice!";
-
-            // Act - Alice encrypts for Bob
-            CryptoResult<byte[]> encryptResult = e2ee.EncryptMessage(secretMessage, bobKeyPair.Value.PublicKey);
-
-            // Bob decrypts
-            CryptoResult<string> decryptResult = e2ee.DecryptMessage(encryptResult.Value, bobKeyPair.Value.PrivateKey);
-
-            // Assert
-            decryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.Value.Should().Be(secretMessage);
+            (byte[] key, byte[] salt) = EndToEndEncryption.DeriveKeyFromPassword("password").Ok();
+            Assert.Equal(key, EndToEndEncryption.DeriveKeyFromPassword("password", salt).Ok().Key);
+            Assert.NotEqual(key, EndToEndEncryption.DeriveKeyFromPassword("password").Ok().Key);
+            Assert.Equal(32, key.Length);
         }
 
-        [Fact]
-        public void Encrypt_WithWrongPrivateKey_ShouldFail()
+        private static EndToEndEncryption Create(CipherSuite suite, string? provider)
         {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> aliceKeyPair = e2ee.GenerateKeyPair();
-            CryptoResult<AsymmetricKeyPair> bobKeyPair = e2ee.GenerateKeyPair();
-            string message = "Secret message";
-
-            // Act - Encrypt for Alice
-            CryptoResult<byte[]> encryptResult = e2ee.EncryptMessage(message, aliceKeyPair.Value.PublicKey);
-
-            // Try to decrypt with Bob's key (should fail)
-            CryptoResult<string> decryptResult = e2ee.DecryptMessage(encryptResult.Value, bobKeyPair.Value.PrivateKey);
-
-            // Assert
-            decryptResult.IsFailure.Should().BeTrue();
-        }
-
-        [Fact]
-        public void SignData_AndVerifySignature_ShouldSucceed()
-        {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> signingKeyPair = e2ee.GenerateSigningKeyPair();
-            byte[] data = "Data to be signed"u8.ToArray();
-
-            // Act
-            CryptoResult<byte[]> signResult = e2ee.SignData(data, signingKeyPair.Value.PrivateKey);
-            CryptoResult<bool> verifyResult = e2ee.VerifySignature(data, signResult.Value, signingKeyPair.Value.PublicKey);
-
-            // Assert
-            signResult.IsSuccess.Should().BeTrue();
-            verifyResult.IsSuccess.Should().BeTrue();
-            verifyResult.Value.Should().BeTrue();
-        }
-
-        [Fact]
-        public void VerifySignature_WithTamperedData_ShouldReturnFalse()
-        {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> signingKeyPair = e2ee.GenerateSigningKeyPair();
-            byte[] originalData = "Original data"u8.ToArray();
-            byte[] tamperedData = "Tampered data"u8.ToArray();
-
-            // Act
-            CryptoResult<byte[]> signResult = e2ee.SignData(originalData, signingKeyPair.Value.PrivateKey);
-            CryptoResult<bool> verifyResult = e2ee.VerifySignature(tamperedData, signResult.Value, signingKeyPair.Value.PublicKey);
-
-            // Assert
-            verifyResult.IsSuccess.Should().BeTrue();
-            verifyResult.Value.Should().BeFalse(); // Signature should not verify for tampered data
-        }
-
-        [Fact]
-        public void EncryptAndSign_ThenVerifyAndDecrypt_ShouldSucceed()
-        {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            CryptoResult<AsymmetricKeyPair> senderEncryptionKeyPair = e2ee.GenerateKeyPair();
-            CryptoResult<AsymmetricKeyPair> senderSigningKeyPair = e2ee.GenerateSigningKeyPair();
-            CryptoResult<AsymmetricKeyPair> recipientKeyPair = e2ee.GenerateKeyPair();
-            byte[] originalData = "Authenticated encrypted message"u8.ToArray();
-
-            // Act
-            CryptoResult<SignedEncryptedData> encryptAndSignResult = e2ee.EncryptAndSign(
-                originalData,
-                recipientKeyPair.Value.PublicKey,
-                senderSigningKeyPair.Value.PrivateKey);
-
-            CryptoResult<byte[]> verifyAndDecryptResult = e2ee.VerifyAndDecrypt(
-                encryptAndSignResult.Value,
-                recipientKeyPair.Value.PrivateKey,
-                senderSigningKeyPair.Value.PublicKey);
-
-            // Assert
-            encryptAndSignResult.IsSuccess.Should().BeTrue();
-            verifyAndDecryptResult.IsSuccess.Should().BeTrue();
-            verifyAndDecryptResult.Value.Should().BeEquivalentTo(originalData);
-        }
-
-        [Fact]
-        public void DeriveKeyFromPassword_ShouldReturnConsistentKey()
-        {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            string password = "MySecurePassword123!";
-            byte[] salt = new byte[32];
-            new Random(42).NextBytes(salt);
-
-            // Act
-            CryptoResult<(byte[] Key, byte[] Salt)> result1 = e2ee.DeriveKeyFromPassword(password, salt);
-            CryptoResult<(byte[] Key, byte[] Salt)> result2 = e2ee.DeriveKeyFromPassword(password, salt);
-
-            // Assert
-            result1.IsSuccess.Should().BeTrue();
-            result2.IsSuccess.Should().BeTrue();
-            result1.Value.Key.Should().BeEquivalentTo(result2.Value.Key);
-        }
-
-        [Fact]
-        public void DeriveKeyFromPassword_WithDifferentSalts_ShouldReturnDifferentKeys()
-        {
-            // Arrange
-            using EndToEndEncryption e2ee = new();
-            string password = "MySecurePassword123!";
-            byte[] salt1 = new byte[32];
-            byte[] salt2 = new byte[32];
-            new Random(42).NextBytes(salt1);
-            new Random(123).NextBytes(salt2);
-
-            // Act
-            CryptoResult<(byte[] Key, byte[] Salt)> result1 = e2ee.DeriveKeyFromPassword(password, salt1);
-            CryptoResult<(byte[] Key, byte[] Salt)> result2 = e2ee.DeriveKeyFromPassword(password, salt2);
-
-            // Assert
-            result1.IsSuccess.Should().BeTrue();
-            result2.IsSuccess.Should().BeTrue();
-            result1.Value.Key.Should().NotBeEquivalentTo(result2.Value.Key);
+            return new EndToEndEncryption(new EndToEndEncryptionOptions
+            {
+                Suite = suite,
+                CryptoProvider = provider == null ? TestSetup.DefaultProvider : TestSetup.Provider(provider),
+            });
         }
     }
 }
