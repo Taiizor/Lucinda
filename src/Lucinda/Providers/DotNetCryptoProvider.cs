@@ -106,7 +106,24 @@ namespace Lucinda.Providers
                 return encoded;
             }
 
-            public static ECParameters Decode(byte[] encoded)
+            /// <summary>
+            /// Imports a public key. This fails when the point is not on the curve, which rules out invalid-curve attacks.
+            /// </summary>
+            public static T Import<T>(byte[] encoded, Func<ECParameters, T> create)
+            {
+                ECParameters parameters = Decode(encoded);
+                try
+                {
+                    return create(parameters);
+                }
+                catch (PlatformNotSupportedException ex) when (ex.InnerException is CryptographicException)
+                {
+                    // Windows reports an invalid point as if it did not know the curve.
+                    throw new CryptographicException("The P-384 public key is not a point on the curve.", ex);
+                }
+            }
+
+            private static ECParameters Decode(byte[] encoded)
             {
                 if (encoded == null || encoded.Length != EncodedSize || encoded[0] != 0x04)
                 {
@@ -144,8 +161,7 @@ namespace Lucinda.Providers
                     throw new CryptographicException("The private key is not a P-384 key.");
                 }
 
-                // Importing fails when the point is not on the curve, which rules out invalid-curve attacks.
-                using ECDiffieHellman remote = ECDiffieHellman.Create(P384Point.Decode(publicKey));
+                using ECDiffieHellman remote = P384Point.Import(publicKey, ECDiffieHellman.Create);
                 using ECDiffieHellmanPublicKey remotePublicKey = remote.PublicKey;
                 return local.DeriveKeyFromHash(remotePublicKey, HashAlgorithmName.SHA384);
             }
@@ -177,7 +193,7 @@ namespace Lucinda.Providers
 
             public bool Verify(byte[] publicKey, byte[] message, byte[] signature)
             {
-                using ECDsa ecdsa = ECDsa.Create(P384Point.Decode(publicKey));
+                using ECDsa ecdsa = P384Point.Import(publicKey, ECDsa.Create);
                 return ecdsa.VerifyData(message, signature, HashAlgorithmName.SHA384, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
             }
         }

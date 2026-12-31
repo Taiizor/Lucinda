@@ -165,6 +165,8 @@ namespace Lucinda.Tests.Providers
             Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(pair.PrivateKey, offCurve));
             Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(pair.PrivateKey, new byte[97]));
             Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(pair.PrivateKey, []));
+            ISignatureScheme ecdsa = DotNetCryptoProvider.Instance.GetSignature(SignatureAlgorithm.EcdsaP384)!;
+            Assert.ThrowsAny<CryptographicException>(() => ecdsa.Verify(offCurve, [1], new byte[ecdsa.SignatureSize]));
             using ECDiffieHellman p256 = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             Assert.ThrowsAny<CryptographicException>(() => p384.DeriveSharedSecret(p256.ExportPkcs8PrivateKey(), pair.PublicKey));
 
