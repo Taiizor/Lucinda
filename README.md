@@ -3,55 +3,18 @@
 [![NuGet](https://img.shields.io/nuget/v/Lucinda.svg)](https://www.nuget.org/packages/Lucinda/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A comprehensive end-to-end encryption (E2EE) library for .NET, providing secure cryptographic operations including symmetric/asymmetric encryption, key exchange, digital signatures, and secure key management.
+End-to-end encryption (E2EE) for .NET with the published Signal protocols and post-quantum cryptography.
 
-## Features
+- **Conversations**: PQXDH and the Triple Ratchet with encrypted headers. Forward secrecy and post-compromise security, also against
+  quantum computers.
+- **Groups**: sender keys with forward secrecy and hybrid signatures.
+- **Files and single messages**: hybrid encryption and signatures with ML-KEM and ML-DSA.
+- **Building blocks**: AES-GCM, AES-CBC with HMAC, RSA, ECDH, ECDSA, PBKDF2, HKDF.
 
-- **Symmetric Encryption**
-  - AES-GCM (Galois/Counter Mode) - Authenticated encryption
-  - AES-CBC (Cipher Block Chaining) with optional HMAC authentication
-  - Support for 128, 192, and 256-bit keys
+> **Status:** Lucinda implements published protocols and is tested with published test vectors, but nobody has audited it independently.
+> The Signal implementation has been audited and formally analyzed. Take this into account before you protect lives or large values with it.
 
-- **Asymmetric Encryption**
-  - RSA encryption with OAEP padding
-  - Support for 2048, 3072, and 4096-bit keys
-  - Hybrid encryption (RSA + AES-GCM)
-
-- **Key Exchange**
-  - ECDH (Elliptic Curve Diffie-Hellman)
-  - Support for P-256, P-384, and P-521 curves
-
-- **Digital Signatures**
-  - RSA signatures with PSS or PKCS#1 v1.5 padding
-  - ECDSA (Elliptic Curve Digital Signature Algorithm)
-
-- **Key Derivation**
-  - PBKDF2 (Password-Based Key Derivation Function 2)
-  - HKDF (HMAC-based Key Derivation Function)
-
-- **Secure Key Storage**
-  - In-memory key storage with secure clearing
-  - Extensible interface for custom storage backends
-
-- **Signal Protocol-like Secure Messaging**
-  - X3DH (Extended Triple Diffie-Hellman) key agreement
-  - Double Ratchet algorithm for forward-secure messaging
-  - Pre-key bundles for asynchronous session establishment
-  - **Header Encryption**: Protects message metadata (ratchet keys, counters)
-  - **Sender Keys Protocol**: Efficient group messaging with `GroupSession`
-  - Forward Secrecy: Past messages remain secure if keys are compromised
-  - Post-Compromise Security: Future messages become secure after compromise
-  - **Extensibility**: `ICurve25519` and `IEdDSA` interfaces for custom cryptographic providers
-
-## Supported Platforms
-
-| Platform | Version |
-|----------|---------|
-| .NET Standard | 2.0, 2.1 |
-| .NET Framework | 4.8, 4.8.1 |
-| .NET | 6.0, 7.0, 8.0, 9.0, 10.0, 11.0 |
-
-> **Note:** Full functionality (RSA, ECDSA, ECDH, hybrid encryption) requires .NET Core 3.0+ or .NET 5.0+. Signal Protocol features (SecureMessaging, X3DH, Double Ratchet) require .NET 6.0+. On .NET Framework 4.8/4.8.1 and .NET Standard 2.0/2.1, only symmetric encryption (AES-GCM, AES-CBC), key derivation (PBKDF2, HKDF), and utility functions are available.
+Coming from version 1? Read the [migration guide](docs/MIGRATION-2.0.md). Version 2.0 cannot read data of version 1.
 
 ## Installation
 
@@ -59,308 +22,288 @@ A comprehensive end-to-end encryption (E2EE) library for .NET, providing secure 
 dotnet add package Lucinda
 ```
 
-Or via NuGet Package Manager:
+ML-KEM and ML-DSA come from .NET where it has them. On other platforms add the provider package:
 
-```powershell
-Install-Package Lucinda
+```bash
+dotnet add package Lucinda.BouncyCastle
 ```
 
-## Quick Start
+| Platform | Conversations, groups, hybrid encryption | Building blocks |
+|----------|------------------------------------------|-----------------|
+| .NET 10 and later on Linux with OpenSSL 3.5 or later | Built in | Yes |
+| .NET 10 and later on Windows with ML-KEM and ML-DSA in CNG | Built in | Yes |
+| .NET 10 and later on macOS, iOS, Android, and on older systems | With `Lucinda.BouncyCastle` | Yes |
+| .NET 6 to 9 | With `Lucinda.BouncyCastle` | Yes |
+| .NET Framework 4.8, .NET Standard 2.1 | No | AES, PBKDF2, HKDF |
+| .NET Standard 2.0 | No | AES-CBC with HMAC, PBKDF2, HKDF |
 
-### High-Level API
+`DotNetCryptoProvider.IsPostQuantumSupported` tells whether the current platform needs the provider package. Without it Lucinda throws an
+exception; it never falls back to weaker algorithms by itself.
 
-The `EndToEndEncryption` class provides a simplified API for common E2EE scenarios:
+## Conversations
 
 ```csharp
 using Lucinda;
 
-// Create an E2EE instance
-using var e2ee = new EndToEndEncryption();
+using SecureMessaging alice = new();
+using SecureMessaging bob = new();
+alice.CreateIdentity();
+bob.CreateIdentity();
 
-// Generate key pairs for Alice and Bob
-var aliceKeyPair = e2ee.GenerateKeyPair();
-var bobKeyPair = e2ee.GenerateKeyPair();
+// Bob hands out a bundle. He can be offline afterwards.
+var bundle = bob.CreatePreKeyBundle().Value;
 
-// Alice encrypts a message for Bob
-var encrypted = e2ee.EncryptMessage("Hello, Bob!", bobKeyPair.Value.PublicKey);
+// Alice starts a session. Her first message contains everything that Bob needs.
+alice.InitializeSession("bob", bundle);
+byte[] message = alice.SendMessage("bob", "Hello Bob!").Value;
 
-// Bob decrypts the message
-var decrypted = e2ee.DecryptMessage(encrypted.Value, bobKeyPair.Value.PrivateKey);
-Console.WriteLine(decrypted.Value); // "Hello, Bob!"
+Console.WriteLine(bob.ReceiveMessage("alice", message).Value);
+Console.WriteLine(alice.ReceiveMessage("bob", bob.SendMessage("alice", "Hello Alice!").Value).Value);
 ```
 
-### Signal Protocol-like Secure Messaging
+Messages may arrive late, twice, in any order, or not at all. A message that was changed or repeated is rejected and does no harm.
 
-The `SecureMessaging` class provides Signal Protocol-like security with X3DH and Double Ratchet:
+### Pre-keys on a server
+
+A bundle works for one contact. A server can hand out bundles while the user is offline:
+
+```csharp
+using Lucinda;
+using Lucinda.Protocol.Handshake;
+
+using SecureMessaging bob = new();
+bob.CreateIdentity();
+
+// Bob uploads 100 one-time pre-keys.
+byte[] upload = bob.CreatePreKeyPublication(100).Value.ToBytes();
+
+// The server gives every contact another bundle. It adds later uploads with Merge.
+PreKeyPublication publication = PreKeyPublication.FromBytes(upload).Value;
+byte[] forAlice = publication.TakeBundle().ToBytes();
+byte[] forCarol = publication.TakeBundle().ToBytes();
+
+// Alice reads her bundle. The signatures are verified when the session starts.
+PreKeyBundle bundle = PreKeyBundle.FromBytes(forAlice).Value;
+```
+
+### Is it really Bob?
+
+A server could replace a bundle with its own. Both users see the same safety number only when nobody did:
 
 ```csharp
 using Lucinda;
 
-// Alice and Bob setup
-using var alice = new SecureMessaging();
-using var bob = new SecureMessaging();
-
-alice.GenerateIdentityKeyPair();
-bob.GenerateIdentityKeyPair();
-bob.GeneratePreKeyBundle();
-
-// Alice initiates session with Bob's pre-key bundle
-var bobBundle = bob.GetPublicPreKeyBundle();
-alice.InitializeSession("bob", bobBundle.Value);
-
-// Bob creates session from Alice's initial contact
-var initialMessage = alice.GetInitialMessageData("bob");
-bob.CreateSessionFromInitialMessage("alice", initialMessage.Value);
-
-// Send encrypted messages with forward secrecy
-var encrypted = alice.SendMessage("bob", "Hello with forward secrecy!");
-var decrypted = bob.ReceiveMessage("alice", encrypted.Value);
-Console.WriteLine(decrypted.Value); // "Hello with forward secrecy!"
+static void Compare(SecureMessaging alice, string numberThatBobReadsAloud)
+{
+    Console.WriteLine(alice.GetSafetyNumber("bob").Value);
+    bool same = alice.VerifySafetyNumber("bob", numberThatBobReadsAloud).IsSuccess;
+}
 ```
 
-### Group Messaging (Sender Keys Protocol)
+When a known peer shows up with another identity, calls fail with `CryptoErrorCode.IdentityChanged` until the application calls
+`AcceptNewIdentity`.
+
+### Keeping sessions
 
 ```csharp
+using Lucinda;
+using Lucinda.KeyManagement;
+
+static SecureMessaging Open(string directory, byte[] storageKey)
+{
+    // Everything is encrypted with the key before it is stored. Keep the key in the key store of the operating system.
+    return new SecureMessaging(new SecureMessagingOptions
+    {
+        SessionStorage = new FileSessionStorage(directory),
+        StorageKey = storageKey,
+    });
+}
+```
+
+Implement `ISessionStorage` to use a database. Do not restore old copies of the storage, because keys would be used again. When a second instance opens the
+same storage, the first one stops working.
+
+The key of a message is deleted before `ReceiveMessage` returns. To be sure that no message gets lost in a crash, let `ReceiveData` store it first.
+`ReceiveGroupKey` can do the same for a group.
+
+```csharp
+using Lucinda;
+
+static bool Receive(SecureMessaging messaging, byte[] message, Action<byte[]> saveToDatabase)
+{
+    return messaging.ReceiveData("bob", message, saveToDatabase).IsSuccess;
+}
+```
+
+### On every platform
+
+```csharp
+using Lucinda;
+using Lucinda.BouncyCastle;
+
+using SecureMessaging messaging = new(new SecureMessagingOptions
+{
+    CryptoProvider = BouncyCastleCryptoProvider.Instance,
+});
+```
+
+Messages are the same with every provider.
+
+## Groups
+
+Every member encrypts a message once for all. The members send each other their sender keys through their conversations:
+
+```csharp
+using Lucinda;
 using Lucinda.Protocol.SenderKeys;
+using System.Text;
 
-// Create group sessions for each participant
-using var alice = new GroupSession("my-group-123", "alice");
-using var bob = new GroupSession("my-group-123", "bob");
-using var charlie = new GroupSession("my-group-123", "charlie");
+static void Talk(SecureMessaging alice, SecureMessaging bob)
+{
+    using GroupSession aliceGroup = new("book club", "alice");
+    using GroupSession bobGroup = new("book club", "bob");
+    aliceGroup.Initialize();
+    bobGroup.Initialize();
 
-// Initialize sender keys
-alice.Initialize();
-bob.Initialize();
-charlie.Initialize();
+    // Your application decides who belongs to the group. Keys from anybody else are rejected.
+    aliceGroup.AddParticipant("bob");
+    bobGroup.AddParticipant("alice");
 
-// Exchange distribution messages (each participant shares their sender key)
-var aliceDist = alice.CreateDistributionMessage();
-var bobDist = bob.CreateDistributionMessage();
+    // The name of the peer has to be the participant ID.
+    byte[] key = alice.SendGroupKey("bob", aliceGroup).Value;
+    bob.ReceiveGroupKey("alice", key, bobGroup);
 
-alice.ProcessDistributionMessage("bob", bobDist.Value);
-bob.ProcessDistributionMessage("alice", aliceDist.Value);
-
-// Alice sends encrypted message to the group (single encryption for all recipients)
-var groupMessage = alice.Encrypt(Encoding.UTF8.GetBytes("Hello group!"));
-
-// Bob decrypts the group message
-var decrypted = bob.Decrypt(groupMessage.Value);
-Console.WriteLine(Encoding.UTF8.GetString(decrypted.Value)); // "Hello group!"
+    byte[] message = aliceGroup.Encrypt(Encoding.UTF8.GetBytes("Hello group!")).Value;
+    var received = bobGroup.Decrypt(message).Value;
+    Console.WriteLine($"{received.SenderId}: {Encoding.UTF8.GetString(received.Data)}");
+}
 ```
 
-### Symmetric Encryption (AES-GCM)
+After `RemoveParticipant`, and when a key is a week old or was used for 1000 messages, `Encrypt` fails with
+`CryptoErrorCode.RekeyRequired`. Call `ReKey` and send the new key to the remaining members.
+
+## Files and single messages
 
 ```csharp
+using Lucinda;
+
+EndToEndEncryption e2ee = new();
+using var bob = e2ee.GenerateKeyPair().Value;
+using var alice = e2ee.GenerateSigningKeyPair().Value;
+byte[] data = File.ReadAllBytes("report.pdf");
+
+// Only Bob can read it.
+byte[] encrypted = e2ee.EncryptData(data, bob.PublicKey).Value;
+byte[] decrypted = e2ee.DecryptData(encrypted, bob.PrivateKey).Value;
+
+// Only Bob can read it, and he knows that it is from Alice.
+byte[] signed = e2ee.EncryptAndSign(data, bob.PublicKey, alice.PrivateKey).Value;
+byte[] verified = e2ee.DecryptAndVerify(signed, bob.PrivateKey, alice.PublicKey).Value;
+```
+
+There is no forward secrecy here: whoever gets the private key can read all messages. Use `SecureMessaging` for conversations.
+
+## Cipher suites
+
+| Suite | Key agreement | Signatures | Use |
+|-------|---------------|------------|-----|
+| `P384MLKem1024` (default) | ECDH P-384 + ML-KEM-1024 | ECDSA P-384 + ML-DSA-87 | Highest level of every algorithm |
+| `X25519MLKem768` | X25519 + ML-KEM-768 | Ed25519 + ML-DSA-65 | Smaller and faster. Needs `Lucinda.BouncyCastle` |
+| `ClassicalP384` | ECDH P-384 | ECDSA P-384 | No protection against quantum computers |
+
+A hybrid suite is secure as long as one of its two algorithms is. The suite is part of every message and every key, and both sides need the
+same one.
+
+NIST deprecated elliptic curves below 384 bits in December 2026 and disallows them for new protection after 2027
+([announcement](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition)). They may still be one part of a hybrid. This is why the default
+uses P-384, and why version 2.0 no longer uses P-256.
+
+### Size and speed
+
+A message with one character, and the time for a message in each direction with 1 KB each:
+
+| Suite | First message | With key exchange | Without | Round trip |
+|-------|---------------|-------------------|---------|------------|
+| `P384MLKem1024` | 2250 bytes | 1976 bytes | 408 bytes | about 8 ms |
+| `X25519MLKem768` | 1576 bytes | 1528 bytes | 344 bytes | about 1 ms |
+| `ClassicalP384` | 666 bytes | | 392 bytes | about 7 ms |
+
+The times are medians on one shared virtual server with .NET 11 and OpenSSL 3.5. Measure on your own hardware with
+`dotnet run -c Release --project benchmarks/Lucinda.Benchmarks`. `PostQuantumRatchetInterval` makes key exchanges less frequent.
+
+## Building blocks
+
+```csharp
+using Lucinda.KeyDerivation;
+using Lucinda.KeyExchange;
+using Lucinda.Signatures;
 using Lucinda.Symmetric;
 
-// Generate a new key
-using var aes = new AesGcmEncryption(256); // 256-bit key
+byte[] data = "Sensitive data"u8.ToArray();
 
-// Encrypt data
-var plaintext = "Sensitive data"u8.ToArray();
-var encrypted = aes.Encrypt(plaintext);
+// AES-GCM. The associated data is authenticated, but not encrypted.
+using AesGcmEncryption aes = new(256);
+byte[] encrypted = aes.Encrypt(data, associatedData: "header"u8.ToArray()).Value;
+byte[] decrypted = aes.Decrypt(encrypted, "header"u8.ToArray()).Value;
 
-// Decrypt data
-var decrypted = aes.Decrypt(encrypted.Value);
+// A key from a password. Store the salt next to the encrypted data.
+using Pbkdf2KeyDerivation pbkdf2 = new();
+var (key, salt) = pbkdf2.DeriveKeyWithDefaults("correct horse battery staple").Value;
 
-// With associated data (AAD)
-var metadata = "header"u8.ToArray();
-var encryptedWithAad = aes.Encrypt(plaintext, metadata);
-var decryptedWithAad = aes.Decrypt(encryptedWithAad.Value, metadata);
+// ECDSA with P-384.
+using EcdsaSignature signer = new();
+byte[] signature = signer.Sign(data).Value;
+bool valid = signer.Verify(data, signature).Value;
+
+// ECDH with P-384.
+using EcdhKeyExchange alice = new();
+using EcdhKeyExchange bob = new();
+byte[] shared = alice.DeriveKey(bob.GetPublicKey().Value, info: "chat"u8.ToArray()).Value;
 ```
 
-### Hybrid Encryption (RSA + AES)
+`RsaEncryption`, `RsaSignature` and `RsaAesHybridEncryption` are there for other systems that need RSA. RSA offers no protection against quantum
+computers.
 
-```csharp
-using Lucinda.Asymmetric;
+## Errors
 
-using var hybrid = new RsaAesHybridEncryption();
-
-// Generate a key pair
-var keyPair = hybrid.GenerateKeyPair();
-
-// Encrypt (anyone with the public key can encrypt)
-var data = "Large amount of data..."u8.ToArray();
-var encrypted = hybrid.Encrypt(data, keyPair.Value.PublicKey);
-
-// Decrypt (only the private key holder can decrypt)
-var decrypted = hybrid.Decrypt(encrypted.Value, keyPair.Value.PrivateKey);
-```
-
-### Digital Signatures
-
-```csharp
-using Lucinda.Signatures;
-
-// ECDSA signatures
-using var signer = new EcdsaSignature();
-var keyPair = signer.GenerateKeyPair();
-
-var data = "Data to sign"u8.ToArray();
-
-// Sign
-var signature = signer.Sign(data);
-
-// Verify
-var isValid = signer.Verify(data, signature.Value);
-Console.WriteLine(isValid.Value); // true
-```
-
-### Key Derivation from Password
-
-```csharp
-using Lucinda.KeyDerivation;
-
-using var pbkdf2 = new Pbkdf2KeyDerivation();
-
-// Derive a key from a password
-var password = "MySecretPassword";
-var salt = SecureRandom.GenerateSalt(32);
-var derivedKey = pbkdf2.DeriveKey(password, salt, iterations: 600000, derivedKeyLength: 32);
-
-// Use derivedKey.Value for encryption
-```
-
-### HKDF Key Derivation
-
-```csharp
-using Lucinda.KeyDerivation;
-
-using var hkdf = new HkdfKeyDerivation();
-
-// Derive keys from a shared secret
-var sharedSecret = new byte[32]; // From key exchange
-var salt = SecureRandom.GenerateSalt(32);
-var info = "encryption-key"u8.ToArray();
-
-var encryptionKey = hkdf.DeriveKey(sharedSecret, salt, info, 32);
-```
-
-### Key Exchange (ECDH)
-
-```csharp
-using Lucinda.KeyExchange;
-
-// Alice generates her key pair
-using var aliceEcdh = new EcdhKeyExchange();
-var alicePublicKey = aliceEcdh.GetPublicKey();
-
-// Bob generates his key pair
-using var bobEcdh = new EcdhKeyExchange();
-var bobPublicKey = bobEcdh.GetPublicKey();
-
-// Both derive the same shared secret
-var aliceSharedSecret = aliceEcdh.DeriveSharedSecret(bobPublicKey.Value);
-var bobSharedSecret = bobEcdh.DeriveSharedSecret(alicePublicKey.Value);
-// aliceSharedSecret == bobSharedSecret
-```
-
-### Encrypt and Sign (Complete E2EE)
+Methods return a `CryptoResult<T>` instead of throwing. Exceptions are only thrown for invalid options, missing algorithms and disposed objects.
 
 ```csharp
 using Lucinda;
+using Lucinda.Abstractions;
 
-using var e2ee = new EndToEndEncryption();
-
-// Generate keys
-var senderSigningKeyPair = e2ee.GenerateSigningKeyPair();
-var recipientKeyPair = e2ee.GenerateKeyPair();
-
-var message = "Authenticated and encrypted message"u8.ToArray();
-
-// Encrypt and sign
-var signedEncrypted = e2ee.EncryptAndSign(
-    message,
-    recipientKeyPair.Value.PublicKey,
-    senderSigningKeyPair.Value.PrivateKey);
-
-// Verify and decrypt
-var decrypted = e2ee.VerifyAndDecrypt(
-    signedEncrypted.Value,
-    recipientKeyPair.Value.PrivateKey,
-    senderSigningKeyPair.Value.PublicKey);
-
-if (decrypted.IsSuccess)
+static string Read(SecureMessaging messaging, byte[] message)
 {
-    Console.WriteLine("Message verified and decrypted!");
+    CryptoResult<string> result = messaging.ReceiveMessage("bob", message);
+    if (result.IsSuccess)
+    {
+        return result.Value;
+    }
+
+    return result.ErrorCode switch
+    {
+        CryptoErrorCode.DuplicateMessage => "Received again, ignore it.",
+        CryptoErrorCode.IdentityChanged => "Compare the safety number.",
+        CryptoErrorCode.AuthenticationFailed => "Changed on the way, or not for us.",
+        _ => result.Error,
+    };
 }
 ```
 
-## Error Handling
+## What Lucinda does not do
 
-All cryptographic operations return a `CryptoResult<T>` that encapsulates success or failure:
+- It does not hide who talks to whom. The server sees senders, recipients, times and approximate sizes.
+- It does not synchronize several devices of one user. Treat every device as a peer of its own.
+- It does not exchange messages with the Signal app.
+- It does not limit how often somebody starts a session. Your server should, because each start costs the recipient some milliseconds.
+- It cannot protect a device that an attacker controls. Clearing keys from memory is best effort in .NET.
 
-```csharp
-var result = aes.Encrypt(data);
+## Documentation
 
-if (result.IsSuccess)
-{
-    var encrypted = result.Value;
-    // Use encrypted data
-}
-else
-{
-    Console.WriteLine($"Error: {result.Error}");
-}
-
-// Or use pattern matching
-result.Match(
-    onSuccess: data => ProcessData(data),
-    onFailure: error => HandleError(error)
-);
-```
-
-## Security Considerations
-
-1. **Key Management**: Always securely store and protect private keys.
-2. **Random Number Generation**: The library uses `System.Security.Cryptography.RandomNumberGenerator` for cryptographically secure random numbers.
-3. **Memory Security**: Sensitive data (keys, plaintext) is cleared from memory when possible.
-4. **Authenticated Encryption**: Use AES-GCM or enable HMAC with AES-CBC to ensure data integrity.
-5. **Key Sizes**: Use at least 2048-bit RSA keys and 256-bit AES keys for production.
-6. **Password Hashing**: Use PBKDF2 with at least 600,000 iterations for password-based key derivation.
-
-## API Reference
-
-### Main Classes
-
-| Class | Description |
-|-------|-------------|
-| `EndToEndEncryption` | High-level E2EE operations |
-| `AesGcmEncryption` | AES-GCM authenticated encryption |
-| `AesCbcEncryption` | AES-CBC encryption |
-| `RsaEncryption` | RSA asymmetric encryption |
-| `RsaAesHybridEncryption` | Hybrid RSA+AES encryption |
-| `EcdhKeyExchange` | ECDH key exchange |
-| `RsaSignature` | RSA digital signatures |
-| `EcdsaSignature` | ECDSA digital signatures |
-| `Pbkdf2KeyDerivation` | Password-based key derivation |
-| `HkdfKeyDerivation` | HKDF key derivation |
-| `InMemoryKeyStorage` | Secure in-memory key storage |
-| `SecureMessaging` | Signal Protocol-like secure messaging |
-| `X3DHKeyAgreement` | X3DH key agreement protocol |
-| `DoubleRatchet` | Double Ratchet algorithm |
-| `HeaderEncryption` | Header encryption for metadata protection |
-| `GroupSession` | Sender Keys protocol for group messaging |
-
-### Interfaces
-
-| Interface | Description |
-|-----------|-------------|
-| `ISymmetricEncryption` | Contract for symmetric encryption |
-| `IAsymmetricEncryption` | Contract for asymmetric encryption |
-| `IHybridEncryption` | Contract for hybrid encryption |
-| `IKeyExchange` | Contract for key exchange |
-| `IDigitalSignature` | Contract for digital signatures |
-| `IKeyDerivation` | Contract for key derivation |
-| `ISecureKeyStorage` | Contract for secure key storage |
-| `IX3DHKeyAgreement` | Contract for X3DH key agreement |
-| `IDoubleRatchet` | Contract for Double Ratchet |
-| `IKdfChain` | Contract for KDF chain operations |
-| `ISessionStorage` | Contract for session storage |
-| `IHeaderEncryption` | Contract for header encryption |
-| `IGroupSession` | Contract for group messaging sessions |
-| `ICurve25519` | Contract for X25519 key exchange (extensibility) |
-| `IEdDSA` | Contract for Ed25519 signatures (extensibility) |
+- [Protocol](docs/PROTOCOL.md): formats, key derivations, and every difference from the Signal specifications
+- [Migration to 2.0](docs/MIGRATION-2.0.md)
+- [Samples](samples)
+- [Security policy](.github/SECURITY.md)
 
 ## License
 
@@ -369,8 +312,3 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
-
-## Acknowledgments
-
-- Built on .NET's `System.Security.Cryptography` namespace
-- Follows modern cryptographic best practices

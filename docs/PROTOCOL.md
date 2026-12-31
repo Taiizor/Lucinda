@@ -1,0 +1,222 @@
+# Protocol of Lucinda 2.0
+
+This document describes what goes over the wire and how keys are derived, so that others can review it. It follows these specifications:
+
+- [PQXDH](https://signal.org/docs/specifications/pqxdh/), revision 3
+- [Double Ratchet](https://signal.org/docs/specifications/doubleratchet/), revision 4: header encryption (section 4), Sparse Post-Quantum Ratchet
+  (section 5) and Triple Ratchet (section 6)
+
+Lucinda is not compatible with the Signal app. Nobody has audited the implementation or proven its deviations secure.
+
+## Notation
+
+`u16`, `u32` and `i64` are big-endian integers. `vec(x)` is `u32(length) || x`. `opt(x)` is `00`, or `01 || vec(x)`. `text(x)` is `vec` of UTF-8.
+`HKDF(ikm, salt, info, n)` uses SHA-512, as do `H` and `HMAC`. `label(p)` is the ASCII text `Lucinda-2.0/<suite name>/SHA-512/<p>`. An empty salt means 64
+zero bytes.
+
+Every structure starts with `header = 02 || u16(suite)`. A structure of another suite is rejected.
+
+| Suite | `u16` | Suite name | DH | KEM | Signatures |
+|-------|-------|------------|----|-----|------------|
+| `P384MLKem1024` | `0001` | `P384+ML-KEM-1024+ML-DSA-87` | ECDH P-384 | ML-KEM-1024 | ECDSA P-384 with SHA-384, ML-DSA-87 |
+| `X25519MLKem768` | `0002` | `X25519+ML-KEM-768+ML-DSA-65` | X25519 | ML-KEM-768 | Ed25519, ML-DSA-65 |
+| `ClassicalP384` | `8001` | `P384` | ECDH P-384 | none | ECDSA P-384 with SHA-384 |
+
+P-384 public keys are uncompressed points (97 bytes). `DH` with P-384 returns the SHA-384 hash of the x-coordinate, because .NET 6 and 7 cannot return the
+coordinate itself. An all-zero result is rejected.
+
+### Authenticated encryption
+
+`Enc(key, label, plaintext, ad)` is AES-256-CBC with PKCS#7 padding and HMAC in encrypt-then-MAC composition, as the Double Ratchet specification recommends:
+
+```
+encKey (32) || macKey (64) = HKDF(key, empty, label, 96)
+tag = HMAC(macKey, u64(length of ad) || ad || iv || ciphertext), first 32 bytes
+output = iv (16, random) || ciphertext || tag
+```
+
+The specification derives the IV from the message key. Here it is random and sent along, which header encryption needs anyway.
+
+### Signatures
+
+A signature is the concatenation of the signatures of all algorithms of the suite over the same message. It is valid only when all of them are.
+
+```
+message = text("Lucinda-2.0 signature") || text(suite name) || text(purpose) || vec(data)
+```
+
+## Identities and pre-keys
+
+An identity has a DH key and a separate signing key.
+
+```
+identity digest = H(text(label("identity")) || vec(DH key) || vec(H(signing key)))
+pre-key signature data = vec(identity DH key) || i64(id) || vec(DH pre-key) || opt(KEM pre-key)
+```
+
+The purposes are `signed-pre-key` and `one-time-pre-key`. The signed pre-key includes the KEM key that PQXDH calls the last-resort key. A one-time pre-key
+is a pair of a DH key and a KEM key. Signing one-time DH keys goes beyond PQXDH.
+
+An ID is the creation time in milliseconds, or one more than the previous ID. It therefore keeps growing when the identity moves to a new device.
+
+A signed pre-key is replaced after 7 days and kept for 30 more days.
+
+## Handshake
+
+Alice verifies all signatures of the bundle, generates the ephemeral key `EK` and encapsulates to the KEM key of the one-time pre-key, or of the signed pre-key
+when there is none.
+
+```
+DH1 = DH(IK_A, SPK_B)   DH2 = DH(EK_A, IK_B)   DH3 = DH(EK_A, SPK_B)   DH4 = DH(EK_A, OPK_B), if there is one
+
+AD = H(text(label("associated-data")) || vec(digest A) || vec(digest B)
+       || i64(id of SPK_B) || vec(SPK_B) || i64(id of OPK_B or 0) || opt(OPK_B) || opt(KEM key)
+       || vec(EK_A) || opt(KEM ciphertext))
+
+RK_ec || RK_pq || HK_A || NHK_B = HKDF(FF * 32 || DH1 || DH2 || DH3 || [DH4] || [SS], 00 * 64,
+                                       text(label("handshake")) || AD, 128)
+```
+
+PQXDH sets `AD = IK_A || IK_B`, plus the KEM key where necessary. Hashing the transcript covers this and all other public values.
+
+Alice puts this in front of all her messages until Bob answers:
+
+```
+i64(id of SPK_B) || i64(id of OPK_B or 0) || IK_A || H(signing key of A) || EK_A || KEM ciphertext
+```
+
+Bob stores nothing and deletes no key until the first message has been decrypted. Then he deletes the one-time pre-key. A handshake without one is remembered until
+the signed pre-key is deleted, so it cannot be replayed even after the session was deleted. An unknown or used pre-key is an error.
+
+Bob trusts the first identity that uses a name. Another identity under the same name is rejected until the application accepts it.
+
+## Triple Ratchet
+
+Two ratchets produce one key per message each:
+
+```
+message key = HKDF(key of the elliptic ratchet, key of the post-quantum ratchet, label("hybrid-message-key"), 32)
+```
+
+### Elliptic ratchet
+
+This is the Double Ratchet with header encryption. `HK_A` and `NHK_B` are the two shared header keys. The signed pre-key is the first ratchet key of Bob.
+
+```
+RK || CK || NHK = HKDF(DH output, RK, label("elliptic-root"), 96)
+message key = HMAC(CK, 01), first 32 bytes      CK = HMAC(CK, 02), first 32 bytes
+```
+
+### Post-quantum ratchet
+
+This is the Sparse Post-Quantum Ratchet with the deletion of old chains from section 5.7.
+
+```
+start:   RK || CK(A to B) || CK(B to A) = HKDF(RK_pq, empty, label("post-quantum-start"), 96)
+epoch:   RK || CK(A to B) || CK(B to A) = HKDF(epoch key, RK, label("post-quantum-root"), 96)
+message: CK || message key = HKDF(CK, empty, text(label("post-quantum-chain")) || u32(n), 64)
+```
+
+**Difference:** Signal gets the epoch keys from ML-KEM Braid, which encapsulates in two steps so that keys can be sent in small chunks. The ML-KEM functions of .NET
+and OpenSSL do not offer that. Lucinda uses the same alternating roles with whole keys:
+
+1. In odd epochs Alice sends an encapsulation key, in even ones Bob does. It is part of every message until the answer arrives.
+2. The other side encapsulates once and adds the ciphertext to every message until it is confirmed. These messages already use the new epoch.
+3. The first side decapsulates and answers in the new epoch, which confirms it. Then the roles change.
+
+```
+epoch key = HKDF(KEM secret, empty, text(label("post-quantum-epoch")) || u32(epoch) || H(KEM key) || H(ciphertext), 32)
+```
+
+The exchange has no authentication of its own. It is part of the encrypted header, and a state change is only kept when the whole message is authentic. The cost
+is up to 1.6 KB per message instead of a few dozen bytes; the gain is that an exchange needs 1.5 round trips, independent of the number of messages.
+
+### Messages
+
+```
+elliptic part    = DH ratchet key || u32(PN) || u32(N)
+post-quantum part = u32(epoch) || u32(PN) || u32(N) || u8(kind) || KEM key or ciphertext      (not in the classical suite)
+encrypted header = Enc(HK, label("header"), elliptic part || post-quantum part, AD)
+content          = u8(kind of content) || i64(send time) || vec(data) || zeros up to a multiple of 160 bytes
+body             = Enc(message key, label("message"), content, AD || encrypted header)
+
+message = header || 01 || handshake || vec(encrypted header) || body        until the peer answers
+message = header || 02 || vec(encrypted header) || body                     afterwards
+```
+
+The kind of content is `01` for data of the application and `02` for a sender key.
+
+The send time is in milliseconds, and later than that of every earlier message to the same peer.
+
+### Several sessions
+
+Both sides may start a session at the same time, or start a new one while messages of the old one are under way. So several sessions with a peer are kept. A message goes to the session that the peer used for its
+latest message, or to a new session that the local user started since then. The latest message is the one with the latest send time, not the one that arrived last. This compares only times from the clock of the peer with each
+other. A delayed message cannot bring back an old session, and the clocks of the two sides do not have to agree. When the latest known time is more than an hour in the future and the time of a new message is not, the peer has corrected its clock, and the new message counts as the latest. When the clock of a user was ahead by less, and the user
+then corrects it and starts again without the old state, the peer may use the old session until the clock has caught up, which takes at most an hour.
+
+### Receiving
+
+A receiver works on a copy of the state and keeps it only when everything is authentic. An encapsulation key is checked before the message is accepted. An encrypted header can only have a few
+sizes, and any other size is rejected before keys are tried. Up to 1000 messages may be missing in a row. Their keys are kept for 30 days, and at most 2000 per ratchet.
+
+## Groups
+
+Each member has a chain key and a signing key pair for each sender key.
+
+```
+sender key = header || 04 || text(group) || text(sender) || u32(key ID) || i64(generation)
+             || u8(number of replaced keys) || (u32(key ID) || u32(messages)) for each
+             || u32(N) || vec(chain key) || u8(1 for hybrid signatures) || vec(public signing key)
+prefix     = header || 03 || text(group) || text(sender) || u32(key ID) || u32(N)
+message    = prefix || vec(Enc(message key, label("group-message"), content, prefix)) || signature
+```
+
+The chain works like the sending chain of the elliptic ratchet. The signature with the purpose `group-message` covers everything before it. Without hybrid signatures the suite
+name in the signed message is `<suite name>/classical-signature`.
+
+A receiver verifies the signature, moves its chain forward and deletes used keys. Sender keys are only accepted from members, which the application adds and removes.
+
+A new sender key names the last two keys that it replaces, and how many messages were sent with each. A receiver keeps these for late messages for 30 days, and rejects higher message numbers.
+A stolen sender key is therefore useless after its replacement. (Whoever also controls the conversation through which sender keys are sent can block later ones for up to a day.) The generation is the creation time in milliseconds, or one more than that of the previous key. It keeps the order when sender keys arrive
+in another order. One that is more than a day in the future is rejected. A sender key that is sent again never moves a chain back.
+
+Groups have forward secrecy. They recover from a compromise only through new sender keys, which are required after 7 days, after 1000 messages, and when a member is removed. This is the same
+as with Signal. Group messages are signed, so in contrast to conversations they are not deniable.
+
+## Encryption without sessions
+
+```
+sealed = header || u8(32 or 33) || ephemeral DH key || KEM ciphertext
+key    = HKDF(DH output || KEM secret, empty, text(label("sealed-message-key")) || H(sealed) || H(recipient key), 32)
+output = sealed || Enc(key, label("sealed-message"), plaintext, vec(sealed) || vec(associated data))
+```
+
+With type 33 the plaintext is `signature || data`. The signature with the purpose `signed-encrypted-message` covers
+`vec(signing key) || vec(recipient key) || vec(associated data) || vec(data)`.
+
+## Security properties and limits
+
+| Property | Classical attacker | Quantum attacker |
+|----------|--------------------|------------------|
+| Confidentiality of recorded messages | Yes | Yes |
+| Forward secrecy | Per message | Per message |
+| Recovery after a compromise | One round trip | At most two post-quantum exchanges |
+| Bob is authenticated to Alice (signatures) | Yes | Yes |
+| Alice is authenticated to Bob (DH1) | Yes | **No**, as in PQXDH |
+| Sender of a group message | Yes | Yes, with hybrid signatures |
+
+- An attacker with a quantum computer who is active during the handshake could pretend to be Alice. A signature would prevent this, but would take away the deniability of conversations.
+- An encrypted header has another size when it carries a KEM key or a ciphertext. An observer sees when exchanges happen.
+- Whoever has an old copy of the storage and of the storage key can read what the keys in it could read.
+- .NET may copy memory. Lucinda clears keys that it no longer needs, but cannot guarantee that no copy remains.
+
+## Storage
+
+Every record is `Enc(storage key, "Lucinda-2.0/storage", data, name of the record)`. The names contain an HMAC of the peer name instead of the name itself. An encrypted index lists all records, so a wrong
+key and a deleted record are noticed when the storage is opened. It is not noticed when the index or the whole storage was replaced by an older copy.
+
+Another record contains a random value of the instance that opened the storage last. It is compared before and after every change, so an earlier instance fails instead of using the same
+keys again.
+
+The session is written before the pre-key is marked as used. When the application crashes in between, the next start completes the change.

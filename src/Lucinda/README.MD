@@ -224,9 +224,9 @@ A message with one character, and the time for a message in each direction with 
 
 | Suite | First message | With key exchange | Without | Round trip |
 |-------|---------------|-------------------|---------|------------|
-| `P384MLKem1024` | 2250 bytes | 1976 bytes | 408 bytes | 7.5 ms |
-| `X25519MLKem768` | 1576 bytes | 1528 bytes | 344 bytes | 1.1 ms |
-| `ClassicalP384` | 666 bytes | | 392 bytes | 7.1 ms |
+| `P384MLKem1024` | 2250 bytes | 1976 bytes | 408 bytes | about 8 ms |
+| `X25519MLKem768` | 1576 bytes | 1528 bytes | 344 bytes | about 1 ms |
+| `ClassicalP384` | 666 bytes | | 392 bytes | about 7 ms |
 
 The times are medians on one shared virtual server with .NET 11 and OpenSSL 3.5. Measure on your own hardware with
 `dotnet run -c Release --project benchmarks/Lucinda.Benchmarks`. `PostQuantumRatchetInterval` makes key exchanges less frequent.

@@ -1,0 +1,104 @@
+name: "Test"
+
+on:
+    push:
+    pull_request:
+        branches: ["develop"]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: test-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    test:
+        name: ${{ matrix.os }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, windows-latest, macos-latest]
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: |
+                      8.0.x
+                      9.0.x
+                      10.0.x
+                      11.0.x
+
+            - name: Build
+              run: dotnet build Lucinda.slnx
+
+            - name: Test on .NET
+              run: dotnet test --project tests/Lucinda.Tests --no-build
+
+            # On Windows this includes .NET Framework 4.8.1.
+            - name: Test the .NET Standard 2.0 and .NET Framework assets
+              run: dotnet test --project tests/Lucinda.Tests.Legacy --no-build
+
+            - name: Test the .NET Standard 2.1 asset
+              run: dotnet test --project tests/Lucinda.Tests.Legacy --framework net10.0 -p:LegacyAsset=netstandard2.1
+
+    # The runner images have an older OpenSSL, so the native ML-KEM and ML-DSA would never be tested.
+    native-post-quantum:
+        name: OpenSSL 3.5
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        container: mcr.microsoft.com/dotnet/sdk:11.0
+        env:
+            LUCINDA_REQUIRE_NATIVE_PQC: "1"
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Test
+              run: dotnet test --project tests/Lucinda.Tests --framework net11.0
+
+    native-aot:
+        name: Native AOT
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: 11.0.x
+
+            - name: Publish
+              run: dotnet publish samples/Lucinda.Samples.SecureMessaging -c Release -r linux-x64 -p:SampleAot=true -o publish
+
+            - name: Run
+              run: ./publish/Lucinda.Samples.SecureMessaging
+
+    pack:
+        name: Pack
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: 11.0.x
+
+            # Lucinda creates its package during the build (GeneratePackageOnBuild).
+            - name: Pack
+              run: |
+                  dotnet build src/Lucinda -c Release
+                  dotnet pack src/Lucinda.BouncyCastle -c Release -o packages
+                  cp src/Lucinda/bin/Release/*.nupkg src/Lucinda/bin/Release/*.snupkg packages/
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: packages
+                  path: packages

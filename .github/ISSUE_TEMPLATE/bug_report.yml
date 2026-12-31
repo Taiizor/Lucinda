@@ -72,6 +72,10 @@ body:
           label: Affected Component
           description: Which component of Lucinda is affected?
           options:
+              - Conversations (SecureMessaging)
+              - Groups (GroupSession)
+              - EndToEndEncryption API
+              - Lucinda.BouncyCastle
               - Symmetric Encryption (AES-GCM/AES-CBC)
               - Asymmetric Encryption (RSA)
               - Hybrid Encryption (RSA+AES)
@@ -79,7 +83,6 @@ body:
               - Key Exchange (ECDH)
               - Digital Signatures (ECDSA/RSA-PSS)
               - Key Storage
-              - EndToEndEncryption API
               - Utilities (Hashing/HMAC)
               - Other
       validations:
