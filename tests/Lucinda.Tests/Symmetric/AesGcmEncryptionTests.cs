@@ -3,7 +3,6 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 
-using FluentAssertions;
 using Lucinda.Abstractions;
 using Lucinda.Symmetric;
 using Xunit;
@@ -23,9 +22,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> result = aes.Encrypt(plaintext);
 
             // Assert
-            result.IsSuccess.Should().BeTrue();
-            result.Value.Should().NotBeEmpty();
-            result.Value.Length.Should().BeGreaterThan(plaintext.Length);
+            Assert.True(result.IsSuccess);
+            Assert.Equal(12 + plaintext.Length + 16, result.Value.Length); // nonce, ciphertext and tag
         }
 
         [Fact]
@@ -40,8 +38,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> decryptResult = aes.Decrypt(encryptResult.Value);
 
             // Assert
-            decryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.Value.Should().BeEquivalentTo(plaintext);
+            Assert.True(decryptResult.IsSuccess);
+            Assert.Equal(plaintext, decryptResult.Value);
         }
 
         [Fact]
@@ -57,8 +55,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> decryptResult = aes.Decrypt(encryptResult.Value, associatedData);
 
             // Assert
-            decryptResult.IsSuccess.Should().BeTrue();
-            decryptResult.Value.Should().BeEquivalentTo(plaintext);
+            Assert.True(decryptResult.IsSuccess);
+            Assert.Equal(plaintext, decryptResult.Value);
         }
 
         [Fact]
@@ -75,7 +73,7 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> decryptResult = aes.Decrypt(encryptResult.Value, wrongAssociatedData);
 
             // Assert
-            decryptResult.IsFailure.Should().BeTrue();
+            Assert.True(decryptResult.IsFailure);
         }
 
         [Fact]
@@ -88,8 +86,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> result = aes.GenerateKey();
 
             // Assert
-            result.IsSuccess.Should().BeTrue();
-            result.Value.Length.Should().Be(32); // 256 bits = 32 bytes
+            Assert.True(result.IsSuccess);
+            Assert.Equal(32, result.Value.Length); // 256 bits = 32 bytes
         }
 
         [Fact]
@@ -102,8 +100,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> result = aes.GenerateIV();
 
             // Assert
-            result.IsSuccess.Should().BeTrue();
-            result.Value.Length.Should().Be(12); // GCM nonce size
+            Assert.True(result.IsSuccess);
+            Assert.Equal(12, result.Value.Length); // GCM nonce size
         }
 
         [Theory]
@@ -116,8 +114,8 @@ namespace Lucinda.Tests.Symmetric
             using AesGcmEncryption aes = new(keySize);
 
             // Assert
-            aes.KeySizeInBits.Should().Be(keySize);
-            aes.AlgorithmName.Should().Contain($"AES-GCM-{keySize}");
+            Assert.Equal(keySize, aes.KeySizeInBits);
+            Assert.Contains($"AES-GCM-{keySize}", aes.AlgorithmName);
         }
 
         [Fact]
@@ -136,8 +134,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> decrypted = aes2.Decrypt(encrypted.Value);
 
             // Assert
-            decrypted.IsSuccess.Should().BeTrue();
-            decrypted.Value.Should().BeEquivalentTo(plaintext);
+            Assert.True(decrypted.IsSuccess);
+            Assert.Equal(plaintext, decrypted.Value);
         }
 
         [Fact]
@@ -150,8 +148,8 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> result = aes.Encrypt(null!);
 
             // Assert
-            result.IsFailure.Should().BeTrue();
-            result.Error.Should().Contain("null");
+            Assert.True(result.IsFailure);
+            Assert.Contains("null", result.Error);
         }
 
         [Fact]
@@ -169,7 +167,7 @@ namespace Lucinda.Tests.Symmetric
             CryptoResult<byte[]> decryptResult = aes.Decrypt(ciphertext);
 
             // Assert
-            decryptResult.IsFailure.Should().BeTrue();
+            Assert.True(decryptResult.IsFailure);
         }
     }
 }
