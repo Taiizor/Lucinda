@@ -33,7 +33,7 @@ dotnet add package Lucinda.BouncyCastle
 | .NET 10 and later on Linux with OpenSSL 3.5 or later | Built in | Yes |
 | .NET 10 and later on Windows with ML-KEM and ML-DSA in CNG | Built in | Yes |
 | .NET 10 and later on macOS, iOS, Android, and on older systems | With `Lucinda.BouncyCastle` | Yes |
-| .NET 6 to 9 | With `Lucinda.BouncyCastle` | Yes |
+| .NET 6 to 9 | With `Lucinda.BouncyCastle` | Yes. On macOS AES-GCM needs .NET 8, or OpenSSL |
 | Browser (WebAssembly) with .NET 8 and later | With `Lucinda.BouncyCastle` | PBKDF2, HKDF, and AES-CBC with the package |
 | .NET Framework 4.8, .NET Standard 2.1 | No | AES, PBKDF2, HKDF |
 | .NET Standard 2.0 | No | AES-CBC with HMAC, PBKDF2, HKDF |

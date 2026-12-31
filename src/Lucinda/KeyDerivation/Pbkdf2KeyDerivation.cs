@@ -191,7 +191,7 @@ namespace Lucinda.KeyDerivation
 
                 if (result.IsFailure)
                 {
-                    return CryptoResult<(byte[], byte[])>.Failure(result.Error);
+                    return CryptoResult<(byte[], byte[])>.Failure(result.Error, result.ErrorCode);
                 }
 
                 return CryptoResult<(byte[], byte[])>.Success((result.Value, effectiveSalt));

@@ -100,7 +100,7 @@ namespace Lucinda.Asymmetric
                         CryptoResult<byte[]> encryptResult = aes.Encrypt(plaintext, associatedData);
                         if (encryptResult.IsFailure)
                         {
-                            return CryptoResult<HybridEncryptedData>.Failure(encryptResult.Error);
+                            return CryptoResult<HybridEncryptedData>.Failure(encryptResult.Error, encryptResult.ErrorCode);
                         }
                         ciphertext = encryptResult.Value;
                     }

@@ -222,7 +222,7 @@ namespace Lucinda.KeyExchange
             CryptoResult<byte[]> sharedSecretResult = DeriveSharedSecret(remotePublicKey);
             if (sharedSecretResult.IsFailure)
             {
-                return CryptoResult<byte[]>.Failure(sharedSecretResult.Error);
+                return CryptoResult<byte[]>.Failure(sharedSecretResult.Error, sharedSecretResult.ErrorCode);
             }
 
             try
