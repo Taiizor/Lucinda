@@ -1,0 +1,101 @@
+(* The handshake of docs/PROTOCOL.md with an unbounded number of users and sessions. The scenario defines the processes
+   that start with Leak before this file. They show the attacker the keys that this scenario
+   gives away. *)
+
+const signedPreKey: bitstring.
+const oneTimePreKey: bitstring.
+const sealLabel: bitstring.
+const handshakeLabel: bitstring.
+const toInitiator: bitstring.
+const toResponder: bitstring.
+
+(* The identities of honest users, and what they send each other. *)
+table honest(bitstring).
+free secretOfInitiator: bitstring [private].
+free secretOfResponder: bitstring [private].
+
+event IsHonest(bitstring).
+event InitiatorSent(bitstring, bitstring, G, bitstring).
+event ResponderAccepted(bitstring, bitstring, G, bitstring).
+event ResponderSent(bitstring, bitstring, G, bitstring).
+event InitiatorAccepted(bitstring, bitstring, G, bitstring).
+
+letfun identityOf(ik: G, ec: ecpk, pq: pqpk) = hash((ik, (ec, pq))).
+
+let Responder(ik: exponent, ec: ecsk, pq: pqsk) =
+    let me = identityOf(exp(g, ik), ecpublic(ec), pqpublic(pq)) in
+    new spk: exponent;
+    new kspk: kemsk;
+    let signedData = (signedPreKey, exp(g, ik), exp(g, spk), kempublic(kspk)) in
+    out(net, (exp(g, ik), ecpublic(ec), pqpublic(pq), exp(g, spk), kempublic(kspk), ecsign(signedData, ec), pqsign(signedData, pq)));
+    (LeakSignedPreKey(spk, kspk) |
+    !(
+        new opk: exponent;
+        new kopk: kemsk;
+        let oneTimeData = (oneTimePreKey, exp(g, ik), exp(g, opk), kempublic(kopk)) in
+        out(net, (exp(g, opk), kempublic(kopk), ecsign(oneTimeData, ec), pqsign(oneTimeData, pq)));
+        (LeakOneTimePreKey(opk, kopk) |
+
+        (* The one-time pre-key is deleted after the first authentic message, so it is used once. *)
+        in(net, (ek: G, ct: bitstring, sealed: bitstring, message: bitstring));
+        let dh2 = exp(ek, ik) in
+        let dh3 = exp(ek, spk) in
+        let dh4 = exp(ek, opk) in
+        let ss = decapsulate(kopk, ct) in
+        let openPart = (exp(g, spk), exp(g, opk), ek, ct) in
+        let sealKey = kdf((dh2, dh3, dh4, ss), (sealLabel, hash(openPart), me)) in
+        let (ikPeer: G, signingPeer: bitstring) = adec(sealKey, sealed, openPart) in
+        let peer = hash((ikPeer, signingPeer)) in
+        let dh1 = exp(ikPeer, spk) in
+        let ad = hash((peer, me, exp(g, spk), exp(g, opk), kempublic(kopk), ek, ct, sealed)) in
+        let rootKey = kdf((dh1, dh2, dh3, dh4, ss), (handshakeLabel, ad)) in
+        let content = adec(rootKey, message, (toResponder, ad)) in
+        event ResponderAccepted(peer, me, ek, content);
+        event ResponderSent(peer, me, ek, secretOfResponder);
+        get honest(=peer) in
+        out(net, aenc(rootKey, secretOfResponder, (toInitiator, ad))))
+    )).
+
+let Initiator(ik: exponent, ec: ecsk, pq: pqsk) =
+    let signing = (ecpublic(ec), pqpublic(pq)) in
+    let me = hash((exp(g, ik), signing)) in
+
+    (* The user has compared the safety number, so the identity of the responder is the right one. *)
+    in(net, (ikPeer: G, ecPeer: ecpk, pqPeer: pqpk));
+    let peer = hash((ikPeer, (ecPeer, pqPeer))) in
+    get honest(=peer) in
+    in(net, (spk: G, kspk: kempk, ecSigned: bitstring, pqSigned: bitstring));
+    in(net, (opk: G, kopk: kempk, ecOneTime: bitstring, pqOneTime: bitstring));
+    if ecverify((signedPreKey, ikPeer, spk, kspk), ecSigned, ecPeer) = true then
+    if pqverify((signedPreKey, ikPeer, spk, kspk), pqSigned, pqPeer) = true then
+    if ecverify((oneTimePreKey, ikPeer, opk, kopk), ecOneTime, ecPeer) = true then
+    if pqverify((oneTimePreKey, ikPeer, opk, kopk), pqOneTime, pqPeer) = true then
+    new e: exponent;
+    new r: coins;
+    let ct = kemciphertext(kopk, r) in
+    let ss = kemsecret(kopk, r) in
+    let dh1 = exp(spk, ik) in
+    let dh2 = exp(ikPeer, e) in
+    let dh3 = exp(spk, e) in
+    let dh4 = exp(opk, e) in
+    let openPart = (spk, opk, exp(g, e), ct) in
+    let sealKey = kdf((dh2, dh3, dh4, ss), (sealLabel, hash(openPart), peer)) in
+    let sealed = aenc(sealKey, (exp(g, ik), signing), openPart) in
+    let ad = hash((me, peer, spk, opk, kopk, exp(g, e), ct, sealed)) in
+    let rootKey = kdf((dh1, dh2, dh3, dh4, ss), (handshakeLabel, ad)) in
+    event InitiatorSent(me, peer, exp(g, e), secretOfInitiator);
+    out(net, (exp(g, e), ct, sealed, aenc(rootKey, secretOfInitiator, (toResponder, ad))));
+    (LeakEphemeral(e) |
+    in(net, answer: bitstring);
+    let content = adec(rootKey, answer, (toInitiator, ad)) in
+    event InitiatorAccepted(me, peer, exp(g, e), content)).
+
+let User() =
+    new ik: exponent;
+    new ec: ecsk;
+    new pq: pqsk;
+    let me = hash((exp(g, ik), (ecpublic(ec), pqpublic(pq)))) in
+    event IsHonest(me);
+    insert honest(me);
+    out(net, (exp(g, ik), ecpublic(ec), pqpublic(pq)));
+    (LeakIdentity(ik, ec, pq) | !Initiator(ik, ec, pq) | !Responder(ik, ec, pq)).

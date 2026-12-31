@@ -1,0 +1,44 @@
+(* The cryptographic functions as ProVerif sees them: perfect, unless a scenario gives keys to the attacker. *)
+
+free net: channel.
+
+type exponent.
+type G.
+type coins.
+type key.
+
+(* Diffie-Hellman *)
+const g: G.
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* KEM *)
+type kemsk.
+type kempk.
+fun kempublic(kemsk): kempk.
+fun kemciphertext(kempk, coins): bitstring.
+fun kemsecret(kempk, coins): bitstring.
+reduc forall s: kemsk, r: coins; decapsulate(s, kemciphertext(kempublic(s), r)) = kemsecret(kempublic(s), r).
+
+(* Two signature algorithms. A hybrid signature is valid when both parts are. *)
+type ecsk.
+type ecpk.
+type pqsk.
+type pqpk.
+fun ecpublic(ecsk): ecpk.
+fun ecsign(bitstring, ecsk): bitstring.
+reduc forall m: bitstring, s: ecsk; ecverify(m, ecsign(m, s), ecpublic(s)) = true.
+fun pqpublic(pqsk): pqpk.
+fun pqsign(bitstring, pqsk): bitstring.
+reduc forall m: bitstring, s: pqsk; pqverify(m, pqsign(m, s), pqpublic(s)) = true.
+
+(* Authenticated encryption with associated data, key derivation and hash *)
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, m: bitstring, a: bitstring; adec(k, aenc(k, m, a), a) = m.
+fun kdf(bitstring, bitstring): key.
+fun hash(bitstring): bitstring.
+fun dhinput(G): bitstring [data].
+fun keyinput(key): bitstring [data].
+
+(* What a scenario shows the attacker when it gives nothing away *)
+const nothing: bitstring.

@@ -1,0 +1,33 @@
+(* A group message. Every member has the sender key, so only the signature shows who has written it. *)
+
+free groupMessage: bitstring [private].
+const chainLabel: bitstring.
+
+event SentToGroup(bitstring).
+event AcceptedInGroup(bitstring).
+
+(* Can somebody outside of the group read the message? *)
+query attacker(groupMessage).
+
+(* Does an accepted message come from the sender whose key it was? *)
+query m: bitstring; event(AcceptedInGroup(m)) ==> event(SentToGroup(m)).
+
+query event(AcceptedInGroup(groupMessage)).
+
+process
+    new chain: key;
+    new ec: ecsk;
+    new pq: pqsk;
+    let messageKey = kdf(keyinput(chain), chainLabel) in
+    out(net, (ecpublic(ec), pqpublic(pq)));
+    out(net, leakGroup(chain, ec));
+    ((
+        event SentToGroup(groupMessage);
+        out(net, aenc(messageKey, (groupMessage, ecsign(groupMessage, ec), pqsign(groupMessage, pq)), chainLabel))
+    ) | (
+        in(net, x: bitstring);
+        let (m: bitstring, ecSigned: bitstring, pqSigned: bitstring) = adec(messageKey, x, chainLabel) in
+        if ecverify(m, ecSigned, ecpublic(ec)) = true then
+        if pqverify(m, pqSigned, pqpublic(pq)) = true then
+        event AcceptedInGroup(m)
+    ))
