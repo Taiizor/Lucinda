@@ -212,8 +212,8 @@ namespace Lucinda.KeyDerivation
         {
 #if NET6_0_OR_GREATER
             return Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, _hashAlgorithm, length);
-#elif NETSTANDARD2_0
-            // Rfc2898DeriveBytes only has SHA-1 here, so this is PBKDF2 (RFC 8018) with the configured hash.
+#else
+            // PBKDF2 (RFC 8018). Rfc2898DeriveBytes only has SHA-1 on .NET Standard 2.0, and refuses salts under 8 bytes on .NET Framework.
             using HMAC hmac = _hashAlgorithm.Name switch
             {
                 "SHA256" => new HMACSHA256(password),
@@ -242,9 +242,6 @@ namespace Lucinda.KeyDerivation
             }
 
             return result;
-#else
-            using Rfc2898DeriveBytes pbkdf2 = new(password, salt, iterations, _hashAlgorithm);
-            return pbkdf2.GetBytes(length);
 #endif
         }
 
