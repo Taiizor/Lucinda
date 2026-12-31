@@ -7,8 +7,6 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
-#else
-using System.Collections.Concurrent;
 #endif
 
 using Lucinda.Abstractions;
@@ -32,12 +30,8 @@ namespace Lucinda.KeyManagement
     /// </remarks>
     public sealed class InMemoryKeyStorage : ISecureKeyStorage
     {
-#if NETFRAMEWORK || NETSTANDARD
         private readonly Dictionary<string, StoredKey> _keys = [];
         private readonly object _lock = new();
-#else
-        private readonly ConcurrentDictionary<string, StoredKey> _keys = new();
-#endif
         private bool _disposed;
 
         /// <inheritdoc/>
@@ -74,24 +68,15 @@ namespace Lucinda.KeyManagement
                     }
                 };
 
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     // Remove existing key if present
-                    if (_keys.TryGetValue(keyId, out StoredKey existingKey))
+                    if (_keys.TryGetValue(keyId, out StoredKey? existingKey))
                     {
                         existingKey.Dispose();
                     }
                     _keys[keyId] = storedKey;
                 }
-#else
-                // Remove existing key if present
-                if (_keys.TryRemove(keyId, out StoredKey? existingKey))
-                {
-                    existingKey.Dispose();
-                }
-                _keys[keyId] = storedKey;
-#endif
 
                 return CryptoResult<bool>.Success(true);
             }
@@ -114,15 +99,16 @@ namespace Lucinda.KeyManagement
             try
             {
                 StoredKey? storedKey;
+                byte[]? keyData = null;
 
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
-                    _keys.TryGetValue(keyId, out storedKey);
+                    // Copied inside the lock, because another thread may delete and wipe the key.
+                    if (_keys.TryGetValue(keyId, out storedKey))
+                    {
+                        keyData = CopyArray(storedKey.KeyData);
+                    }
                 }
-#else
-                _keys.TryGetValue(keyId, out storedKey);
-#endif
 
                 if (storedKey == null)
                 {
@@ -139,7 +125,7 @@ namespace Lucinda.KeyManagement
                     return CryptoResult<byte[]>.Failure($"Key with ID '{keyId}' is not active.");
                 }
 
-                return CryptoResult<byte[]>.Success(CopyArray(storedKey.KeyData));
+                return CryptoResult<byte[]>.Success(keyData!);
             }
             catch (Exception ex)
             {
@@ -161,7 +147,6 @@ namespace Lucinda.KeyManagement
             {
                 StoredKey? storedKey;
 
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     if (_keys.TryGetValue(keyId, out storedKey))
@@ -169,9 +154,6 @@ namespace Lucinda.KeyManagement
                         _keys.Remove(keyId);
                     }
                 }
-#else
-                _keys.TryRemove(keyId, out storedKey);
-#endif
 
                 if (storedKey != null)
                 {
@@ -200,14 +182,10 @@ namespace Lucinda.KeyManagement
             try
             {
                 bool exists;
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     exists = _keys.ContainsKey(keyId);
                 }
-#else
-                exists = _keys.ContainsKey(keyId);
-#endif
 
                 return CryptoResult<bool>.Success(exists);
             }
@@ -231,14 +209,10 @@ namespace Lucinda.KeyManagement
             {
                 StoredKey? storedKey;
 
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     _keys.TryGetValue(keyId, out storedKey);
                 }
-#else
-                _keys.TryGetValue(keyId, out storedKey);
-#endif
 
                 if (storedKey == null)
                 {
@@ -261,15 +235,11 @@ namespace Lucinda.KeyManagement
             try
             {
                 string[] keyIds;
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     keyIds = new string[_keys.Count];
                     _keys.Keys.CopyTo(keyIds, 0);
                 }
-#else
-                keyIds = [.. _keys.Keys];
-#endif
 
                 return CryptoResult<string[]>.Success(keyIds);
             }
@@ -318,14 +288,10 @@ namespace Lucinda.KeyManagement
             {
                 StoredKey? storedKey;
 
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     _keys.TryGetValue(keyId, out storedKey);
                 }
-#else
-                _keys.TryGetValue(keyId, out storedKey);
-#endif
 
                 if (storedKey == null)
                 {
@@ -361,14 +327,10 @@ namespace Lucinda.KeyManagement
             {
                 StoredKey? storedKey;
 
-#if NETFRAMEWORK || NETSTANDARD
                 lock (_lock)
                 {
                     _keys.TryGetValue(keyId, out storedKey);
                 }
-#else
-                _keys.TryGetValue(keyId, out storedKey);
-#endif
 
                 if (storedKey == null)
                 {
@@ -392,7 +354,6 @@ namespace Lucinda.KeyManagement
                 return;
             }
 
-#if NETFRAMEWORK || NETSTANDARD
             lock (_lock)
             {
                 foreach (StoredKey key in _keys.Values)
@@ -401,13 +362,6 @@ namespace Lucinda.KeyManagement
                 }
                 _keys.Clear();
             }
-#else
-            foreach (StoredKey key in _keys.Values)
-            {
-                key.Dispose();
-            }
-            _keys.Clear();
-#endif
 
             _disposed = true;
         }

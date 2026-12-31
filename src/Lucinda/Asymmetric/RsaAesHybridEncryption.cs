@@ -37,11 +37,11 @@ namespace Lucinda.Asymmetric
         /// <summary>
         /// Initializes a new instance of the <see cref="RsaAesHybridEncryption"/> class.
         /// </summary>
-        /// <param name="rsaKeySizeInBits">The RSA key size in bits. Default is 2048.</param>
+        /// <param name="rsaKeySizeInBits">The RSA key size in bits. Default is 3072.</param>
         /// <param name="aesKeySizeInBits">The AES key size in bits. Default is 256.</param>
         /// <param name="rsaPadding">The RSA padding mode. Default is OAEP with SHA-256.</param>
         public RsaAesHybridEncryption(
-            int rsaKeySizeInBits = 2048,
+            int rsaKeySizeInBits = 3072,
             int aesKeySizeInBits = 256,
             RSAEncryptionPadding? rsaPadding = null)
         {
@@ -110,10 +110,7 @@ namespace Lucinda.Asymmetric
                         encapsulatedKey = rsa.Encrypt(aesKey, _rsaPadding);
                     }
 
-                    HybridEncryptedData result = new(encapsulatedKey, ciphertext)
-                    {
-                        Version = 1
-                    };
+                    HybridEncryptedData result = new(encapsulatedKey, ciphertext);
 
                     return CryptoResult<HybridEncryptedData>.Success(result);
                 }

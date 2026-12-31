@@ -13,6 +13,7 @@ using System.Text;
 #endif
 
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using Lucinda.Utilities;
 
 namespace Lucinda.KeyDerivation
@@ -89,32 +90,7 @@ namespace Lucinda.KeyDerivation
 
             try
             {
-#if NET6_0_OR_GREATER
-                byte[] derivedKey = Rfc2898DeriveBytes.Pbkdf2(
-                    password,
-                    salt,
-                    iterations,
-                    _hashAlgorithm,
-                    derivedKeyLength);
-#elif NETCOREAPP || NETSTANDARD2_1
-                byte[] derivedKey;
-                using (Rfc2898DeriveBytes pbkdf2 = new(
-                    Encoding.UTF8.GetBytes(password),
-                    salt,
-                    iterations,
-                    _hashAlgorithm))
-                {
-                    derivedKey = pbkdf2.GetBytes(derivedKeyLength);
-                }
-#else
-                byte[] derivedKey;
-                // .NET Standard 2.0 doesn't support HashAlgorithmName in Rfc2898DeriveBytes
-                // Use SHA1 by default (the only option available)
-                using (Rfc2898DeriveBytes pbkdf2 = new(password, salt, iterations))
-                {
-                    derivedKey = pbkdf2.GetBytes(derivedKeyLength);
-                }
-#endif
+                byte[] derivedKey = Derive(Encoding.UTF8.GetBytes(password), salt, iterations, derivedKeyLength);
                 return CryptoResult<byte[]>.Success(derivedKey);
             }
             catch (Exception ex)
@@ -136,6 +112,11 @@ namespace Lucinda.KeyDerivation
                 return CryptoResult<byte[]>.Failure("Input key material cannot be null or empty.");
             }
 
+            if (salt == null || salt.Length == 0)
+            {
+                return CryptoResult<byte[]>.Failure("Salt cannot be null or empty. A generated salt would be lost.", CryptoErrorCode.InvalidArgument);
+            }
+
             if (derivedKeyLength < 1)
             {
                 return CryptoResult<byte[]>.Failure("Derived key length must be at least 1 byte.");
@@ -143,38 +124,15 @@ namespace Lucinda.KeyDerivation
 
             try
             {
-                // Use salt or generate one, and incorporate info if provided
-                byte[] effectiveSalt = salt ?? SecureRandom.GenerateSalt(DefaultSaltLength);
+                // The length keeps the salt and the info apart.
+                byte[] effectiveSalt = salt;
                 if (info != null && info.Length > 0)
                 {
-                    effectiveSalt = CryptoHelpers.Concatenate(effectiveSalt, info);
+                    using WireWriter writer = new();
+                    effectiveSalt = writer.Vector(salt).Raw(info).ToArray();
                 }
 
-#if NET6_0_OR_GREATER
-                byte[] derivedKey = Rfc2898DeriveBytes.Pbkdf2(
-                    inputKeyMaterial,
-                    effectiveSalt,
-                    DefaultIterations,
-                    _hashAlgorithm,
-                    derivedKeyLength);
-#elif NETCOREAPP || NETSTANDARD2_1
-                byte[] derivedKey;
-                using (Rfc2898DeriveBytes pbkdf2 = new(
-                    inputKeyMaterial,
-                    effectiveSalt,
-                    DefaultIterations,
-                    _hashAlgorithm))
-                {
-                    derivedKey = pbkdf2.GetBytes(derivedKeyLength);
-                }
-#else
-                byte[] derivedKey;
-                // .NET Standard 2.0 doesn't support HashAlgorithmName in Rfc2898DeriveBytes
-                using (Rfc2898DeriveBytes pbkdf2 = new(inputKeyMaterial, effectiveSalt, DefaultIterations))
-                {
-                    derivedKey = pbkdf2.GetBytes(derivedKeyLength);
-                }
-#endif
+                byte[] derivedKey = Derive(inputKeyMaterial, effectiveSalt, DefaultIterations, derivedKeyLength);
                 return CryptoResult<byte[]>.Success(derivedKey);
             }
             catch (Exception ex)
@@ -248,6 +206,46 @@ namespace Lucinda.KeyDerivation
         public void Dispose()
         {
             _disposed = true;
+        }
+
+        private byte[] Derive(byte[] password, byte[] salt, int iterations, int length)
+        {
+#if NET6_0_OR_GREATER
+            return Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, _hashAlgorithm, length);
+#elif NETSTANDARD2_0
+            // Rfc2898DeriveBytes only has SHA-1 here, so this is PBKDF2 (RFC 8018) with the configured hash.
+            using HMAC hmac = _hashAlgorithm.Name switch
+            {
+                "SHA256" => new HMACSHA256(password),
+                "SHA384" => new HMACSHA384(password),
+                "SHA512" => new HMACSHA512(password),
+                _ => throw new NotSupportedException($"Hash algorithm {_hashAlgorithm.Name} is not supported."),
+            };
+            byte[] result = new byte[length];
+            for (int block = 1, offset = 0; offset < length; block++)
+            {
+                byte[] counter = [(byte)(block >> 24), (byte)(block >> 16), (byte)(block >> 8), (byte)block];
+                byte[] current = hmac.ComputeHash(CryptoHelpers.Concatenate(salt, counter));
+                byte[] sum = (byte[])current.Clone();
+                for (int i = 1; i < iterations; i++)
+                {
+                    current = hmac.ComputeHash(current);
+                    for (int j = 0; j < sum.Length; j++)
+                    {
+                        sum[j] ^= current[j];
+                    }
+                }
+
+                int count = Math.Min(sum.Length, length - offset);
+                Array.Copy(sum, 0, result, offset, count);
+                offset += count;
+            }
+
+            return result;
+#else
+            using Rfc2898DeriveBytes pbkdf2 = new(password, salt, iterations, _hashAlgorithm);
+            return pbkdf2.GetBytes(length);
+#endif
         }
 
         private void ThrowIfDisposed()

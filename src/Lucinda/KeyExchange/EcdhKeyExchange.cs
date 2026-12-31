@@ -5,6 +5,7 @@
 
 #if NET6_0_OR_GREATER
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using Lucinda.KeyDerivation;
 using Lucinda.Utilities;
 using System.Security.Cryptography;
@@ -23,7 +24,7 @@ namespace Lucinda.KeyExchange
     /// <para>
     /// Supported curves:
     /// <list type="bullet">
-    /// <item><description>P-256 (NIST P-256, secp256r1)</description></item>
+    /// <item><description>P-256 (NIST P-256, secp256r1), deprecated by NIST since December 2026 and disallowed after 2027</description></item>
     /// <item><description>P-384 (NIST P-384, secp384r1)</description></item>
     /// <item><description>P-521 (NIST P-521, secp521r1)</description></item>
     /// </list>
@@ -41,11 +42,10 @@ namespace Lucinda.KeyExchange
         /// <summary>
         /// Initializes a new instance of the <see cref="EcdhKeyExchange"/> class with a new key pair.
         /// </summary>
-        /// <param name="curve">The elliptic curve to use. Default is P-256.</param>
+        /// <param name="curve">The elliptic curve to use. Default is P-384.</param>
         public EcdhKeyExchange(ECCurve? curve = null)
         {
-            _curve = curve ?? ECCurve.NamedCurves.nistP256;
-            KeySizeInBits = GetKeySizeForCurve(_curve);
+            _curve = curve ?? ECCurve.NamedCurves.nistP384;
             _ecdh = ECDiffieHellman.Create(_curve);
             HasPrivateKey = true;
         }
@@ -58,8 +58,7 @@ namespace Lucinda.KeyExchange
         public EcdhKeyExchange(ECDiffieHellman ecdh)
         {
             _ecdh = ecdh ?? throw new ArgumentNullException(nameof(ecdh));
-            KeySizeInBits = ecdh.KeySize;
-            _curve = GetCurveForKeySize(KeySizeInBits);
+            _curve = GetCurveForKeySize(ecdh.KeySize);
             HasPrivateKey = CanExportPrivateKey();
         }
 
@@ -67,7 +66,7 @@ namespace Lucinda.KeyExchange
         public string AlgorithmName => $"ECDH-P{KeySizeInBits}";
 
         /// <inheritdoc/>
-        public int KeySizeInBits { get; }
+        public int KeySizeInBits => _ecdh.KeySize;
 
         /// <inheritdoc/>
         public bool HasPrivateKey { get; private set; }
@@ -154,9 +153,9 @@ namespace Lucinda.KeyExchange
                     case KeyFormat.Pkcs8:
                         _ecdh.ImportPkcs8PrivateKey(privateKeyData, out _);
                         break;
-                    case KeyFormat.EcParameters:
-                        // For EC parameters, we need to deserialize and import
-                        return CryptoResult<bool>.Failure("EC parameters format is not yet supported.");
+                    case KeyFormat.Pem:
+                        _ecdh.ImportPkcs8PrivateKey(PemKeys.Decode(PemKeys.PrivateKeyLabel, privateKeyData), out _);
+                        break;
                     default:
                         return CryptoResult<bool>.Failure($"Unsupported key format: {format}");
                 }
@@ -182,6 +181,9 @@ namespace Lucinda.KeyExchange
                 {
                     case KeyFormat.SubjectPublicKeyInfo:
                         keyData = _ecdh.ExportSubjectPublicKeyInfo();
+                        break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PublicKeyLabel, _ecdh.ExportSubjectPublicKeyInfo());
                         break;
                     default:
                         return CryptoResult<byte[]>.Failure($"Unsupported key format: {format}");
@@ -257,26 +259,6 @@ namespace Lucinda.KeyExchange
             }
         }
 
-        private static int GetKeySizeForCurve(ECCurve curve)
-        {
-            // Compare by OID since ECCurve doesn't have a direct equality check
-            if (curve.Oid?.Value == ECCurve.NamedCurves.nistP256.Oid?.Value)
-            {
-                return 256;
-            }
-            else if (curve.Oid?.Value == ECCurve.NamedCurves.nistP384.Oid?.Value)
-            {
-                return 384;
-            }
-            else if (curve.Oid?.Value == ECCurve.NamedCurves.nistP521.Oid?.Value)
-            {
-                return 521;
-            }
-
-            // Default fallback
-            return 256;
-        }
-
         private static ECCurve GetCurveForKeySize(int keySizeInBits)
         {
             return keySizeInBits switch
@@ -284,7 +266,7 @@ namespace Lucinda.KeyExchange
                 256 => ECCurve.NamedCurves.nistP256,
                 384 => ECCurve.NamedCurves.nistP384,
                 521 => ECCurve.NamedCurves.nistP521,
-                _ => ECCurve.NamedCurves.nistP256,
+                _ => throw new ArgumentException($"Unsupported key size: {keySizeInBits} bits."),
             };
         }
 

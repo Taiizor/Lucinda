@@ -5,6 +5,7 @@
 
 #if NETCOREAPP3_0_OR_GREATER || NET5_0_OR_GREATER
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using Lucinda.Utilities;
 using System.Security.Cryptography;
 
@@ -21,7 +22,7 @@ namespace Lucinda.Signatures
     /// <para>
     /// Supported curves:
     /// <list type="bullet">
-    /// <item><description>P-256 (NIST P-256, secp256r1)</description></item>
+    /// <item><description>P-256 (NIST P-256, secp256r1), deprecated by NIST since December 2026 and disallowed after 2027</description></item>
     /// <item><description>P-384 (NIST P-384, secp384r1)</description></item>
     /// <item><description>P-521 (NIST P-521, secp521r1)</description></item>
     /// </list>
@@ -31,19 +32,18 @@ namespace Lucinda.Signatures
     {
         private readonly ECDsa _ecdsa;
         private readonly ECCurve _curve;
-        private readonly HashAlgorithmName _hashAlgorithm;
+        private readonly HashAlgorithmName? _hashAlgorithm;
         private bool _disposed;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="EcdsaSignature"/> class with a new key pair.
         /// </summary>
-        /// <param name="curve">The elliptic curve to use. Default is P-256.</param>
+        /// <param name="curve">The elliptic curve to use. Default is P-384.</param>
         /// <param name="hashAlgorithm">The hash algorithm to use. If null, selects based on curve.</param>
         public EcdsaSignature(ECCurve? curve = null, HashAlgorithmName? hashAlgorithm = null)
         {
-            _curve = curve ?? ECCurve.NamedCurves.nistP256;
-            KeySizeInBits = GetKeySizeForCurve(_curve);
-            _hashAlgorithm = hashAlgorithm ?? GetHashAlgorithmForCurve(KeySizeInBits);
+            _curve = curve ?? ECCurve.NamedCurves.nistP384;
+            _hashAlgorithm = hashAlgorithm;
             _ecdsa = ECDsa.Create(_curve);
             HasPrivateKey = true;
         }
@@ -57,17 +57,16 @@ namespace Lucinda.Signatures
         public EcdsaSignature(ECDsa ecdsa, HashAlgorithmName? hashAlgorithm = null)
         {
             _ecdsa = ecdsa ?? throw new ArgumentNullException(nameof(ecdsa));
-            KeySizeInBits = ecdsa.KeySize;
-            _curve = GetCurveForKeySize(KeySizeInBits);
-            _hashAlgorithm = hashAlgorithm ?? GetHashAlgorithmForCurve(KeySizeInBits);
+            _curve = GetCurveForKeySize(ecdsa.KeySize);
+            _hashAlgorithm = hashAlgorithm;
             HasPrivateKey = CanExportPrivateKey();
         }
 
         /// <inheritdoc/>
-        public string AlgorithmName => $"ECDSA-P{KeySizeInBits}-{_hashAlgorithm.Name}";
+        public string AlgorithmName => $"ECDSA-P{KeySizeInBits}-{HashAlgorithm.Name}";
 
         /// <inheritdoc/>
-        public int KeySizeInBits { get; }
+        public int KeySizeInBits => _ecdsa.KeySize;
 
         /// <inheritdoc/>
         public bool HasPrivateKey { get; private set; }
@@ -89,7 +88,7 @@ namespace Lucinda.Signatures
 
             try
             {
-                byte[] signature = _ecdsa.SignData(data, _hashAlgorithm);
+                byte[] signature = _ecdsa.SignData(data, HashAlgorithm);
                 return CryptoResult<byte[]>.Success(signature);
             }
             catch (Exception ex)
@@ -141,7 +140,7 @@ namespace Lucinda.Signatures
 
             try
             {
-                bool isValid = _ecdsa.VerifyData(data, signature, _hashAlgorithm);
+                bool isValid = _ecdsa.VerifyData(data, signature, HashAlgorithm);
                 return CryptoResult<bool>.Success(isValid);
             }
             catch (Exception ex)
@@ -209,6 +208,9 @@ namespace Lucinda.Signatures
                     case KeyFormat.SubjectPublicKeyInfo:
                         keyData = _ecdsa.ExportSubjectPublicKeyInfo();
                         break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PublicKeyLabel, _ecdsa.ExportSubjectPublicKeyInfo());
+                        break;
                     default:
                         return CryptoResult<byte[]>.Failure($"Unsupported key format: {format}");
                 }
@@ -239,6 +241,9 @@ namespace Lucinda.Signatures
                     case KeyFormat.Pkcs8:
                         keyData = _ecdsa.ExportPkcs8PrivateKey();
                         break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PrivateKeyLabel, _ecdsa.ExportPkcs8PrivateKey());
+                        break;
                     default:
                         return CryptoResult<byte[]>.Failure($"Unsupported key format: {format}");
                 }
@@ -267,6 +272,9 @@ namespace Lucinda.Signatures
                 {
                     case KeyFormat.SubjectPublicKeyInfo:
                         _ecdsa.ImportSubjectPublicKeyInfo(keyData, out _);
+                        break;
+                    case KeyFormat.Pem:
+                        _ecdsa.ImportSubjectPublicKeyInfo(PemKeys.Decode(PemKeys.PublicKeyLabel, keyData), out _);
                         break;
                     default:
                         return CryptoResult<bool>.Failure($"Unsupported key format: {format}");
@@ -298,6 +306,9 @@ namespace Lucinda.Signatures
                     case KeyFormat.Pkcs8:
                         _ecdsa.ImportPkcs8PrivateKey(keyData, out _);
                         break;
+                    case KeyFormat.Pem:
+                        _ecdsa.ImportPkcs8PrivateKey(PemKeys.Decode(PemKeys.PrivateKeyLabel, keyData), out _);
+                        break;
                     default:
                         return CryptoResult<bool>.Failure($"Unsupported key format: {format}");
                 }
@@ -323,6 +334,12 @@ namespace Lucinda.Signatures
             _disposed = true;
         }
 
+        /// <summary>
+        /// Gets the configured hash algorithm, or the one that matches the size of the current key. An imported key can have
+        /// another size than the generated one.
+        /// </summary>
+        private HashAlgorithmName HashAlgorithm => _hashAlgorithm ?? GetHashAlgorithmForCurve(KeySizeInBits);
+
         private bool CanExportPrivateKey()
         {
             try
@@ -336,24 +353,6 @@ namespace Lucinda.Signatures
             }
         }
 
-        private static int GetKeySizeForCurve(ECCurve curve)
-        {
-            if (curve.Oid?.Value == ECCurve.NamedCurves.nistP256.Oid?.Value)
-            {
-                return 256;
-            }
-            else if (curve.Oid?.Value == ECCurve.NamedCurves.nistP384.Oid?.Value)
-            {
-                return 384;
-            }
-            else if (curve.Oid?.Value == ECCurve.NamedCurves.nistP521.Oid?.Value)
-            {
-                return 521;
-            }
-
-            return 256;
-        }
-
         private static ECCurve GetCurveForKeySize(int keySizeInBits)
         {
             return keySizeInBits switch
@@ -361,7 +360,7 @@ namespace Lucinda.Signatures
                 256 => ECCurve.NamedCurves.nistP256,
                 384 => ECCurve.NamedCurves.nistP384,
                 521 => ECCurve.NamedCurves.nistP521,
-                _ => ECCurve.NamedCurves.nistP256,
+                _ => throw new ArgumentException($"Unsupported key size: {keySizeInBits} bits."),
             };
         }
 

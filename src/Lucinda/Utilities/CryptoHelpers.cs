@@ -113,7 +113,7 @@ namespace Lucinda.Utilities
             StringBuilder sb = new(bytes.Length * 2);
             foreach (byte b in bytes)
             {
-                sb.Append(b.ToString("x2"));
+                sb.Append(b.ToString("X2"));
             }
             return sb.ToString();
 #endif

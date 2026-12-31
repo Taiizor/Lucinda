@@ -21,17 +21,13 @@ namespace Lucinda.Symmetric
     /// </summary>
     /// <remarks>
     /// <para>
-    /// AES-GCM is an authenticated encryption algorithm that provides:
-    /// <list type="bullet">
-    /// <item><description>Data confidentiality through encryption</description></item>
-    /// <item><description>Data integrity through authentication tag</description></item>
-    /// <item><description>Support for additional authenticated data (AAD)</description></item>
-    /// </list>
+    /// A new random nonce is used for every message. Do not encrypt more than 2^32 messages with one key.
+    /// The output is nonce (12 bytes), tag (16 bytes) and ciphertext on every platform.
     /// </para>
     /// <para>
-    /// Note: AES-GCM is available in .NET Core 3.0+ and .NET 5+.
-    /// For .NET Framework and .NET Standard, this implementation uses a compatibility layer
-    /// that internally uses AES-CBC with HMAC for authentication.
+    /// .NET Standard 2.0 has no AES-GCM. There, encryption and decryption fail with
+    /// <see cref="CryptoErrorCode.AlgorithmUnavailable"/>. Version 1 silently used AES-CBC with HMAC instead, on .NET Framework and
+    /// .NET Standard 2.1 as well, which other platforms could not decrypt.
     /// </para>
     /// </remarks>
     public sealed class AesGcmEncryption : ISymmetricEncryption
@@ -45,6 +41,11 @@ namespace Lucinda.Symmetric
         /// The authentication tag size in bytes.
         /// </summary>
         public const int TagSizeBytes = 16;
+
+#if NETSTANDARD2_0
+        private const string Unavailable =
+            "AES-GCM is not part of .NET Standard 2.0. Use AesCbcEncryption, or a target framework that has AES-GCM.";
+#endif
 
         private readonly byte[] _key;
         private bool _disposed;
@@ -113,11 +114,15 @@ namespace Lucinda.Symmetric
 
             try
             {
-#if NETCOREAPP3_0_OR_GREATER || NET5_0_OR_GREATER
-                return EncryptWithNativeGcm(plaintext, associatedData);
+#if NETSTANDARD2_0
+                return CryptoResult<byte[]>.Failure(Unavailable, CryptoErrorCode.AlgorithmUnavailable);
 #else
-                return EncryptWithCompatibilityMode(plaintext, associatedData);
+                return EncryptWithNativeGcm(plaintext, associatedData);
 #endif
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                return CryptoResult<byte[]>.Failure($"Encryption failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
             }
             catch (Exception ex)
             {
@@ -143,15 +148,21 @@ namespace Lucinda.Symmetric
 
             try
             {
-#if NETCOREAPP3_0_OR_GREATER || NET5_0_OR_GREATER
-                return DecryptWithNativeGcm(ciphertext, associatedData);
+#if NETSTANDARD2_0
+                return CryptoResult<byte[]>.Failure(Unavailable, CryptoErrorCode.AlgorithmUnavailable);
 #else
-                return DecryptWithCompatibilityMode(ciphertext, associatedData);
+                return DecryptWithNativeGcm(ciphertext, associatedData);
 #endif
             }
             catch (CryptographicException)
             {
-                return CryptoResult<byte[]>.Failure("Decryption failed: Authentication tag verification failed.");
+                return CryptoResult<byte[]>.Failure(
+                    "Decryption failed: Authentication tag verification failed.",
+                    CryptoErrorCode.AuthenticationFailed);
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                return CryptoResult<byte[]>.Failure($"Decryption failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
             }
             catch (Exception ex)
             {
@@ -203,14 +214,14 @@ namespace Lucinda.Symmetric
             _disposed = true;
         }
 
-#if NETCOREAPP3_0_OR_GREATER || NET5_0_OR_GREATER
+#if !NETSTANDARD2_0
         private CryptoResult<byte[]> EncryptWithNativeGcm(byte[] plaintext, byte[]? associatedData)
         {
             byte[] nonce = SecureRandom.GenerateNonce(DefaultNonceSizeBytes);
             byte[] tag = new byte[TagSizeBytes];
             byte[] ciphertext = new byte[plaintext.Length];
 
-#if NET8_0_OR_GREATER
+#if NET8_0_OR_GREATER || NETFRAMEWORK
             using (AesGcm aesGcm = new(_key, TagSizeBytes))
 #else
 #pragma warning disable CA5394 // AesGcm constructor with only key is obsolete in NET8+
@@ -247,7 +258,7 @@ namespace Lucinda.Symmetric
 
             byte[] plaintext = new byte[ciphertext.Length];
 
-#if NET8_0_OR_GREATER
+#if NET8_0_OR_GREATER || NETFRAMEWORK
             using (AesGcm aesGcm = new(_key, TagSizeBytes))
 #else
 #pragma warning disable CA5394 // AesGcm constructor with only key is obsolete in NET8+
@@ -258,73 +269,6 @@ namespace Lucinda.Symmetric
                 aesGcm.Decrypt(nonce, ciphertext, tag, plaintext, associatedData);
             }
 
-            return CryptoResult<byte[]>.Success(plaintext);
-        }
-#else
-        // Compatibility implementation for .NET Framework and .NET Standard
-        // Uses AES-CBC with HMAC-SHA256 for authenticated encryption
-        private CryptoResult<byte[]> EncryptWithCompatibilityMode(byte[] plaintext, byte[]? associatedData)
-        {
-            using Aes aes = Aes.Create();
-            aes.Key = _key;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-            aes.GenerateIV();
-
-            byte[] ciphertext;
-            using (ICryptoTransform encryptor = aes.CreateEncryptor())
-            {
-                ciphertext = encryptor.TransformFinalBlock(plaintext, 0, plaintext.Length);
-            }
-
-            // Compute HMAC for authentication
-            byte[] dataToAuthenticate = CryptoHelpers.Concatenate(aes.IV, ciphertext, associatedData ?? []);
-            byte[] hmac = CryptoHelpers.ComputeHmacSha256(_key, dataToAuthenticate);
-
-            // Format: [IV (16 bytes)][HMAC (32 bytes)][ciphertext]
-            byte[] result = new byte[aes.IV.Length + hmac.Length + ciphertext.Length];
-            Array.Copy(aes.IV, 0, result, 0, aes.IV.Length);
-            Array.Copy(hmac, 0, result, aes.IV.Length, hmac.Length);
-            Array.Copy(ciphertext, 0, result, aes.IV.Length + hmac.Length, ciphertext.Length);
-
-            return CryptoResult<byte[]>.Success(result);
-        }
-
-        private CryptoResult<byte[]> DecryptWithCompatibilityMode(byte[] encryptedData, byte[]? associatedData)
-        {
-            const int ivSize = 16;
-            const int hmacSize = 32;
-
-            if (encryptedData.Length < ivSize + hmacSize)
-            {
-                return CryptoResult<byte[]>.Failure("Encrypted data is too short.");
-            }
-
-            byte[] iv = new byte[ivSize];
-            byte[] storedHmac = new byte[hmacSize];
-            byte[] ciphertext = new byte[encryptedData.Length - ivSize - hmacSize];
-
-            Array.Copy(encryptedData, 0, iv, 0, ivSize);
-            Array.Copy(encryptedData, ivSize, storedHmac, 0, hmacSize);
-            Array.Copy(encryptedData, ivSize + hmacSize, ciphertext, 0, ciphertext.Length);
-
-            // Verify HMAC
-            byte[] dataToAuthenticate = CryptoHelpers.Concatenate(iv, ciphertext, associatedData ?? []);
-            byte[] computedHmac = CryptoHelpers.ComputeHmacSha256(_key, dataToAuthenticate);
-
-            if (!CryptoHelpers.ConstantTimeEquals(storedHmac, computedHmac))
-            {
-                return CryptoResult<byte[]>.Failure("Authentication failed.");
-            }
-
-            using Aes aes = Aes.Create();
-            aes.Key = _key;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using ICryptoTransform decryptor = aes.CreateDecryptor();
-            byte[] plaintext = decryptor.TransformFinalBlock(ciphertext, 0, ciphertext.Length);
             return CryptoResult<byte[]>.Success(plaintext);
         }
 #endif

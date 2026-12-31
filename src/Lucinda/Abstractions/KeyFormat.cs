@@ -11,12 +11,6 @@ namespace Lucinda.Abstractions
     public enum KeyFormat
     {
         /// <summary>
-        /// Raw key bytes without any encoding or structure.
-        /// Suitable for symmetric keys or when interoperability is not a concern.
-        /// </summary>
-        Raw = 0,
-
-        /// <summary>
         /// PKCS#8 format for private keys.
         /// This is the standard format for storing private key information.
         /// </summary>
@@ -35,21 +29,9 @@ namespace Lucinda.Abstractions
         RsaParameters = 3,
 
         /// <summary>
-        /// Elliptic Curve-specific format (ECParameters structure).
-        /// Contains the EC key components directly.
-        /// </summary>
-        EcParameters = 4,
-
-        /// <summary>
-        /// PEM-encoded format with base64 encoding and headers.
+        /// PEM text in ASCII. Public keys have the label "PUBLIC KEY", private keys have the label "PRIVATE KEY".
         /// Commonly used for text-based key storage and transmission.
         /// </summary>
-        Pem = 5,
-
-        /// <summary>
-        /// JSON Web Key (JWK) format.
-        /// Used in web applications and APIs for key representation.
-        /// </summary>
-        Jwk = 6
+        Pem = 5
     }
 }
