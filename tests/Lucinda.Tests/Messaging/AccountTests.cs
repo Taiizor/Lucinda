@@ -324,8 +324,11 @@ namespace Lucinda.Tests.Messaging
             AccountMessaging stolen = network.LinkDevice("bob", bob);
             network.Introduce(stolen, "alice");
             byte[] list = network.DevicesOf("bob").ToBytes();
-            int version = 4 + 4 + network.DevicesOf("bob").AccountKey.Length + 7;
-            list[version]++;
+
+            // The version is a time in milliseconds. Its second byte is zero until the year 10889, so this makes it larger in any case.
+            int version = 4 + 4 + network.DevicesOf("bob").AccountKey.Length;
+            Assert.Equal(0, list[version + 1]);
+            list[version + 1] = 1;
             DeviceList forged = DeviceList.FromBytes(list).Ok();
             Assert.True(forged.Version > network.DevicesOf("bob").Version);
 
