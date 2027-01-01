@@ -26,12 +26,12 @@ namespace Lucinda.KeyTransparency
         private const int MaximumValues = 100;
 
         /// <summary>The number of versions without a value that can come before them.</summary>
-        private const int MaximumSkippedValues = 10_000;
+        private const int MaximumSkippedValues = 1000;
 
         /// <summary>The log keeps every value forever, and sends it with every search.</summary>
         private const int MaximumValueSize = 65536;
 
-        /// <summary>The number of distinguished entries that one answer to an owner proves.</summary>
+        /// <summary>The number of distinguished entries that one answer to an owner proves. Together with the monitoring map, an answer can have 255 proofs.</summary>
         private const int MaximumOwnerProofs = 30;
 
         private const byte StateVersion = 1;
@@ -221,9 +221,12 @@ namespace Lucinda.KeyTransparency
                     authorized.Values[i].Verify(Configuration, authorized.Label, authorized.SignedVersion + (uint)i);
                 }
 
+                // When the service operator repeats an authorization, it can know versions that have never arrived here. They stay without a value.
+                uint? newest = GetOrCreateLabel(authorized.Label).GreatestVersion;
+                bool isLost = authorized.Values.Length > 0 && authorized.GreatestVersion == authorized.SignedVersion - 1 && !(authorized.GreatestVersion <= newest);
                 TransparencyRequest update = new(TransparencyRequestType.Update, authorized.Last, authorized.Label)
                 {
-                    GreatestVersion = authorized.GreatestVersion,
+                    GreatestVersion = isLost ? newest : authorized.GreatestVersion,
                     Values = [.. authorized.Values.Select(value => value.Value)],
                 };
                 CheckSize(update);
@@ -247,6 +250,7 @@ namespace Lucinda.KeyTransparency
                 LabelData data = GetLabel(Operation.Required(label));
                 uint version = data.GreatestVersion!.Value;
                 StoredVersion stored = data.Versions[(int)version];
+                LabelValue value = stored.Value ?? throw InvalidRequest("The newest version of the label does not have a value yet.");
                 CombinedTreeProver tree = CreateProver((ulong?)null, data);
                 ulong known = position ?? tree.GetRightmostDistinguished() ?? throw InvalidRequest("The log does not have an entry yet that all users know.");
                 if (known >= _log.Size || !tree.IsDistinguished(known) || tree.IsExpired(known))
@@ -255,7 +259,7 @@ namespace Lucinda.KeyTransparency
                 }
 
                 Credential credential = new(
-                    label, version, stored.Opening, stored.Value!, data.GetSteps(BinaryLadder.GetVersions(version), item => item != version), known, null, null, null);
+                    label, version, stored.Opening, value, data.GetSteps(BinaryLadder.GetVersions(version), item => item != version), known, null, null, null);
                 if (stored.Position <= known)
                 {
                     tree.VerifyGreatest(known, version);
@@ -665,7 +669,13 @@ namespace Lucinda.KeyTransparency
             ulong timestamp = (ulong)Math.Max(0, _clock().ToUnixTimeMilliseconds());
             if (_log.Size > 0)
             {
-                timestamp = Math.Max(timestamp, _log.GetEntry(_log.Size - 1).Timestamp);
+                ulong last = _log.GetEntry(_log.Size - 1).Timestamp;
+                if (last > timestamp + TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAhead))
+                {
+                    throw new TransparencyException(CryptoErrorCode.General, "The newest entry of the log is from the future. The clock of the server is wrong, or was wrong before.");
+                }
+
+                timestamp = Math.Max(timestamp, last);
             }
 
             WireWriter writer = new WireWriter().UInt64(timestamp);

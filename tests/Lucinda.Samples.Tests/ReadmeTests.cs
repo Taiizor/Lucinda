@@ -64,6 +64,20 @@ namespace Lucinda.Samples.Tests
             Assert.True(ReadExamples("README.md").Length >= 10);
         }
 
+        /// <summary>The examples for key transparency are long enough to contain mistakes that a compiler does not find. So there are tests that run exactly the same code.</summary>
+        [Fact]
+        public void ExamplesForKeyTransparency_AreTested()
+        {
+            string tested = Normalize(File.ReadAllText(Path.Combine(Repository, "tests/Lucinda.Tests/KeyTransparency/ReadmeExampleTests.cs")));
+            Assert.All(ReadExamples("src/Lucinda.KeyTransparency/README.md"), example => Assert.Contains(Normalize(example), tested, StringComparison.Ordinal));
+
+            static string Normalize(string code)
+            {
+                IEnumerable<string> lines = code.ReplaceLineEndings("\n").Split('\n').Select(line => line.Trim());
+                return string.Join('\n', lines.Where(line => !line.StartsWith("using ", StringComparison.Ordinal) || !line.EndsWith(';')).Select(line => line.Replace("private static ", "static ", StringComparison.Ordinal))).Trim();
+            }
+        }
+
         private static string[] ReadExamples(string file)
         {
             string text = File.ReadAllText(Path.Combine(Repository, file)).ReplaceLineEndings("\n");

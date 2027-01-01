@@ -14,6 +14,9 @@ namespace Lucinda.KeyTransparency.Protocol
         /// <summary>Gets the monitoring map of section 8.2: a position, and a version that exists there.</summary>
         public SortedDictionary<ulong, uint> Map { get; private init; } = [];
 
+        /// <summary>Gets the entries of the map that a request can contain.</summary>
+        public virtual IEnumerable<KeyValuePair<ulong, uint>> ProvenMap => Map;
+
         /// <summary>Gets the versions that the proofs of the log can look up.</summary>
         public Dictionary<uint, VersionData> Versions { get; private init; } = [];
 
@@ -67,35 +70,47 @@ namespace Lucinda.KeyTransparency.Protocol
             }
         }
 
-        /// <summary>
-        /// Begins to monitor a version. Entries above the position that have an older version are not needed anymore, because the new version includes them: section 9.1 says so for owners.
-        /// After searches the same is necessary, because the algorithm of section 8.2 would otherwise reject an honest log.
-        /// </summary>
-        public void Watch(ulong position, uint version, ulong size)
+        /// <summary>Begins to monitor a version.</summary>
+        public void Watch(ulong position, uint version)
         {
-            foreach (ulong entry in ImplicitSearchTree.GetAncestors(position, size).Append(position).Where(entry => entry >= position))
-            {
-                if (Map.TryGetValue(entry, out uint other) && other <= version)
-                {
-                    Map.Remove(entry);
-                }
-            }
-
             Map.TryAdd(position, version);
+            RemoveIncluded();
         }
 
         /// <summary>Takes over the result of monitoring some entries of the map.</summary>
         public void Replace(IEnumerable<ulong> checkedEntries, IEnumerable<MonitoredVersion> monitored)
         {
-            foreach (ulong position in checkedEntries.ToArray())
+            foreach (ulong entry in checkedEntries)
             {
-                Map.Remove(position);
+                Map.Remove(entry);
             }
 
             foreach (MonitoredVersion item in monitored)
             {
                 // Another entry that was not checked yet can have a newer version already.
                 Map[item.Position] = Math.Max(item.Version, Map.GetValueOrDefault(item.Position));
+            }
+
+            RemoveIncluded();
+        }
+
+        /// <summary>
+        /// Removes entries that do not have a newer version than an earlier one. They are not needed anymore, because the log never removes a version: section 9.1 says so for owners. After
+        /// searches, and when the map was only checked in parts, the same is necessary, because the algorithm of section 8.2 would otherwise reject an honest log.
+        /// </summary>
+        private void RemoveIncluded()
+        {
+            uint? greatest = null;
+            foreach ((ulong position, uint version) in Map.ToArray())
+            {
+                if (version <= greatest)
+                {
+                    Map.Remove(position);
+                }
+                else
+                {
+                    greatest = version;
+                }
             }
         }
 
@@ -148,7 +163,22 @@ namespace Lucinda.KeyTransparency.Protocol
         /// </summary>
         public OwnerState? BeforeUnproven { get; set; }
 
+        /// <summary>Gets or sets the first entry with a version since <see cref="BeforeUnproven"/>, as the log has told it.</summary>
+        public ulong? UnprovenPosition { get; set; }
+
+        /// <summary>
+        /// Gets or sets the distinguished entry that the owner has to check before the position of a version is proven. The proof of an update leaves it out. Until then, the version can be older
+        /// than the log has said.
+        /// </summary>
+        public ulong? RequiredEntry { get; set; }
+
         public uint? GreatestVersion => History.Count == 0 ? null : History[^1].Version;
+
+        /// <summary>
+        /// Gets the entries whose positions are certain. The log refuses a request with a wrong one. Then the owner would never get the proof that shows the mistake, and could not go back. The others
+        /// do not have to be checked again yet, because the client has just got them.
+        /// </summary>
+        public override IEnumerable<KeyValuePair<ulong, uint>> ProvenMap => RequiredEntry == null ? Map : Map.Where(entry => entry.Key < UnprovenPosition);
 
         public static new OwnerState Read(WireReader reader)
         {
@@ -164,6 +194,8 @@ namespace Lucinda.KeyTransparency.Protocol
             state.ReadContent(reader);
             state.Verified = reader.Optional(item => item.UInt64());
             state.History.AddRange(reader.Vector(4, 12, item => (item.UInt64(), item.UInt32())));
+            state.UnprovenPosition = reader.Optional(item => item.UInt64());
+            state.RequiredEntry = reader.Optional(item => item.UInt64());
             return state;
         }
 
@@ -178,12 +210,21 @@ namespace Lucinda.KeyTransparency.Protocol
         {
             base.Write(writer);
             writer.Optional(Verified, (item, position) => item.UInt64(position))
-                .Vector(History, 4, (item, entry) => item.UInt64(entry.Position).UInt32(entry.Version));
+                .Vector(History, 4, (item, entry) => item.UInt64(entry.Position).UInt32(entry.Version))
+                .Optional(UnprovenPosition, (item, position) => item.UInt64(position))
+                .Optional(RequiredEntry, (item, position) => item.UInt64(position));
         }
 
         public new OwnerState Clone()
         {
-            OwnerState state = new() { Verified = Verified, History = [.. History], BeforeUnproven = BeforeUnproven };
+            OwnerState state = new()
+            {
+                Verified = Verified,
+                History = [.. History],
+                BeforeUnproven = BeforeUnproven,
+                UnprovenPosition = UnprovenPosition,
+                RequiredEntry = RequiredEntry,
+            };
             foreach ((ulong position, uint version) in Map)
             {
                 state.Map.Add(position, version);
@@ -200,9 +241,12 @@ namespace Lucinda.KeyTransparency.Protocol
         /// <summary>Forgets the earlier state when everything is proven.</summary>
         public void DropProven()
         {
-            if (History.TrueForAll(entry => Versions.TryGetValue(entry.Version, out VersionData? data) && data.IsProven))
+            if ((RequiredEntry == null || Verified >= RequiredEntry)
+                && History.TrueForAll(entry => Versions.TryGetValue(entry.Version, out VersionData? data) && data.IsProven))
             {
                 BeforeUnproven = null;
+                UnprovenPosition = null;
+                RequiredEntry = null;
             }
         }
 

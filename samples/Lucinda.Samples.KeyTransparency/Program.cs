@@ -54,7 +54,7 @@ namespace Lucinda.Samples.KeyTransparency
             request = clientOfCarol.CreateDistinguishedRequest().OrThrow();
             clientOfCarol.ProcessDistinguishedResponse(request, Ask(log, request)).OrThrow();
             byte[] credential = log.CreateCredential("alice").OrThrow();
-            TransparencyCredential proven = clientOfCarol.VerifyCredential(credential).OrThrow();
+            TransparencyCredential proven = clientOfCarol.VerifyCredential(credential, "alice").OrThrow();
             Console.WriteLine($"The proof for the key of {proven.Label} is valid: {proven.IsConfirmed}, with {credential.Length} bytes");
 
             SampleProvider.Title("The operator adds a wrong key for Alice");

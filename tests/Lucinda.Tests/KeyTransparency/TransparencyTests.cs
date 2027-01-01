@@ -104,8 +104,10 @@ namespace Lucinda.Tests.KeyTransparency
             Value(network.Log.Refresh());
             TransparencyClient alice = network.CreateClient();
             network.Own(alice, "alice");
-            Assert.True(network.Update(alice, "alice", "key 1").IsProven);
-            Assert.Equal([(2ul, 0u)], GetEntries());
+
+            // The entry before the new one is distinguished, and the proof leaves it out. So the position is only certain after the next answer.
+            Assert.False(network.Update(alice, "alice", "key 1").IsProven);
+            Assert.Empty(GetEntries());
             Assert.True(network.MonitorOwned(alice, "alice"));
             Assert.Equal([(2ul, 0u)], GetEntries());
 

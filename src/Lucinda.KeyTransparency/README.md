@@ -14,25 +14,29 @@ The log runs on a server. Applications contain its configuration, which has the 
 using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
 
-static void RunServer(TransparencyLog log, byte[] data, string signedInUser)
+static byte[]? AnswerRequest(TransparencyLog log, byte[] data, string? signedInUser)
 {
-    TransparencyRequest request = TransparencyRequest.Import(data).Value;
+    CryptoResult<TransparencyRequest> request = TransparencyRequest.Import(data);
+    if (request.IsFailure)
+    {
+        return null;
+    }
 
     // Only the owner of a name may change it. The server has to know who has sent the request.
-    CryptoResult<byte[]> answer = request.RequiresOwner && request.Label == signedInUser ? log.AnswerOwner(request) : log.Answer(request);
+    CryptoResult<byte[]> answer = request.Value.Label == signedInUser ? log.AnswerOwner(request.Value) : log.Answer(request.Value);
 
-    // Store all new entries before the answer leaves the server: a log that forgets an entry looks dishonest.
+    // Store all new entries before the answer leaves the server, or before an auditor gets them: a log that forgets an entry looks dishonest.
     for (ulong position = CountStoredEntries(); position < log.Size; position++)
     {
         StoreEntry(position, log.ExportEntry(position));
     }
 
-    Send(answer.Value);
+    // An error is normal, for example when somebody asks for a name that does not exist, or when an owner asks for news and there are none.
+    return answer.IsSuccess ? answer.Value : null;
 }
 
 static ulong CountStoredEntries() => 0;
 static void StoreEntry(ulong position, byte[] entry) => Console.WriteLine($"{position}: {entry.Length} bytes");
-static void Send(byte[] answer) => Console.WriteLine($"{answer.Length} bytes");
 ```
 
 Create a log once with `TransparencyLog.Create`, and give `log.Configuration.Export()` to the applications. After a restart, `TransparencyLog.Import` opens it again with the data from `ExportKeys` and `ExportEntry`. Call `Refresh` regularly, by default more often than once per hour: users do not accept a log without recent entries.
@@ -45,29 +49,48 @@ using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
 using Lucinda.Protocol.Accounts;
 
-static void Publish(TransparencyClient client, AccountMessaging account, Func<byte[], byte[]> askLog)
+static bool Publish(TransparencyClient client, AccountMessaging account, Func<byte[], byte[]?> askLog)
 {
-    TransparencyRequest request = client.CreateOwnerInitRequest("alice").Value;
-    client.ProcessOwnerInitResponse(request, askLog(request.Export()));
+    if (!client.OwnedLabels.Contains("alice"))
+    {
+        TransparencyRequest start = client.CreateOwnerInitRequest("alice").Value;
+        if (askLog(start.Export()) is not { } state || client.ProcessOwnerInitResponse(start, state).IsFailure)
+        {
+            return false;
+        }
+    }
 
-    request = client.CreateUpdateRequest("alice", account.GetDeviceList().Value.GetTransparencyValue()).Value;
-    CryptoResult<TransparencyUpdateResult> update = client.ProcessUpdateResponse(request, askLog(request.Export()));
-    Console.WriteLine(
-        update.IsFailure ? "Try it again." :
-        update.Value.IsOwnUpdate ? "The log has accepted the key. CheckLog will show whether it is really there." :
-        "Somebody else has used this name.");
+    byte[] key = account.GetDeviceList().Value.GetTransparencyValue();
+    for (int attempt = 0; attempt < 10; attempt++)
+    {
+        TransparencyRequest request = client.CreateUpdateRequest("alice", key).Value;
+        if (askLog(request.Export()) is not { } answer || client.ProcessUpdateResponse(request, answer) is not { IsSuccess: true } update)
+        {
+            return false;
+        }
+
+        if (update.Value.IsOwnUpdate)
+        {
+            // Now call CheckLog, which shows whether the key is really there.
+            return true;
+        }
+
+        Console.WriteLine("The name already has another key. Did you have an account before?");
+    }
+
+    return false;
 }
 
-static void AddContact(TransparencyClient client, AccountMessaging account, DeviceList devicesFromServer, NameClaim claimFromServer, Func<byte[], byte[]> askLog)
+static bool AddContact(TransparencyClient client, AccountMessaging account, DeviceList devicesFromServer, NameClaim claimFromServer, Func<byte[], byte[]?> askLog)
 {
     TransparencyRequest request = client.CreateSearchRequest("alice").Value;
-    CryptoResult<TransparencySearchResult> found = client.ProcessSearchResponse(request, askLog(request.Export()));
-    if (found.IsSuccess && account.SetProvenDevices("alice", devicesFromServer, claimFromServer, found.Value).IsSuccess)
-    {
-        Console.WriteLine("This is the account that the log shows to this user.");
-    }
+    return askLog(request.Export()) is { } answer
+        && client.ProcessSearchResponse(request, answer) is { IsSuccess: true } found
+        && account.SetProvenDevices("alice", devicesFromServer, claimFromServer, found.Value).IsSuccess;
 }
 ```
+
+`askLog` sends a request to the server, and returns `null` when there is no answer. When `AddContact` returns `false`, try it again later, and do not use the devices until then.
 
 The claim is the result of `account.ClaimName("alice")`, which Alice uploads together with her devices. The log alone does not show that the value belongs to her: Mallory could publish the value of Alice under her own name, and messages of Alice would then seem to come from Mallory.
 
@@ -83,8 +106,10 @@ Nobody can prevent the operator from adding a wrong key. What the log achieves i
 using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
 
-static void CheckLog(TransparencyClient client, Func<byte[], byte[]?> askLog, byte[] ownValue, Action<string> alarm)
+static bool CheckLog(TransparencyClient client, Func<byte[], byte[]?> askLog, byte[] ownKey, Action<string> alarm)
 {
+    bool isEverythingChecked = true;
+
     // The own names: is there a key that this user has not published?
     foreach (string label in client.OwnedLabels)
     {
@@ -94,7 +119,7 @@ static void CheckLog(TransparencyClient client, Func<byte[], byte[]?> askLog, by
         {
             TransparencyRequest request = client.CreateUpdateRequest(label).Value;
             if (askLog(request.Export()) is { } news && Check(client.ProcessUpdateResponse(request, news), label, alarm) is { IsSuccess: true } update
-                && update.Value.Versions.Any(version => !version.Value.SequenceEqual(ownValue)))
+                && update.Value.Versions.Any(version => !version.Value.SequenceEqual(ownKey)))
             {
                 alarm($"There is another key for {label}. Did you create a new account?");
             }
@@ -108,17 +133,26 @@ static void CheckLog(TransparencyClient client, Func<byte[], byte[]?> askLog, by
 
             isComplete = monitored.Value;
         }
+
+        // What contacts see now. This repeats the alarm until the key is right again.
+        TransparencyRequest search = client.CreateSearchRequest(label).Value;
+        if (askLog(search.Export()) is { } answer && Check(client.ProcessSearchResponse(search, answer), label, alarm) is { IsSuccess: true } current
+            && !current.Value.Value.SequenceEqual(ownKey))
+        {
+            alarm($"There is another key for {label}. Did you create a new account?");
+        }
+
+        isEverythingChecked &= isComplete;
     }
 
     // The contacts whose keys are so new that they may not have checked them yet
     foreach (string label in client.MonitoredLabels)
     {
         TransparencyRequest request = client.CreateMonitorRequest(label).Value;
-        if (askLog(request.Export()) is { } proof)
-        {
-            Check(client.ProcessMonitorResponse(request, proof), label, alarm);
-        }
+        isEverythingChecked &= askLog(request.Export()) is { } proof && Check(client.ProcessMonitorResponse(request, proof), label, alarm).IsSuccess;
     }
+
+    return isEverythingChecked;
 }
 
 static CryptoResult<T> Check<T>(CryptoResult<T> result, string label, Action<string> alarm)
@@ -133,7 +167,7 @@ static CryptoResult<T> Check<T>(CryptoResult<T> result, string label, Action<str
 }
 ```
 
-An update without values asks for versions that the client does not know. The server refuses it when there are none, and here `askLog` returns `null` for that, or when there is no network. Tell the user as well when the check was not complete for some days: a log that does not answer any more could hide something.
+An update without values asks for versions that the client does not know. The server refuses it when there are none, and `askLog` returns `null`. Tell the user as well when `CheckLog` has returned `false` for some days: a log that does not answer any more could hide something.
 
 ## Seeing the same log
 
@@ -143,11 +177,21 @@ An operator could keep two logs, one with a wrong key only for Bob, and one for 
 using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
 
-static byte[] UpdateAndExport(TransparencyClient client, Func<byte[], byte[]> askLog)
+static byte[]? UpdateAndExport(TransparencyClient client, Func<byte[], byte[]?> askLog, Action<string> alarm)
 {
     // Once a day. This is the same for all users, and does not reveal anything.
     TransparencyRequest request = client.CreateDistinguishedRequest().Value;
-    client.ProcessDistinguishedResponse(request, askLog(request.Export()));
+    if (askLog(request.Export()) is not { } answer)
+    {
+        return null;
+    }
+
+    if (client.ProcessDistinguishedResponse(request, answer).ErrorCode == CryptoErrorCode.AuthenticationFailed)
+    {
+        alarm("The log does not continue what it has shown before.");
+        return null;
+    }
+
     return client.ExportDistinguishedHead();
 }
 
@@ -162,14 +206,16 @@ static void Compare(TransparencyClient client, byte[] headOfAContact, Action<str
 
 The operator must not be able to change what they compare. Send the result of `UpdateAndExport` from time to time inside of messages to contacts whose accounts were verified in another way, or a long time ago. **Without this, `ContactMonitoring` does not show that Bob sees the same log as everybody else.** In the other two modes, a third party makes it harder to keep two logs, as the table below says.
 
+In the first days of a log, and when it doubles its size within hours, the recent entries change quickly. Then two users only have some in common when they have asked at about the same time.
+
 ## Without telling the server who talks to whom
 
 A search tells the log for whom Bob is looking. Instead, Alice can send a credential with her first message, and Bob verifies it without any request:
 
 - `log.CreateCredential("alice")` creates it for Alice.
-- `client.VerifyCredential` returns it after the verification, with its `Label`. Everybody can send a valid credential for the own name, so compare the label, or let `account.SetProvenDevices` do that. Bob needs the recent entries of the log for it, which he gets regularly with `CreateDistinguishedRequest`.
-- `AsOf` says how old it is. A key that was stolen and replaced since then still looks right for some days. `MaximumLifetime` in the options of the log limits that for everybody.
-- When Alice has changed her key only recently, `IsConfirmed` is `false`. Look at `client.PendingCredentials` after every `CreateDistinguishedRequest`. When `ConfirmingPosition` has a value, ask **Alice** for the result of `log.CreateCredentialUpdate(credential, position)`, and pass it to `client.ConfirmCredential`. If Bob asked the log himself, it would learn who has written to him. When `IsContradicted` is `true`, or no confirmation arrives, the log has shown a wrong key: warn the user.
+- `client.VerifyCredential(credential, "alice")` returns it after the verification. Everybody can send a valid credential for the own name, or pass on the one of somebody else, so always say whom you expect. Only leave the name out when a stranger writes, and the `Label` of the credential is the only name. Bob needs the recent entries of the log for it, which he gets regularly with `CreateDistinguishedRequest`.
+- `AsOf` says how old it is, and is certain when `IsConfirmed` is `true`. A key that was stolen and replaced since then still looks right for some days. `MaximumLifetime` in the options of the log limits that for everybody.
+- When Alice has changed her key only recently, `IsConfirmed` is `false`. Look at `client.PendingCredentials` after every `CreateDistinguishedRequest`. When `ConfirmingPosition` has a value, ask **Alice** for the result of `log.CreateCredentialUpdate(credential, position)`, and pass it to `client.ConfirmCredential`. If Bob asked the log himself, it would learn who has written to him. When `IsContradicted` is `true`, or no confirmation arrives within about a week after `AsOf`, the log could have shown a wrong key: warn the user, and call `RemovePendingCredential`. Also call it when the user declines the contact. The client remembers at most 1,000 of these credentials, each with some kilobytes, and then accepts no new ones that are not confirmed.
 
 ## A third party
 
@@ -181,9 +227,48 @@ A search tells the log for whom Bob is looking. Instead, Alice can send a creden
 
 Owners monitor their names in every mode. Generate the keys of the third party first, and put the public key into `TransparencyLogOptions`. Both modes only help as long as the two parties do not work together.
 
-With `ThirdPartyManagement`, the other party cannot add a key, but it could show an old one to some users. Preventing that is your task: run a `TransparencyClient` of your own on your server, give the users its `ExportDistinguishedHead`, and let them use `CompareDistinguishedHead`. Your server also sees all requests. It passes updates to `Authorize`, and stores `Export` before the result leaves the server. When `Authorize` fails because other values are pending, it sends the result of `AuthorizePending` to the log twice, and the second answer to the user.
+With `ThirdPartyManagement`, the other party cannot add a key, but it could show an old one to some users. Preventing that is your task: run a `TransparencyClient` of your own on your server, give the users its `ExportDistinguishedHead`, and let them use `CompareDistinguishedHead`. Your server also sees all requests. It passes most of them on to the log, and updates in this way:
 
-With `ThirdPartyAuditing`, the connection between the log and the auditor has to be authenticated, for example with TLS on both sides. An update for the auditor has no signature, and somebody who changes one would make the auditor reject everything that follows.
+```csharp
+using Lucinda.Abstractions;
+using Lucinda.KeyTransparency;
+
+static byte[]? AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], byte[]?> askLog, Action<byte[]> store)
+{
+    CryptoResult<byte[]> authorized = serviceOperator.Authorize(request);
+    if (authorized.ErrorCode == CryptoErrorCode.General)
+    {
+        // The answer to an earlier update got lost. The values have to be stored first, because nobody may get other ones for the same version.
+        if (serviceOperator.AuthorizePending(request.Label) is not { IsSuccess: true } pending || askLog(pending.Value) == null)
+        {
+            return null;
+        }
+
+        serviceOperator.Confirm(pending.Value);
+        authorized = serviceOperator.Authorize(request);
+    }
+
+    if (authorized.IsFailure)
+    {
+        return null;
+    }
+
+    // Store this before the log can get it.
+    store(serviceOperator.Export());
+
+    // The log answers AnswerAuthorized(authorized). The user checks the answer, and sends the same request again when it contains a version of somebody else.
+    byte[]? answer = askLog(authorized.Value);
+    if (answer != null)
+    {
+        serviceOperator.Confirm(authorized.Value);
+        store(serviceOperator.Export());
+    }
+
+    return answer;
+}
+```
+
+With `ThirdPartyAuditing`, the connection between the log and the auditor has to be authenticated, for example with TLS on both sides. An update for the auditor has no signature, and somebody who changes one would make the auditor reject everything that follows. Users do not accept answers when the auditor is more than `MaximumAuditorLag` behind the newest entry. So the time between two entries and the delay of the auditor have to be shorter than that together.
 
 ## Size and speed
 
@@ -196,7 +281,7 @@ Measured with a log of 20,000 users and about 1,000 entries, on .NET 11:
 | The client verifies an answer | 1 to 2 ms | 7 ms |
 | The log creates an answer | 1 ms | 4 ms |
 
-The proofs grow with the logarithm of the number of users and entries. The values for Ed25519 are from a log with 3,000 users. What the client remembers has a few kilobytes.
+The proofs grow with the logarithm of the number of users and entries. The values for Ed25519 are from a log with 3,000 users. What the client remembers has a few kilobytes, plus a few for each credential that is not confirmed yet.
 
 ## What it does not do
 
@@ -215,8 +300,9 @@ The proofs grow with the logarithm of the number of users and entries. The value
 - The ten newest distinguished entries count as recent.
 - A request begins with one byte for its type, and then follows the structure of the draft. The answers are exactly the structures of the draft.
 - A contact that has found two versions of a label one after the other only monitors the newer one when its position is below the older one. The algorithm in section 8.2 would otherwise reject an honest log.
-- An entry can only add 100 versions to a label, and skip 100 more. When the service operator and the log disagree about more versions, entries that only skip versions come first. Their `UpdateResponse` has neither values nor any `UpdateInfo`, and the client then asks again.
-- A client that has accepted new versions without a proof, which section 9.1 allows when their entry is distinguished already, goes back to the time before when the log cannot prove them later.
-- A credential is rejected when its newest entry is in the future, or when the times of its entries do not fit to the ones that the user knows. The draft does not demand that, but the size of a log in a credential can be invented.
+- An answer can contain at most 255 proofs and timestamps. So a client does not send a large monitoring map at once, but the older part first. An answer to an owner proves at most 30 distinguished entries, and the client asks again.
+- An entry can only add 100 versions to a label, and skip 100 more. When the service operator and the log disagree about more versions, entries that only skip versions come first, for up to 1,000 versions. Their `UpdateResponse` has neither values nor any `UpdateInfo`, and the client then asks again.
+- The proof of an update leaves out distinguished entries (section 9.1). When the entry of a new version, or the one before it, is distinguished, the client does not know yet whether the version is as new as the log says. It does not send its monitoring map for these versions until the owner has checked that entry, and goes back to the time before when the log cannot prove it.
+- Two credentials that cannot both be true are rejected, for example with two values for one version. A credential is also rejected when its newest entry is in the future, or when the times of its entries do not fit to the ones that the user knows. The draft does not demand that, but the size of a log in a credential can be invented.
 - A proof omits lookups after an update (section 9.1, step 4) only when step 2 was carried out. An owner without a starting position does not check distinguished entries twice (section 8.2, step 2.4). The root of an empty prefix tree consists of zeros.
 - The answer to a search for an old version can contain commitments to newer ones, which nothing proves. The client ignores them.

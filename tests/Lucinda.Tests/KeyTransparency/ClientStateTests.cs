@@ -74,8 +74,8 @@ namespace Lucinda.Tests.KeyTransparency
             _network.UpdateDistinguished(_bob);
             ulong position = _bob.DistinguishedPositions[^1];
             TimeSpan ahead = _network.Log.Configuration.MaximumAhead;
-            AssertDishonest(Verify(_network.Now + ahead + TimeSpan.FromSeconds(1)));
-            AssertDishonest(Verify(_network.Now + TimeSpan.FromDays(365_000)));
+            Assert.Equal(CryptoErrorCode.General, Verify(_network.Now + ahead + TimeSpan.FromSeconds(1)).ErrorCode);
+            Assert.Equal(CryptoErrorCode.General, Verify(_network.Now + TimeSpan.FromDays(365_000)).ErrorCode);
             Assert.True(Verify(_network.Now + ahead).IsSuccess);
             Wait(1);
             _network.Search(_bob, "alice");
@@ -198,6 +198,7 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.True(confirmed > 0);
         }
 
+        /// <summary>Everybody can ask the log for credentials of Alice. Many of them must not keep Bob from accepting the one that she sends herself, and only different versions need space.</summary>
         [Fact]
         public void PendingCredentials_AreLimited()
         {
@@ -205,11 +206,20 @@ namespace Lucinda.Tests.KeyTransparency
             _network.UpdateDistinguished(_bob);
             _network.Update(_alice, "alice", "key");
             ulong position = _bob.DistinguishedPositions[^1];
-            for (int i = 0; i < TransparencyClient.MaximumPendingPerLabel; i++)
+            for (int i = 0; i < 20; i++)
             {
+                Assert.Equal(Bytes("key"), Value(_bob.VerifyCredential(Create())).Value);
+            }
+
+            TransparencyPendingCredential pending = Assert.Single(_bob.PendingCredentials);
+            Assert.Equal(_network.Now.AddSeconds(-19), pending.AsOf);
+            for (int i = 1; i < TransparencyClient.MaximumPendingPerLabel; i++)
+            {
+                _network.Update(_alice, "alice", $"key {i}");
                 Value(_bob.VerifyCredential(Create()));
             }
 
+            _network.Update(_alice, "alice", "last key");
             Assert.Equal(CryptoErrorCode.General, _bob.VerifyCredential(Create()).ErrorCode);
             Assert.Equal(TransparencyClient.MaximumPendingPerLabel, _bob.PendingCredentials.Count);
             Assert.True(_bob.RemovePendingCredential(_bob.PendingCredentials[0].Data));
@@ -221,6 +231,126 @@ namespace Lucinda.Tests.KeyTransparency
                 Value(_network.Log.Refresh());
                 return Value(_network.Log.CreateCredential("alice", position));
             }
+        }
+
+        /// <summary>The application knows from whom the message is. A credential of somebody else is not even remembered.</summary>
+        [Fact]
+        public void CredentialOfAnotherLabel_IsNotRemembered()
+        {
+            Wait(30);
+            _network.UpdateDistinguished(_bob);
+            _network.Update(_alice, "alice", "key");
+            byte[] credential = Value(_network.Log.CreateCredential("alice", _bob.DistinguishedPositions[^1]));
+            Assert.Equal(CryptoErrorCode.InvalidArgument, _bob.VerifyCredential(credential, "carol").ErrorCode);
+            Assert.Empty(_bob.PendingCredentials);
+            Assert.False(Value(_bob.VerifyCredential(credential, "alice")).IsConfirmed);
+            Assert.Single(_bob.PendingCredentials);
+        }
+
+        /// <summary>The log signs two credentials that cannot both be true. Bob does not have to wait until one of them cannot be confirmed.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void CredentialsThatContradictEachOther_AreNoticed(bool isSameVersion)
+        {
+            Wait(30);
+            _network.UpdateDistinguished(_bob);
+            _network.Update(_alice, "alice", "key 0");
+            TransparencyNetwork fork = new(_network);
+            if (!isSameVersion)
+            {
+                Value(_network.Log.Publish([new("alice", Bytes("key 1"))]));
+            }
+
+            // Afterwards both histories have the same version with another value, or the second one is longer and still has an older version.
+            Value((isSameVersion ? _network : fork).Log.Publish([new(isSameVersion ? "alice" : "carol", Bytes("key 1"))]));
+            fork.Now = _network.Now;
+            Value(fork.Log.Publish([new(isSameVersion ? "alice" : "carol", Bytes("wrong key"))]));
+            ulong position = _bob.DistinguishedPositions[^1];
+            byte[][] credentials = [Value(_network.Log.CreateCredential("alice", position)), Value(fork.Log.CreateCredential("alice", position))];
+            TransparencyClient other = _network.Restart(_bob);
+            Value(_bob.VerifyCredential(credentials[0]));
+            AssertDishonest(_bob.VerifyCredential(credentials[1]));
+            Value(other.VerifyCredential(credentials[1]));
+            AssertDishonest(other.VerifyCredential(credentials[0]));
+            Assert.Single(other.PendingCredentials);
+        }
+
+        /// <summary>
+        /// Alice has replaced a stolen key. The log hides that in a credential for Bob, which claims to be newer. All users know the entry with the stolen key, so the version itself is confirmed.
+        /// But the credential must not seem to be newer than this entry.
+        /// </summary>
+        [Fact]
+        public void Credential_IsNotNewerThanWhatConfirmsIt()
+        {
+            int confirmed = 0;
+            for (int start = 24; start < 72; start += 2)
+            {
+                ClientStateTests test = new(new TransparencyNetwork());
+                TransparencyNetwork network = test._network;
+                test.Wait(start);
+                network.UpdateDistinguished(test._bob);
+                ulong position = test._bob.DistinguishedPositions[^1];
+                Value(network.Log.Publish([new("alice", Bytes("stolen key"))]));
+                test.Wait(1);
+                TransparencyNetwork fork = new(network);
+                Value(network.Log.Publish([new("alice", Bytes("new key"))]));
+                DateTimeOffset replaced = network.Now;
+                for (int i = 0; i < 20; i++)
+                {
+                    test.Wait(1);
+                    fork.Now = network.Now;
+                    Value(fork.Log.Refresh());
+                }
+
+                network.UpdateDistinguished(test._bob);
+                CryptoResult<byte[]> forged = fork.Log.CreateCredential("alice", position);
+                if (forged.IsSuccess && test._bob.VerifyCredential(forged.Value) is { IsSuccess: true } result)
+                {
+                    Assert.Equal(Bytes("stolen key"), result.Value.Value);
+                    confirmed += result.Value.IsConfirmed ? 1 : 0;
+                    Assert.Equal(!result.Value.IsConfirmed, result.Value.AsOf > replaced);
+                }
+            }
+
+            Assert.True(confirmed > 0);
+        }
+
+        [Fact]
+        public void Credential_FromTheFutureIsNoProofOfAnything()
+        {
+            Wait(30);
+            _network.UpdateDistinguished(_bob);
+            _network.Update(_alice, "alice", "key");
+            byte[] credential = Value(_network.Log.CreateCredential("alice"));
+            _network.Now -= TimeSpan.FromMinutes(10);
+            Assert.Equal(CryptoErrorCode.General, _bob.VerifyCredential(credential).ErrorCode);
+            Assert.Empty(_bob.PendingCredentials);
+        }
+
+        /// <summary>A label can have versions without a value, see section 15.1. Nobody can prove a value for them.</summary>
+        [Fact]
+        public void Credential_NeedsAValue()
+        {
+            _network.Update(_alice, "alice", "key");
+            Wait(30);
+            LabelData label = _network.Log.GetOrCreateLabel("alice");
+            label.Versions[0] = label.Versions[0] with { Value = null };
+            Assert.Equal(CryptoErrorCode.InvalidArgument, _network.Log.CreateCredential("alice").ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidArgument, _network.Log.Answer(Value(_bob.CreateSearchRequest("alice"))).ErrorCode);
+        }
+
+        [Fact]
+        public void CompareDistinguishedHead_NeedsSomethingToCompare()
+        {
+            byte[] empty = _bob.ExportDistinguishedHead();
+            Assert.Equal(CryptoErrorCode.General, _alice.CompareDistinguishedHead(empty).ErrorCode);
+            Wait(30);
+            _network.UpdateDistinguished(_alice);
+            Assert.Equal(CryptoErrorCode.General, _alice.CompareDistinguishedHead(empty).ErrorCode);
+            Assert.Equal(CryptoErrorCode.General, _bob.CompareDistinguishedHead(_alice.ExportDistinguishedHead()).ErrorCode);
+            _network.UpdateDistinguished(_bob);
+            Assert.True(Value(_bob.CompareDistinguishedHead(_alice.ExportDistinguishedHead())) > 0);
         }
 
         /// <summary>Section 10.1: entries whose lifetime is over must not count as recent. Otherwise a stolen key that was replaced would be accepted much longer.</summary>
@@ -395,20 +525,172 @@ namespace Lucinda.Tests.KeyTransparency
                 Assert.Equal((uint)i, Assert.Single(_network.Update(_alice, "alice").Versions).Version);
             }
 
+            MonitorAll();
             TransparencyRequest request = Value(_alice.CreateOwnerMonitorRequest("alice"));
-            Assert.Equal(TransparencyClient.MaximumMapEntries, request.Entries.Length);
+            Assert.InRange(request.Entries.Length, 50, 200);
+            for (int day = 0; day < 3; day++)
+            {
+                MonitorAll();
+                Wait(24);
+            }
+
+            MonitorAll();
+            Assert.Empty(Value(_alice.CreateOwnerMonitorRequest("alice")).Entries);
+        }
+
+        /// <summary>
+        /// A label changes often in a log that grows fast, so that the entries have little in common. An answer can only contain 255 proofs and timestamps, and has to be possible nevertheless, for the
+        /// owner as well as for a contact who has searched every version.
+        /// </summary>
+        [Theory]
+        [InlineData(300, 1)]
+        [InlineData(80, 16)]
+        [InlineData(45, 64)]
+        [InlineData(30, 256)]
+        public void ManyEntries_FitIntoOneAnswer(int count, int distance)
+        {
+            Wait(31);
+            _network.UpdateDistinguished(_bob);
+            for (int i = 0; i < count; i++)
+            {
+                _network.Now += TimeSpan.FromMinutes(2);
+                _network.Update(_alice, "alice", $"key {i}");
+                _network.Search(_bob, "alice");
+                for (int j = 1; j < distance; j++)
+                {
+                    Value(_network.Log.Refresh());
+                }
+            }
+
+            int requests = 0;
             for (int day = 0; day < 4; day++)
             {
-                for (int i = 0; i < 3; i++)
+                MonitorAll();
+                for (int i = 0; i < 20 && _bob.MonitoredLabels.Count > 0; i++)
                 {
-                    _network.MonitorOwned(_alice, "alice");
+                    _network.Monitor(_bob, "alice");
+                    requests++;
                 }
 
                 Wait(24);
             }
 
-            Assert.True(_network.MonitorOwned(_alice, "alice"));
+            MonitorAll();
             Assert.Empty(Value(_alice.CreateOwnerMonitorRequest("alice")).Entries);
+            Assert.Empty(_bob.MonitoredLabels);
+            Assert.InRange(requests, 1, 60);
+        }
+
+        [Fact]
+        public void LargeMap_IsCheckedInParts()
+        {
+            Wait(31);
+            for (int i = 0; i < 300; i++)
+            {
+                _network.Now += TimeSpan.FromMinutes(2);
+                _network.Update(_alice, "alice", $"key {i}");
+            }
+
+            Value(_network.Log.Refresh());
+            MonitorAll();
+            uint greatest = 0;
+            bool isComplete = false;
+            for (int i = 0; !isComplete; i++)
+            {
+                Assert.True(i < 5);
+                TransparencyRequest request = Value(_alice.CreateOwnerMonitorRequest("alice"));
+                Assert.InRange(request.Entries.Length, 20, 200);
+                Assert.True(request.Entries[^1].Version > greatest);
+                greatest = request.Entries[^1].Version;
+                isComplete = Value(_alice.ProcessOwnerMonitorResponse(request, _network.Send(request)));
+                Assert.Equal(greatest == 299, isComplete);
+            }
+        }
+
+        /// <summary>
+        /// Somebody on the way changes the position of a new version to a later one. When the entry before that is distinguished, the proof does not show the difference. The client notices it with the
+        /// next answer, goes back, and is not locked out of its own label.
+        /// </summary>
+        [Fact]
+        public void ChangedPosition_DoesNotPoisonTheOwner()
+        {
+            int accepted = 0;
+            for (int hours = 1; hours < 40; hours += 3)
+            {
+                ClientStateTests test = new(new TransparencyNetwork());
+                TransparencyNetwork network = test._network;
+                network.Update(test._alice, "alice", "key 0");
+                test.Wait(30);
+                test.MonitorAll();
+                test.Wait(hours);
+                Value(network.Log.Publish([new("alice", Bytes("key 1"))]));
+                ulong real = network.Log.Size - 1;
+                test.Wait(40);
+                TransparencyRequest request = Value(test._alice.CreateUpdateRequest("alice"));
+                UpdateResponse answer = UpdateResponse.Read(new WireReader(network.Send(request)), test._alice.Configuration);
+                LabelData label = network.Log.GetOrCreateLabel("alice");
+                for (ulong position = real + 1; position < network.Log.Size; position++)
+                {
+                    CombinedTreeProver prover = new(network.Log.Configuration, network.Log.Data, request.Last, label.GetKey, (entry, version) => label.GetGreatestVersion(entry) >= version);
+                    prover.UpdateView();
+                    try
+                    {
+                        prover.VerifyUpdate(position, 0, 1, 1, _ => 0);
+                    }
+                    catch (TransparencyException)
+                    {
+                        continue;
+                    }
+
+                    TransparencyClient alice = network.Restart(test._alice);
+                    UpdateResponse changed = answer with { Position = position, Proof = prover.ToProof(null) };
+                    CryptoResult<TransparencyUpdateResult> update = alice.ProcessUpdateResponse(request, WireWriter.Write(writer => changed.Write(writer, alice.Configuration)));
+                    if (update.IsFailure)
+                    {
+                        AssertDishonest(update);
+                        continue;
+                    }
+
+                    accepted++;
+                    Assert.False(update.Value.IsProven);
+                    byte[] state = alice.Export();
+                    alice = network.Restart(alice);
+                    Assert.Equal(state, alice.Export());
+                    Assert.True(CheckLog(network, alice) == 1, $"Added at {real}, claimed {position}");
+                    test.Wait(24);
+                    Assert.Equal(0, CheckLog(network, alice));
+                    Assert.True(network.Update(alice, "alice", "key 2").IsOwnUpdate);
+                    Assert.Equal(0, CheckLog(network, alice));
+                    break;
+                }
+            }
+
+            Assert.True(accepted > 2);
+
+            // Returns the number of errors until everything is checked.
+            static int CheckLog(TransparencyNetwork network, TransparencyClient client)
+            {
+                int errors = 0;
+                for (int i = 0; i < 20; i++)
+                {
+                    TransparencyRequest request = Value(client.CreateUpdateRequest("alice"));
+                    if (network.Log.AnswerOwner(request) is { IsSuccess: true } news)
+                    {
+                        Value(client.ProcessUpdateResponse(request, news.Value));
+                    }
+
+                    request = Value(client.CreateOwnerMonitorRequest("alice"));
+                    CryptoResult<bool> monitored = client.ProcessOwnerMonitorResponse(request, network.Send(request));
+                    if (monitored.IsSuccess && monitored.Value)
+                    {
+                        return errors;
+                    }
+
+                    errors += monitored.IsFailure ? 1 : 0;
+                }
+
+                return int.MaxValue;
+            }
         }
 
         [Fact]
@@ -417,6 +699,13 @@ namespace Lucinda.Tests.KeyTransparency
             LabelState state = new() { Map = { [1] = 0, [5] = 1, [9] = 3 } };
             state.Replace([1], [new MonitoredVersion(9, 0, null)]);
             Assert.Equal([(5ul, 1u), (9ul, 3u)], state.Map.Select(entry => (entry.Key, entry.Value)));
+
+            // An entry that says less than an earlier one is not needed any more.
+            LabelState other = new() { Map = { [1] = 0, [5] = 1, [9] = 3 } };
+            other.Replace([1], [new MonitoredVersion(7, 0, null)]);
+            Assert.Equal([(5ul, 1u), (9ul, 3u)], other.Map.Select(entry => (entry.Key, entry.Value)));
+            other.Watch(3, 4);
+            Assert.Equal([(3ul, 4u)], other.Map.Select(entry => (entry.Key, entry.Value)));
             state.Replace([5], [new MonitoredVersion(7, 1, null)]);
             Assert.Equal([(7ul, 1u), (9ul, 3u)], state.Map.Select(entry => (entry.Key, entry.Value)));
             state.Replace([7, 9], []);
@@ -513,6 +802,14 @@ namespace Lucinda.Tests.KeyTransparency
         {
             Assert.True(result.IsFailure);
             Assert.True(result.ErrorCode == CryptoErrorCode.AuthenticationFailed, $"{result.ErrorCode}: {result.Error}");
+        }
+
+        private void MonitorAll()
+        {
+            for (int i = 0; !_network.MonitorOwned(_alice, "alice"); i++)
+            {
+                Assert.True(i < 50, "Monitoring does not make progress.");
+            }
         }
 
         private void Wait(int hours)

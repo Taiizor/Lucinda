@@ -29,6 +29,9 @@ namespace Lucinda.Tests.KeyTransparency
             network.Own(alice, "alice");
             network.Update(alice, "alice", "key");
             network.Update(alice, "alice", "key 2", "key 3", "key 4");
+
+            // Otherwise the client goes back to the time before these versions after an error.
+            network.MonitorOwned(alice, "alice");
             network.Search(bob, "alice");
             network.UpdateDistinguished(bob);
             Wait(3);

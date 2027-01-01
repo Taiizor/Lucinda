@@ -49,7 +49,7 @@ namespace Lucinda.KeyTransparency
             Version = version;
             Value = value;
             IsConfirmed = isConfirmed;
-            AsOf = DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Min(timestamp, (ulong)DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()));
+            AsOf = ToTime(timestamp);
         }
 
         /// <summary>Gets the label.</summary>
@@ -69,21 +69,27 @@ namespace Lucinda.KeyTransparency
 
         /// <summary>
         /// Gets the time of the entry for which the credential shows that this was the newest version. There can be a newer one since then, for example because the key was stolen. When that
-        /// matters, limit the age, and ask the sender for a new credential.
+        /// matters, limit the age, and ask the sender for a new credential. As long as <see cref="IsConfirmed"/> is <c>false</c>, only the log says so.
         /// </summary>
         public DateTimeOffset AsOf { get; }
+
+        internal static DateTimeOffset ToTime(ulong timestamp)
+        {
+            return DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Min(timestamp, (ulong)DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()));
+        }
     }
 
     /// <summary>A credential whose version is not yet in an entry of the log that all users know.</summary>
     public sealed class TransparencyPendingCredential
     {
-        internal TransparencyPendingCredential(string label, uint version, byte[] data, ulong? confirmingPosition, bool isContradicted)
+        internal TransparencyPendingCredential(string label, uint version, byte[] data, ulong? confirmingPosition, bool isContradicted, ulong timestamp)
         {
             Label = label;
             Version = version;
             Data = data;
             ConfirmingPosition = confirmingPosition;
             IsContradicted = isContradicted;
+            AsOf = TransparencyCredential.ToTime(timestamp);
         }
 
         /// <summary>Gets the label.</summary>
@@ -107,6 +113,12 @@ namespace Lucinda.KeyTransparency
         /// not trust the value.
         /// </summary>
         public bool IsContradicted { get; }
+
+        /// <summary>
+        /// Gets the time of the newest entry in the credential. When nobody confirms it for about a week after that, warn the user, or call
+        /// <see cref="TransparencyClient.RemovePendingCredential"/> when the user does not want this contact anyway.
+        /// </summary>
+        public DateTimeOffset AsOf { get; }
 
         /// <summary>Gets a value indicating whether something has to be done now: there is a <see cref="ConfirmingPosition"/>, or the credential <see cref="IsContradicted"/>.</summary>
         public bool NeedsConfirmation => ConfirmingPosition != null || IsContradicted;

@@ -106,6 +106,7 @@ namespace Lucinda.Tests.KeyTransparency
         [Fact]
         public void WrongValue_ForTheOwner_IsNoticed()
         {
+            Assert.True(_network.MonitorOwned(_alice, "alice"));
             PublishWrongKey();
             StoredVersion wrong = Label.Versions[1];
             Label.Versions[1] = wrong with { Value = new LabelValue(Bytes("harmless"), []) };
@@ -315,7 +316,7 @@ namespace Lucinda.Tests.KeyTransparency
             int common = Value(_alice.CompareDistinguishedHead(carol.ExportDistinguishedHead()));
             Assert.Equal(common, Value(carol.CompareDistinguishedHead(_alice.ExportDistinguishedHead())));
             Assert.InRange(common, 1, 9);
-            Assert.Equal(CryptoErrorCode.AuthenticationFailed, _network.CreateClient().CompareDistinguishedHead(carol.ExportDistinguishedHead()).ErrorCode);
+            Assert.Equal(CryptoErrorCode.General, _network.CreateClient().CompareDistinguishedHead(carol.ExportDistinguishedHead()).ErrorCode);
         }
 
         [Fact]

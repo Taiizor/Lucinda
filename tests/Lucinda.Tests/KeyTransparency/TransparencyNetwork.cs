@@ -34,7 +34,7 @@ namespace Lucinda.Tests.KeyTransparency
             ThirdPartyKey = [.. key.PrivateKey];
             Log = Value(TransparencyLog.Create(options, () => Now));
             Assert.Equal(mode, Log.Configuration.Mode);
-            Auditor = new TransparencyAuditor(Log.Configuration, ThirdPartyKey);
+            Auditor = new TransparencyAuditor(Log.Configuration, ThirdPartyKey, () => Now);
             _operator = mode == TransparencyDeploymentMode.ThirdPartyManagement ? new TransparencyServiceOperator(Log.Configuration, ThirdPartyKey) : null;
         }
 
@@ -79,7 +79,7 @@ namespace Lucinda.Tests.KeyTransparency
         public void RestartLog()
         {
             Log = Value(TransparencyLog.Import(Log.ExportKeys(), Enumerable.Range(0, (int)Log.Size).Select(item => Log.ExportEntry((ulong)item)), () => Now));
-            Auditor = Value(TransparencyAuditor.Import(Log.Configuration, ThirdPartyKey, Auditor.Export()));
+            Auditor = Value(TransparencyAuditor.Import(Log.Configuration, ThirdPartyKey, Auditor.Export(), () => Now));
             _operator = _operator == null ? null : Value(TransparencyServiceOperator.Import(Log.Configuration, ThirdPartyKey, _operator.Export()));
             if (_auditorHead != null)
             {
@@ -88,25 +88,19 @@ namespace Lucinda.Tests.KeyTransparency
         }
 
         /// <summary>
-        /// Lets the service operator authorize values, and then believe that the log has stored them, although it has not. Only somebody who can send requests in the name of the owner can do that.
+        /// Lets the service operator authorize values, and then believe that the log has stored them, although it has not. The log has to skip these versions when it gets the next values.
         /// </summary>
         /// <param name="label">The label.</param>
         /// <param name="count">The number of values that get lost. When others are pending, these get lost instead.</param>
-        /// <param name="next">What the service operator authorizes afterwards. The log has to skip the lost versions when it gets these values.</param>
-        public void LoseVersions(string label, int count, params string[] next)
+        public void LoseVersions(string label, int count)
         {
             TransparencyRequest request = new(TransparencyRequestType.Update, null, label)
             {
                 GreatestVersion = Log.GetOrCreateLabel(label).GreatestVersion,
                 Values = [.. Enumerable.Repeat(Bytes("lost"), count)],
             };
-            CryptoResult<byte[]> authorized = Operator.Authorize(request);
-            ManagerUpdateRequest lost = ManagerUpdateRequest.Read(new WireReader(Value(authorized.IsSuccess ? authorized : Operator.AuthorizePending(request))), Log.Configuration);
-            Value(Operator.Authorize(new TransparencyRequest(TransparencyRequestType.Update, null, label)
-            {
-                GreatestVersion = lost.SignedVersion + (uint)lost.Values.Length - 1,
-                Values = [.. next.Select(Bytes)],
-            }));
+            CryptoResult<byte[]> authorized = Operator.Authorize(request, skipLostVersions: true);
+            Assert.True(Value(Operator.Confirm(Value(authorized.IsSuccess ? authorized : Operator.AuthorizePending(label)))));
         }
 
         /// <summary>Lets the auditor check all new entries and sign the log.</summary>
@@ -139,12 +133,23 @@ namespace Lucinda.Tests.KeyTransparency
                 CryptoResult<byte[]> authorized = Operator.Authorize(received);
                 if (authorized.ErrorCode == CryptoErrorCode.General)
                 {
-                    // Values that were authorized before go first. The second answer is the one for the user.
-                    authorized = Operator.AuthorizePending(received);
-                    Value(Log.AnswerAuthorized(Value(authorized)));
+                    // Values that were authorized before go first.
+                    byte[] pending = Value(Operator.AuthorizePending(received.Label));
+                    Value(Log.AnswerAuthorized(pending));
+                    Assert.True(Value(Operator.Confirm(pending)));
+                    authorized = Operator.Authorize(received);
                 }
 
-                return Value(Log.AnswerAuthorized(Value(authorized)));
+                CryptoResult<byte[]> answer = Log.AnswerAuthorized(Value(authorized));
+                if (answer.IsFailure && received.Values.Length > 0)
+                {
+                    authorized = Operator.Authorize(received, skipLostVersions: true);
+                    answer = Log.AnswerAuthorized(Value(authorized));
+                }
+
+                byte[] result = Value(answer);
+                Value(Operator.Confirm(authorized.Value));
+                return result;
             }
 
             if (Log.Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing && Auditor.Size == 0)

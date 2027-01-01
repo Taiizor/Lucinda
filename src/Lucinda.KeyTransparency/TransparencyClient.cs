@@ -8,6 +8,7 @@ using Lucinda.KeyTransparency.Cryptography;
 using Lucinda.KeyTransparency.Internal;
 using Lucinda.KeyTransparency.Protocol;
 using Lucinda.KeyTransparency.Trees;
+using System.Numerics;
 
 namespace Lucinda.KeyTransparency
 {
@@ -24,8 +25,10 @@ namespace Lucinda.KeyTransparency
         /// <summary>The number of distinguished entries that count as recent, section 10.1. This is the maximum that the draft recommends.</summary>
         internal const int RecentEntries = 10;
 
-        /// <summary>The size of a monitoring map in a request.</summary>
-        internal const int MaximumMapEntries = 255;
+        /// <summary>
+        /// An answer can have 255 timestamps and as many proofs. This is how many of them the monitoring map and the newest entries may need. The rest is for the distinguished entries of an owner.
+        /// </summary>
+        internal const int MaximumProofSize = 200;
 
         /// <summary>Each pending credential needs some kilobytes. A contact who sends one after the other must not fill the memory.</summary>
         internal const int MaximumPendingPerLabel = 10;
@@ -71,7 +74,7 @@ namespace Lucinda.KeyTransparency
         /// the log contradicts.
         /// </summary>
         public IReadOnlyList<TransparencyPendingCredential> PendingCredentials => Locked<IReadOnlyList<TransparencyPendingCredential>>(() =>
-            [.. _pending.Select(item => new TransparencyPendingCredential(item.Label, item.Version, [.. item.Data], FindConfirmation(item)?.Size - 1, IsContradicted(item)))]);
+            [.. _pending.Select(item => new TransparencyPendingCredential(item.Label, item.Version, [.. item.Data], FindConfirmation(item)?.Size - 1, IsContradicted(item), item.Tree.Frontier[^1].Timestamp))]);
 
         /// <summary>Restores a client.</summary>
         /// <param name="configuration">The configuration of the log.</param>
@@ -153,7 +156,7 @@ namespace Lucinda.KeyTransparency
 
                 if (requiresMonitoring && !state.Map.ContainsValue(version))
                 {
-                    state.Watch(terminal, version, tree.Size);
+                    state.Watch(terminal, version);
                 }
 
                 Commit(tree, verified, answer.Head);
@@ -200,8 +203,8 @@ namespace Lucinda.KeyTransparency
         /// <summary>Creates a request with which a user becomes the owner of a label.</summary>
         /// <param name="label">The label.</param>
         /// <param name="start">
-        /// One of the <see cref="DistinguishedPositions"/>. The user does not learn what has happened to the label before. Use <c>null</c> for a new label: the user is then the owner since
-        /// the beginning of the log.
+        /// One of the <see cref="DistinguishedPositions"/>. The user does not learn what has happened to the label before, and also not which value it has: compare that with a search. Use
+        /// <c>null</c> for a new label: the user is then the owner since the beginning of the log.
         /// </param>
         public CryptoResult<TransparencyRequest> CreateOwnerInitRequest(string label, ulong? start = null)
         {
@@ -366,16 +369,22 @@ namespace Lucinda.KeyTransparency
 
                 tree.VerifyUpdate(answer.Position, previous, previous == null ? null : state.History[^1].Position, (uint)count, state.GetGreatestVersion);
                 bool isDistinguished = tree.IsDistinguished(answer.Position);
+
+                // The proof leaves out the distinguished entries, because the owner checks them anyway. Without them, the version could be older than the log says.
+                ulong? required = isDistinguished ? answer.Position
+                    : answer.Position > 0 && tree.IsDistinguished(answer.Position - 1) && !(answer.Position - 1 <= state.Verified) ? answer.Position - 1 : null;
                 VerifiedTree verified = Finish(tree, answer.Head);
 
                 state.Prove(verified.ProvenVersions);
                 state.History.Add((answer.Position, greatest));
                 if (!isDistinguished)
                 {
-                    state.Watch(answer.Position, greatest, tree.Size);
+                    state.Watch(answer.Position, greatest);
                 }
 
                 state.BeforeUnproven ??= before;
+                state.UnprovenPosition ??= answer.Position;
+                state.RequiredEntry = required ?? state.RequiredEntry;
                 state.DropProven();
                 Commit(tree, verified, answer.Head);
                 state.Prune();
@@ -383,7 +392,7 @@ namespace Lucinda.KeyTransparency
 
                 // When the answer to an earlier attempt got lost, the log already has the versions.
                 isOwnUpdate |= versions.Count > 0 && versions.Select(version => version.Value).SequenceEqual(request.Values, ByteArrayComparer.Instance);
-                return new TransparencyUpdateResult(isOwnUpdate, !isDistinguished, versions);
+                return new TransparencyUpdateResult(isOwnUpdate, required == null, versions);
             });
         }
 
@@ -409,7 +418,8 @@ namespace Lucinda.KeyTransparency
         /// <returns>
         /// Whether the whole log is checked. Otherwise call <see cref="CreateUpdateRequest"/> without values to learn about new versions, and then monitor the label again. When this makes no
         /// progress, the log hides something. After an error with <see cref="CryptoErrorCode.AuthenticationFailed"/>, tell the user. The client then forgets versions that the log has reported, but
-        /// never proven. Ask for them again with <see cref="CreateUpdateRequest"/>.
+        /// never proven. Ask for them again with <see cref="CreateUpdateRequest"/>. When the errors do not end, or the log refuses to answer, <see cref="RemoveOwnedLabel"/> and a new
+        /// <see cref="CreateOwnerInitRequest"/> start again as a last resort.
         /// </returns>
         public CryptoResult<bool> ProcessOwnerMonitorResponse(TransparencyRequest request, byte[] response)
         {
@@ -426,6 +436,7 @@ namespace Lucinda.KeyTransparency
                 Dictionary<ulong, uint> map = GetRequested(request, state);
                 List<MonitoredVersion> monitored = tree.Monitor(map, isOwner: true, state.Verified);
                 ulong? verifiedEntry = state.Verified;
+                bool isWholeMap = request.Entries.Length == 0 || !state.ProvenMap.Any(entry => entry.Key > request.Entries[^1].Position);
                 bool isComplete = tree.MonitorOwned(state.Verified, state.GetGreatestVersion, _ => tree.HasNoMoreProofs, entry => verifiedEntry = entry);
                 VerifiedTree verified = Finish(tree, answer.Head);
 
@@ -440,7 +451,7 @@ namespace Lucinda.KeyTransparency
                 Commit(tree, verified, answer.Head);
                 state.Prune();
                 _owned[request.Label] = state;
-                return isComplete;
+                return isComplete && isWholeMap;
             });
         }
 
@@ -478,7 +489,7 @@ namespace Lucinda.KeyTransparency
                 ];
                 Commit(tree, verified, answer.Head);
                 _distinguished = [.. distinguished.Skip(distinguished.Count - RecentEntries)];
-                _pending.RemoveAll(IsConfirmed);
+                _pending.RemoveAll(item => FindConfirmed(item) != null);
                 return entries.Count;
             });
         }
@@ -487,17 +498,27 @@ namespace Lucinda.KeyTransparency
         /// Verifies a credential that another user has sent, for example together with the first message. This needs no request to the log, which therefore does not learn who talks to whom.
         /// </summary>
         /// <param name="credential">The data from <see cref="TransparencyLog.CreateCredential"/>.</param>
+        /// <param name="label">
+        /// The label that the sender should have, or <c>null</c> when this is not known yet. Everybody can send a valid credential for the own label, and also pass on one of somebody else. With
+        /// another label, the client returns <see cref="CryptoErrorCode.InvalidArgument"/>, and remembers nothing.
+        /// </param>
         /// <returns>
-        /// The proven value. An error with <see cref="CryptoErrorCode.General"/> means that the client does not know the entry that the credential refers to. Do not ask the log immediately
-        /// in this case, because it could then guess the sender: wait for the next regular <see cref="CreateDistinguishedRequest"/>.
+        /// The proven value. An error with <see cref="CryptoErrorCode.General"/> means that the client does not know the entry that the credential refers to, that one of the clocks is wrong, or
+        /// that there are too many <see cref="PendingCredentials"/>. Do not ask the log immediately in this case, because it could then guess the sender: wait for the next regular
+        /// <see cref="CreateDistinguishedRequest"/>.
         /// </returns>
-        public CryptoResult<TransparencyCredential> VerifyCredential(byte[] credential)
+        public CryptoResult<TransparencyCredential> VerifyCredential(byte[] credential, string? label = null)
         {
             return Run(() =>
             {
                 WireReader reader = new(Operation.Required(credential));
                 Credential content = Credential.Read(reader, Configuration);
                 reader.End();
+                if (label != null && content.Label != label)
+                {
+                    throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The credential belongs to another label.");
+                }
+
                 ulong now = (ulong)Math.Max(0, _clock().ToUnixTimeMilliseconds());
                 RetainedTree known = _distinguished.Find(tree => tree.Size - 1 == content.Position && !IsExpired(tree, now))
                     ?? throw new TransparencyException(CryptoErrorCode.General, "The credential refers to an entry of the log that the client does not know, or that is too old.");
@@ -533,7 +554,7 @@ namespace Lucinda.KeyTransparency
 
                 if (tree.LastTimestamp > (decimal)now + TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAhead))
                 {
-                    throw TransparencyException.Invalid("The credential contains an entry from the future.");
+                    throw new TransparencyException(CryptoErrorCode.General, "The credential contains an entry from the future. Either the log is wrong, or the clock of the user.");
                 }
 
                 LabelState state = new();
@@ -549,8 +570,18 @@ namespace Lucinda.KeyTransparency
                     throw Contradicted();
                 }
 
-                bool isConfirmed = IsConfirmed(pending);
-                if (!isConfirmed && !_pending.Exists(item => item.Data.AsSpan().SequenceEqual(credential)))
+                if (_pending.Exists(item => Contradict(item, pending) || Contradict(pending, item)))
+                {
+                    throw TransparencyException.Invalid("The log has shown another version of the label in an earlier credential, or another value for the same one.");
+                }
+
+                if (FindConfirmed(pending) is { } confirming)
+                {
+                    return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: true, confirming.Frontier[^1].Timestamp);
+                }
+
+                // One for each version is enough. Otherwise somebody else could use up the space, because many credentials say the same.
+                if (!_pending.Exists(item => item.Label == content.Label && item.Version == content.Version))
                 {
                     if (_pending.Count >= MaximumPending || _pending.Count(item => item.Label == content.Label) >= MaximumPendingPerLabel)
                     {
@@ -560,7 +591,7 @@ namespace Lucinda.KeyTransparency
                     _pending.Add(pending);
                 }
 
-                return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed, tree.LastTimestamp);
+                return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: false, tree.LastTimestamp);
             });
         }
 
@@ -626,7 +657,8 @@ namespace Lucinda.KeyTransparency
         /// <param name="other">The data from <see cref="ExportDistinguishedHead"/> of the other user.</param>
         /// <returns>
         /// The number of entries that both know. An error with <see cref="CryptoErrorCode.AuthenticationFailed"/> means that they have none in common: either one of the two has not called
-        /// <see cref="CreateDistinguishedRequest"/> for a long time, or the log shows them different histories.
+        /// <see cref="CreateDistinguishedRequest"/> for a long time, or the log shows them different histories. While a log is only some days old, or doubles its size in a short time, the recent
+        /// entries change fast, and some hours are a long time. An error with <see cref="CryptoErrorCode.General"/> means that one of the two does not know any entry yet.
         /// </returns>
         public CryptoResult<int> CompareDistinguishedHead(byte[] other)
         {
@@ -636,6 +668,11 @@ namespace Lucinda.KeyTransparency
                 byte[][] theirs = reader.Vector(1, SuiteAlgorithms.HashSize, item => item.Raw(SuiteAlgorithms.HashSize));
                 reader.End();
                 byte[][] own = [.. _distinguished.Select(tree => tree.Root)];
+                if (own.Length == 0 || theirs.Length == 0)
+                {
+                    throw new TransparencyException(CryptoErrorCode.General, "One of the two users does not know an entry that can be compared yet.");
+                }
+
                 for (int shift = 1 - own.Length; shift < theirs.Length; shift++)
                 {
                     int start = Math.Max(0, -shift);
@@ -673,14 +710,39 @@ namespace Lucinda.KeyTransparency
             return TransparencyException.Invalid("The credential belongs to another history of the log than the user sees.");
         }
 
-        /// <summary>Returns what a request can contain of the monitoring map. What is left follows when the earlier entries are done.</summary>
-        private static (ulong Position, uint Version)[] ToEntries(LabelState state)
+        /// <summary>
+        /// Returns as much of the monitoring map as fits into one request and its answer. An answer needs at most one timestamp and one proof for each entry of the map and each entry above it, plus the
+        /// path from the root to the last entry up to three times. The rest has its turn in the next requests: the answer moves the entries up in the tree, where only a few are left.
+        /// </summary>
+        private (ulong Position, uint Version)[] ToEntries(LabelState state)
         {
-            return [.. state.Map.Take(MaximumMapEntries).Select(item => (item.Key, item.Value))];
+            if (_tree == null)
+            {
+                return [];
+            }
+
+            // The log can grow until it answers. When it does not become more than twice as large, the entries above are among these.
+            ulong size = Math.Min(2 * _tree.Size, ImplicitSearchTree.MaximumSize);
+            int maximum = Math.Max(40, MaximumProofSize - (3 * (BitOperations.Log2(size) + 1)));
+            HashSet<ulong> nodes = [];
+            List<(ulong Position, uint Version)> entries = [];
+            foreach ((ulong position, uint version) in state.ProvenMap)
+            {
+                nodes.Add(position);
+                nodes.UnionWith(ImplicitSearchTree.GetAncestors(position, size));
+                if (entries.Count > 0 && nodes.Count > maximum)
+                {
+                    break;
+                }
+
+                entries.Add((position, version));
+            }
+
+            return [.. entries];
         }
 
         /// <summary>Returns the part of the monitoring map that the log has answered.</summary>
-        private static Dictionary<ulong, uint> GetRequested(TransparencyRequest request, LabelState state)
+        private Dictionary<ulong, uint> GetRequested(TransparencyRequest request, LabelState state)
         {
             return ToEntries(state).SequenceEqual(request.Entries) ? request.Entries.ToDictionary(item => item.Position, item => item.Version) : throw OutdatedRequest();
         }
@@ -769,12 +831,20 @@ namespace Lucinda.KeyTransparency
             return _distinguished.Find(tree => tree.Size >= credential.Tree.Size);
         }
 
-        /// <summary>Tells whether all users know an entry of the credential that contains the version, and this entry is the same.</summary>
-        private bool IsConfirmed(PendingCredential credential)
+        /// <summary>Returns an entry that all users know, and that has the version in the credential as the newest one.</summary>
+        private RetainedTree? FindConfirmed(PendingCredential credential)
         {
-            return _distinguished.Exists(tree =>
+            return _distinguished.FindLast(tree =>
                 (tree.Size - 1 == credential.Terminal && tree.Frontier[^1].PrefixRoot.AsSpan().SequenceEqual(credential.PrefixRoot)) ||
                 (tree.Size == credential.Tree.Size && tree.Root.AsSpan().SequenceEqual(credential.Tree.Root)));
+        }
+
+        /// <summary>Tells whether the log has signed two things about a label that cannot both be true.</summary>
+        private static bool Contradict(PendingCredential earlier, PendingCredential later)
+        {
+            return earlier.Label == later.Label && (earlier.Version == later.Version
+                ? !earlier.State.Versions[earlier.Version].Commitment.AsSpan().SequenceEqual(later.State.Versions[later.Version].Commitment)
+                : earlier.Version > later.Version && earlier.Tree.Size <= later.Tree.Size);
         }
 
         /// <summary>
@@ -862,10 +932,14 @@ namespace Lucinda.KeyTransparency
                     throw TransparencyException.Invalid("The auditor has started after the entries that the user knows.");
                 }
 
-                if (auditor.Size == 0 || auditor.Size > tree.Size || auditor.Timestamp > tree.LastTimestamp ||
-                    tree.LastTimestamp - auditor.Timestamp > TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAuditorLag))
+                if (auditor.Size == 0 || auditor.Size > tree.Size || auditor.Timestamp > tree.LastTimestamp)
                 {
-                    throw TransparencyException.Invalid("The auditor has not checked the log recently.");
+                    throw TransparencyException.Invalid("The auditor has signed something else than the log.");
+                }
+
+                if (tree.LastTimestamp - auditor.Timestamp > TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAuditorLag))
+                {
+                    throw new TransparencyException(CryptoErrorCode.General, "The auditor has not checked the log recently. Try it again later.");
                 }
             }
 

@@ -14,9 +14,9 @@ namespace Lucinda.KeyTransparency
     /// Authorizes new values of labels when a third party runs the log, see <see cref="TransparencyDeploymentMode.ThirdPartyManagement"/>. The third party cannot add any value without it.
     /// </summary>
     /// <remarks>
-    /// The service operator receives all requests, decides who may send them, and passes them on: updates to <see cref="Authorize"/> and then to
-    /// <see cref="TransparencyLog.AnswerAuthorized"/>, and all others unchanged. Users trust that it never authorizes two values for the same version. Therefore store <see cref="Export"/>
-    /// before sending an authorization. All members are thread-safe.
+    /// The service operator receives all requests, decides who may send them, and passes them on: updates to <see cref="Authorize"/>, then to <see cref="TransparencyLog.AnswerAuthorized"/>, and
+    /// then to <see cref="Confirm"/>, and all others unchanged. Users trust that it never authorizes two values for the same version. Therefore store <see cref="Export"/> before sending an
+    /// authorization. All members are thread-safe.
     /// </remarks>
     public sealed class TransparencyServiceOperator
     {
@@ -106,69 +106,101 @@ namespace Lucinda.KeyTransparency
         /// Signs the new values of a request. When the same request comes again, for example because the log could not be reached, the result contains the same values for the same versions.
         /// </summary>
         /// <param name="request">A request of the type <see cref="TransparencyRequestType.Update"/>. The application must be sure that its sender is the owner of the label.</param>
+        /// <param name="skipLostVersions">
+        /// Use <c>true</c> only when the log has refused the authorization of the same request although it has values: the log then lacks versions that were confirmed. The new values get the next
+        /// number, and the log skips the lost ones.
+        /// </param>
         /// <returns>
-        /// The <c>ManagerUpdateRequest</c> structure of the draft, for <see cref="TransparencyLog.AnswerAuthorized"/>. There is an error when the user wants to store something else, although the
-        /// last authorized values have not arrived as far as the user knows. Use <see cref="AuthorizePending"/> then.
+        /// The <c>ManagerUpdateRequest</c> structure of the draft, for <see cref="TransparencyLog.AnswerAuthorized"/>. When the user does not know the newest version, it contains no values, and the
+        /// answer only tells what is new. An error with <see cref="CryptoErrorCode.General"/> means that nobody knows yet whether the log has stored the last authorized values. Then pass the
+        /// result of <see cref="AuthorizePending"/> to the log and to <see cref="Confirm"/>, and try it again.
         /// </returns>
-        public CryptoResult<byte[]> Authorize(TransparencyRequest request)
+        public CryptoResult<byte[]> Authorize(TransparencyRequest request, bool skipLostVersions = false)
         {
-            return AuthorizeCore(request, onlyPending: false);
+            return Run(() =>
+            {
+                if (Operation.Required(request).Type != TransparencyRequestType.Update)
+                {
+                    throw new TransparencyException(CryptoErrorCode.InvalidArgument, "Only changes of a label need an authorization.");
+                }
+
+                // The log would refuse all of these.
+                LabelCounter counter = _labels.GetValueOrDefault(request.Label) ?? new LabelCounter(0, null);
+                TransparencyLog.CheckValues(request.Values);
+                ulong known = request.GreatestVersion + 1UL ?? 0;
+                if (known > counter.Next)
+                {
+                    throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The user claims to know a version that was never authorized.");
+                }
+
+                AuthorizedValues? authorized = null;
+                if (request.Values.Length > 0 && counter.Pending != null)
+                {
+                    // What the user claims to know is no reason to forget them: a thief could claim everything, and every authorization that the log does not get costs a version.
+                    authorized = known == counter.Pending.First && counter.Pending.Values.Select(value => value.Value).SequenceEqual(request.Values, ByteArrayComparer.Instance)
+                        ? counter.Pending
+                        : throw new TransparencyException(CryptoErrorCode.General, "Nobody knows yet whether the log has stored the values of this label that were authorized before.");
+                }
+                else if (request.Values.Length > 0 && (known == counter.Next || skipLostVersions))
+                {
+                    authorized = Sign(request, counter.Next);
+                    _labels[request.Label] = new LabelCounter(counter.Next + (ulong)authorized.Values.Length, authorized);
+                }
+
+                return Write(new ManagerUpdateRequest(request.Last, request.Label, request.GreatestVersion, authorized?.Values ?? [], authorized?.First ?? 0));
+            });
         }
 
         /// <summary>
-        /// Repeats the last authorization of a label. Nobody may get another value for the same version, so the values that were authorized first have to be stored first. Send the result to the
-        /// log twice: the first time it stores the values if they have not arrived before, and the second time it answers what it has stored. Only this second answer is for the user, who can
-        /// then try the new values again.
+        /// Repeats the last authorization of a label when the answer of the log got lost. Nobody may get another value for the same version, so these values have to be stored first. The answer of the
+        /// log is not for a user: <see cref="Confirm"/> the authorization, and then <see cref="Authorize"/> the request of the user again.
         /// </summary>
-        /// <param name="request">The request for which <see cref="Authorize"/> has failed.</param>
+        /// <param name="label">The label of the request for which <see cref="Authorize"/> has failed.</param>
         /// <returns>The <c>ManagerUpdateRequest</c> structure of the draft, or an error when nothing is pending.</returns>
-        public CryptoResult<byte[]> AuthorizePending(TransparencyRequest request)
+        public CryptoResult<byte[]> AuthorizePending(string label)
         {
-            return AuthorizeCore(request, onlyPending: true);
+            return Run(() =>
+            {
+                AuthorizedValues pending = _labels.GetValueOrDefault(Operation.Required(label))?.Pending
+                    ?? throw new TransparencyException(CryptoErrorCode.InvalidArgument, "No values of this label are pending.");
+                return Write(new ManagerUpdateRequest(null, label, pending.First == 0 ? null : pending.First - 1, pending.Values, pending.First));
+            });
         }
 
-        private CryptoResult<byte[]> AuthorizeCore(TransparencyRequest request, bool onlyPending)
+        /// <summary>
+        /// Notes that the log has stored the values of an authorization. Call this for every authorization after <see cref="TransparencyLog.AnswerAuthorized"/> has returned an answer, and never
+        /// otherwise: the log cannot add the values later. Store <see cref="Export"/> afterwards.
+        /// </summary>
+        /// <param name="authorization">The result of <see cref="Authorize"/> or <see cref="AuthorizePending"/>.</param>
+        /// <returns><c>true</c>, or <c>false</c> when the values were confirmed before, or when there are none.</returns>
+        public CryptoResult<bool> Confirm(byte[] authorization)
+        {
+            return Run(() =>
+            {
+                WireReader reader = new(Operation.Required(authorization));
+                ManagerUpdateRequest request = ManagerUpdateRequest.Read(reader, Configuration);
+                reader.End();
+                if (!_labels.TryGetValue(request.Label, out LabelCounter? counter) || request.Values.Length == 0 || counter.Pending?.First != request.SignedVersion)
+                {
+                    return false;
+                }
+
+                _labels[request.Label] = counter with { Pending = null };
+                return true;
+            });
+        }
+
+        private CryptoResult<T> Run<T>(Func<T> action)
         {
             lock (_lock)
             {
-                return Operation.Run(() =>
-                {
-                    if (Operation.Required(request).Type != TransparencyRequestType.Update)
-                    {
-                        throw new TransparencyException(CryptoErrorCode.InvalidArgument, "Only changes of a label need an authorization.");
-                    }
-
-                    // The log would refuse all of these, and their versions would be lost.
-                    LabelCounter counter = _labels.GetValueOrDefault(request.Label) ?? new LabelCounter(0, null);
-                    TransparencyLog.CheckValues(request.Values);
-                    if (request.GreatestVersion >= counter.Next)
-                    {
-                        throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The user claims to know a version that was never authorized.");
-                    }
-
-                    // The values are stored, or were skipped, when the user knows a version that is not older.
-                    AuthorizedValues? pending = request.GreatestVersion >= counter.Pending?.First ? null : counter.Pending;
-                    AuthorizedValues? authorized = null;
-                    if (onlyPending)
-                    {
-                        authorized = pending ?? throw new TransparencyException(CryptoErrorCode.InvalidArgument, "No values of this label are pending.");
-                    }
-                    else if (request.Values.Length > 0)
-                    {
-                        authorized = pending ?? Sign(request, counter.Next);
-                        if (!authorized.Values.Select(value => value.Value).SequenceEqual(request.Values, ByteArrayComparer.Instance))
-                        {
-                            throw new TransparencyException(CryptoErrorCode.General, "Other values of this label were authorized before, and the user does not know whether the log has stored them.");
-                        }
-
-                        counter = new LabelCounter(Math.Max(counter.Next, authorized.First + (ulong)authorized.Values.Length), authorized);
-                        _labels[request.Label] = counter;
-                    }
-
-                    ManagerUpdateRequest result = new(request.Last, request.Label, request.GreatestVersion, authorized?.Values ?? [], authorized?.First ?? 0);
-                    return WireWriter.Write(writer => result.Write(writer, Configuration));
-                });
+                return Operation.Run(action);
             }
+        }
+
+        private byte[] Write(ManagerUpdateRequest request)
+        {
+            return WireWriter.Write(writer => request.Write(writer, Configuration));
         }
 
         private AuthorizedValues Sign(TransparencyRequest request, ulong first)
@@ -184,7 +216,7 @@ namespace Lucinda.KeyTransparency
         private sealed record AuthorizedValues(uint First, LabelValue[] Values);
 
         /// <param name="Next">The first version for which no value is authorized.</param>
-        /// <param name="Pending">The last authorized values. Nobody knows whether the log has stored them until the owner knows a version that is not older.</param>
+        /// <param name="Pending">The last authorized values, until the log has confirmed them.</param>
         private sealed record LabelCounter(ulong Next, AuthorizedValues? Pending)
         {
             public static LabelCounter Read(WireReader reader, TransparencyConfiguration configuration)

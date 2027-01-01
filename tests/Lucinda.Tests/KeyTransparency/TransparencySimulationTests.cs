@@ -69,10 +69,26 @@ namespace Lucinda.Tests.KeyTransparency
 
                         if (mode == TransparencyDeploymentMode.ThirdPartyManagement)
                         {
-                            // The service operator signs something that never arrives at the log. The next change has to skip these versions.
-                            pending[labels[user]] = "value " + value++;
-                            network.LoseVersions(labels[user], random.Next(1, 12), pending[labels[user]]);
-                            Count("lost");
+                            if (random.Next(2) == 0)
+                            {
+                                // The service operator believes by mistake that the log has stored something. The next change has to skip these versions.
+                                network.LoseVersions(labels[user], random.Next(1, 12));
+                                pending.Remove(labels[user]);
+                                Count("lost");
+                                break;
+                            }
+
+                            // The log cannot be reached after the service operator has signed something.
+                            TransparencyRequest unsent = new(TransparencyRequestType.Update, null, labels[user])
+                            {
+                                GreatestVersion = network.Log.GetOrCreateLabel(labels[user]).GreatestVersion,
+                                Values = [Bytes("value " + value)],
+                            };
+                            if (network.Operator.Authorize(unsent, skipLostVersions: true).IsSuccess)
+                            {
+                                pending[labels[user]] = "value " + value++;
+                                Count("pending");
+                            }
 
                             break;
                         }
@@ -178,7 +194,7 @@ namespace Lucinda.Tests.KeyTransparency
             string[] expected =
             [
                 "own", "update", "owner monitor", "search", "search version",
-                .. (string[])(mode == TransparencyDeploymentMode.ThirdPartyManagement ? ["lost", "skipped", "foreign update"] : ["publish", "foreign update"]),
+                .. (string[])(mode == TransparencyDeploymentMode.ThirdPartyManagement ? ["lost", "pending", "skipped", "foreign update"] : ["publish", "foreign update"]),
             ];
             Assert.All(expected, name => Assert.True(operations.GetValueOrDefault(name) > 0, name));
 

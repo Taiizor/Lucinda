@@ -107,7 +107,9 @@ namespace Lucinda.Tests.KeyTransparency
             if (mode == TransparencyDeploymentMode.ThirdPartyManagement)
             {
                 file.Add($"{mode}/update-authorized", Value(network.Operator.Authorize(update)));
-                network.LoseVersions("alice", 2, "key 4");
+
+                // The log never gets these. Afterwards it has to skip their versions.
+                network.LoseVersions("alice", 2);
             }
 
             Exchange("update", CryptoResult<TransparencyRequest>.Success(update));
@@ -216,7 +218,7 @@ namespace Lucinda.Tests.KeyTransparency
             byte[] key = file[$"{mode}/third-party-key"];
             if (mode == TransparencyDeploymentMode.ThirdPartyAuditing)
             {
-                TransparencyAuditor auditor = new(log.Configuration, key);
+                TransparencyAuditor auditor = new(log.Configuration, key, () => End);
                 Assert.Equal(file[$"{mode}/auditor-update"], Value(log.ExportAuditorUpdate(1)));
                 while (auditor.Size < log.Size)
                 {
@@ -224,7 +226,7 @@ namespace Lucinda.Tests.KeyTransparency
                 }
 
                 Assert.Equal(file[$"{mode}/auditor"], auditor.Export());
-                Assert.Equal(file[$"{mode}/auditor"], Value(TransparencyAuditor.Import(log.Configuration, key, auditor.Export())).Export());
+                Assert.Equal(file[$"{mode}/auditor"], Value(TransparencyAuditor.Import(log.Configuration, key, auditor.Export(), () => End)).Export());
                 Value(log.SetAuditorTreeHead(Value(auditor.SignTreeHead())));
             }
             else if (mode == TransparencyDeploymentMode.ThirdPartyManagement)

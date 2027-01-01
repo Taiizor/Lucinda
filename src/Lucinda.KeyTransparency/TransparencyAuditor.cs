@@ -25,6 +25,7 @@ namespace Lucinda.KeyTransparency
 
         private readonly object _lock = new();
         private readonly byte[] _privateKey;
+        private readonly Func<DateTimeOffset> _clock;
 
         // The leaves that are newer than the rightmost distinguished entry, with the entry that has added them.
         private Dictionary<string, ulong> _recent = [];
@@ -33,12 +34,14 @@ namespace Lucinda.KeyTransparency
         /// <summary>Initializes a new instance of the <see cref="TransparencyAuditor"/> class that has not seen any entry.</summary>
         /// <param name="configuration">The configuration of the log, which contains the public key of the auditor.</param>
         /// <param name="privateKey">The private key from <see cref="GenerateKeyPair"/>.</param>
-        public TransparencyAuditor(TransparencyConfiguration configuration, byte[] privateKey)
+        /// <param name="clock">Returns the current time, or <c>null</c> for the clock of the computer.</param>
+        public TransparencyAuditor(TransparencyConfiguration configuration, byte[] privateKey, Func<DateTimeOffset>? clock = null)
         {
             ArgumentNullException.ThrowIfNull(configuration);
             ArgumentNullException.ThrowIfNull(privateKey);
             Configuration = configuration;
             _privateKey = [.. privateKey];
+            _clock = clock ?? (() => DateTimeOffset.UtcNow);
         }
 
         /// <summary>Gets the configuration of the log.</summary>
@@ -67,11 +70,12 @@ namespace Lucinda.KeyTransparency
         /// <param name="configuration">The configuration of the log.</param>
         /// <param name="privateKey">The private key.</param>
         /// <param name="state">The data from <see cref="Export"/>.</param>
-        public static CryptoResult<TransparencyAuditor> Import(TransparencyConfiguration configuration, byte[] privateKey, byte[] state)
+        /// <param name="clock">Returns the current time, or <c>null</c> for the clock of the computer.</param>
+        public static CryptoResult<TransparencyAuditor> Import(TransparencyConfiguration configuration, byte[] privateKey, byte[] state, Func<DateTimeOffset>? clock = null)
         {
             return Operation.Run(() =>
             {
-                TransparencyAuditor auditor = new(Operation.Required(configuration), Operation.Required(privateKey));
+                TransparencyAuditor auditor = new(Operation.Required(configuration), Operation.Required(privateKey), clock);
                 WireReader reader = new(Operation.Required(state));
                 if (reader.Byte() != StateVersion || !reader.Raw(SuiteAlgorithms.HashSize).AsSpan().SequenceEqual(SuiteAlgorithms.Hash(configuration.Encoded)))
                 {
@@ -104,7 +108,10 @@ namespace Lucinda.KeyTransparency
 
         /// <summary>Checks the next entry of the log.</summary>
         /// <param name="update">The data from <see cref="TransparencyLog.ExportAuditorUpdate"/> for the entry with the number <see cref="Size"/>.</param>
-        /// <returns>The new <see cref="Size"/>. After an error the auditor must not sign anything that contains the entry, and should tell the public about it.</returns>
+        /// <returns>
+        /// The new <see cref="Size"/>. After an error the auditor must not sign anything that contains the entry, and should tell the public about it. An error with
+        /// <see cref="CryptoErrorCode.General"/> means that the entry is from the future, which can also come from a wrong clock.
+        /// </returns>
         public CryptoResult<ulong> Process(byte[] update)
         {
             lock (_lock)
@@ -154,6 +161,12 @@ namespace Lucinda.KeyTransparency
             if (update.Timestamp < _tree?.Frontier[^1].Timestamp)
             {
                 throw TransparencyException.Invalid("The timestamps of the log are not in order.");
+            }
+
+            // Such an entry would stay the newest one until then, and users could not use the log any more.
+            if (update.Timestamp > (decimal)_clock().ToUnixTimeMilliseconds() + TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAhead))
+            {
+                throw new TransparencyException(CryptoErrorCode.General, "The entry is from the future. Either the log is wrong, or the clock of the auditor.");
             }
 
             HashSet<string> added = GetKeys(update.Added);
