@@ -123,7 +123,7 @@ namespace Lucinda.Tests.KeyTransparency
 
             Assert.True(attempts > 1);
 
-            CryptoResult<byte[]> Ask(byte[] data) => random.Next(5) == 0 ? Lost : AnswerRequest(network.Log, data, "alice");
+            CryptoResult<byte[]> Ask(byte[] data) => random.Next(5) == 0 ? Lost : AskDirectly(network.Log, data);
         }
 
         /// <summary>
@@ -431,10 +431,13 @@ namespace Lucinda.Tests.KeyTransparency
             return isChecked;
         }
 
-        private CryptoResult<byte[]> Ask(byte[] data)
+        private CryptoResult<byte[]> Ask(byte[] data) => AskDirectly(_network.Log, data);
+
+        /// <summary>The example for the server writes all entries to the console with every request, which takes minutes in a browser when the log is long.</summary>
+        private static CryptoResult<byte[]> AskDirectly(TransparencyLog log, byte[] data)
         {
             TransparencyRequest request = Value(TransparencyRequest.Import(data));
-            return request.RequiresOwner ? _network.Log.AnswerOwner(request) : _network.Log.Answer(request);
+            return request.RequiresOwner ? log.AnswerOwner(request) : log.Answer(request);
         }
 
         private void Wait(int hours)
