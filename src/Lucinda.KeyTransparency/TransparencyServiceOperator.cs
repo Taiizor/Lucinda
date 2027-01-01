@@ -107,8 +107,8 @@ namespace Lucinda.KeyTransparency
         /// </summary>
         /// <param name="request">A request of the type <see cref="TransparencyRequestType.Update"/>. The application must be sure that its sender is the owner of the label.</param>
         /// <param name="store">
-        /// Stores the new state, which is the same as the result of <see cref="Export"/>. It runs before anything is authorized, and no other operation runs at the same time. When it throws, nothing is
-        /// authorized.
+        /// Stores the new state, which is the same as the result of <see cref="Export"/>. It runs before anything is authorized, and no other operation runs at the same time. It must not return before the
+        /// state is stored. When it throws, nothing is authorized, and the state must not be stored later either, after a newer one.
         /// </param>
         /// <param name="skipLostVersions">
         /// Use <c>true</c> only when the log has refused the authorization of the same request although it has values: the log then lacks versions that were confirmed. The new values get the next

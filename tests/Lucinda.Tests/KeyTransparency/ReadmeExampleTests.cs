@@ -55,11 +55,11 @@ namespace Lucinda.Tests.KeyTransparency
             _network.Update(_alice, "alice", "key of alice");
             _network.Search(_bob, "alice");
             Wait(1);
-            CheckBoth(_ => null);
+            CheckBoth(_ => Lost);
             CheckBoth(data =>
             {
                 // Another part of the application uses the same client before the answer arrives.
-                byte[]? answer = Ask(data);
+                CryptoResult<byte[]> answer = Ask(data);
                 _network.Now += TimeSpan.FromSeconds(1);
                 Value(_network.Log.Refresh());
                 _network.Search(_bob, "alice");
@@ -93,6 +93,37 @@ namespace Lucinda.Tests.KeyTransparency
             Wait(24);
             CheckLog(_alice, Ask, Key, _alarms.Add);
             Assert.NotEmpty(_alarms);
+        }
+
+        /// <summary>
+        /// Alice comes back after a long time, the log proves a part of the past with every answer, and some answers get lost. The client keeps what was proven already, also while there are versions that
+        /// nothing has proven yet.
+        /// </summary>
+        [Fact]
+        public void LostAnswers_DoNotStopTheProgress()
+        {
+            TransparencyNetwork network = new(new TransparencyLogOptions { ReasonableMonitoringWindow = TimeSpan.FromHours(1) });
+            TransparencyClient alice = network.CreateClient();
+            network.Own(alice, "alice");
+            network.Update(alice, "alice", "key of alice");
+            for (int hour = 0; hour < 1400; hour++)
+            {
+                // Another device publishes the same key again.
+                network.Now += TimeSpan.FromHours(1);
+                Value(hour >= 1300 && hour % 20 == 0 ? network.Log.Publish([new("alice", Key)]) : network.Log.Refresh());
+            }
+
+            Random random = new(1);
+            int attempts = 1;
+            while (!CheckLog(alice, Ask, Key, alarm => Assert.Fail(alarm)))
+            {
+                // It needs more than 100 when it forgets something after every lost answer.
+                Assert.InRange(++attempts, 2, 40);
+            }
+
+            Assert.True(attempts > 1);
+
+            CryptoResult<byte[]> Ask(byte[] data) => random.Next(5) == 0 ? Lost : AnswerRequest(network.Log, data, "alice");
         }
 
         /// <summary>
@@ -132,7 +163,7 @@ namespace Lucinda.Tests.KeyTransparency
                 Assert.Equal(1u, Value(alice.CreateUpdateRequest("alice")).GreatestVersion);
                 Assert.True(network.Update(alice, "alice", "new key").IsOwnUpdate);
 
-                byte[]? Ask(byte[] data)
+                CryptoResult<byte[]> Ask(byte[] data)
                 {
                     TransparencyRequest item = Value(TransparencyRequest.Import(data));
                     return item.Type == TransparencyRequestType.Update && mode == TransparencyDeploymentMode.ThirdPartyManagement
@@ -167,14 +198,14 @@ namespace Lucinda.Tests.KeyTransparency
             NameClaim claim = Value(account.ClaimName("alice"));
             int requests = 0;
             Assert.False(AddContact(bob, contact, devices, claim, AskAsBob));
-            Assert.False(Publish(alice, account, _ => null));
-            Assert.False(Publish(alice, account, data => requests++ == 1 ? null : AskAsAlice(data)));
+            Assert.False(Publish(alice, account, _ => Lost));
+            Assert.False(Publish(alice, account, data => requests++ == 1 ? Lost : AskAsAlice(data)));
             Value(network.Log.Publish([new("alice", Bytes("key from before"))]));
             Assert.True(Publish(alice, account, AskAsAlice));
             Assert.True(Publish(alice, account, AskAsAlice));
             Assert.Equal(devices.GetTransparencyValue(), network.Search(bob, "alice").Value);
 
-            Assert.False(AddContact(bob, contact, devices, claim, _ => null));
+            Assert.False(AddContact(bob, contact, devices, claim, _ => Lost));
             Assert.False(AddContact(bob, contact, Value(stranger.GetDeviceList()), Value(stranger.ClaimName("alice")), AskAsBob));
             Assert.Empty(contact.ListContacts());
             Assert.True(AddContact(bob, contact, devices, claim, AskAsBob));
@@ -182,11 +213,11 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.Equal(["alice"], contact.ListContacts());
 
             // Bob may search, but not change the name.
-            Assert.Null(AskAsBob(Value(alice.CreateUpdateRequest("alice", Bytes("wrong key"))).Export()));
-            Assert.Null(AskAsBob([1, 2, 3]));
+            Assert.Equal(CryptoErrorCode.InvalidArgument, AskAsBob(Value(alice.CreateUpdateRequest("alice", Bytes("wrong key"))).Export()).ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidFormat, AskAsBob([1, 2, 3]).ErrorCode);
 
-            byte[]? AskAsAlice(byte[] data) => AnswerRequest(network.Log, data, "alice");
-            byte[]? AskAsBob(byte[] data) => AnswerRequest(network.Log, data, "bob");
+            CryptoResult<byte[]> AskAsAlice(byte[] data) => AnswerRequest(network.Log, data, "alice");
+            CryptoResult<byte[]> AskAsBob(byte[] data) => AnswerRequest(network.Log, data, "bob");
         }
 
         [Fact]
@@ -194,7 +225,7 @@ namespace Lucinda.Tests.KeyTransparency
         {
             Wait(50);
             byte[] head = UpdateAndExport(_alice, Ask, _alarms.Add)!;
-            Assert.Null(UpdateAndExport(_bob, _ => null, _alarms.Add));
+            Assert.Null(UpdateAndExport(_bob, _ => Lost, _alarms.Add));
             Compare(_bob, head, _alarms.Add);
             Assert.NotNull(UpdateAndExport(_bob, Ask, _alarms.Add));
             Compare(_bob, head, _alarms.Add);
@@ -239,7 +270,7 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.True(CheckLog(devices[1], AskOperator, network.Search(devices[0], "alice").Value, alarm => Assert.Fail(alarm)));
             Assert.True(network.Log.GetOrCreateLabel("alice").Versions.TrueForAll(version => version.Value != null));
 
-            byte[]? AskOperator(byte[] data)
+            CryptoResult<byte[]> AskOperator(byte[] data)
             {
                 TransparencyRequest request = Value(TransparencyRequest.Import(data));
                 return request.Type != TransparencyRequestType.Update
@@ -251,9 +282,8 @@ namespace Lucinda.Tests.KeyTransparency
             CryptoResult<byte[]> AskLog(byte[] data)
             {
                 int kind = isOnline ? 0 : requests++ % 3;
-                CryptoResult<byte[]> lost = CryptoResult<byte[]>.Failure("Lost", CryptoErrorCode.General);
-                CryptoResult<byte[]> answer = kind == 1 ? lost : network.Log.AnswerAuthorized(data);
-                return kind == 0 ? answer : lost;
+                CryptoResult<byte[]> answer = kind == 1 ? Lost : network.Log.AnswerAuthorized(data);
+                return kind == 0 ? answer : Lost;
             }
         }
 
@@ -299,9 +329,9 @@ namespace Lucinda.Tests.KeyTransparency
                     try
                     {
                         TransparencyRequest request = Value(client.CreateUpdateRequest("alice", Bytes(key)));
-                        byte[]? answer = AnswerUpdate(serviceOperator, request, AskLog, Store);
+                        CryptoResult<byte[]> answer = AnswerUpdate(serviceOperator, request, AskLog, Store);
                         MayCrash();
-                        return answer != null && client.ProcessUpdateResponse(request, answer) is { IsSuccess: true } update && update.Value.IsOwnUpdate;
+                        return answer.IsSuccess && client.ProcessUpdateResponse(request, answer.Value) is { IsSuccess: true } update && update.Value.IsOwnUpdate;
                     }
                     catch (OperationCanceledException)
                     {
@@ -341,13 +371,12 @@ namespace Lucinda.Tests.KeyTransparency
 
                 CryptoResult<byte[]> AskLog(byte[] data)
                 {
-                    CryptoResult<byte[]> lost = CryptoResult<byte[]>.Failure("Lost", CryptoErrorCode.General);
                     MayCrash();
                     network.Now += TimeSpan.FromSeconds(1);
                     if (Happens(6))
                     {
                         late.Add(data);
-                        return lost;
+                        return Lost;
                     }
 
                     if (late.Count > 0 && Happens(3))
@@ -362,7 +391,7 @@ namespace Lucinda.Tests.KeyTransparency
 
                     CryptoResult<byte[]> answer = Receive(data);
                     MayCrash();
-                    return Happens(6) ? lost : answer;
+                    return Happens(6) ? Lost : answer;
                 }
 
                 CryptoResult<byte[]> Receive(byte[] data)
@@ -386,6 +415,8 @@ namespace Lucinda.Tests.KeyTransparency
             }
         }
 
+        private static CryptoResult<byte[]> Lost => CryptoResult<byte[]>.Failure("Lost", CryptoErrorCode.General);
+
         private static AccountMessaging CreateAccount()
         {
             AccountMessaging account = new(new SecureMessagingOptions { CryptoProvider = TestSetup.DefaultProvider });
@@ -393,18 +424,17 @@ namespace Lucinda.Tests.KeyTransparency
             return account;
         }
 
-        private bool CheckBoth(Func<byte[], byte[]?> ask)
+        private bool CheckBoth(Func<byte[], CryptoResult<byte[]>> ask)
         {
             bool isChecked = CheckLog(_alice, ask, Key, _alarms.Add) & CheckLog(_bob, ask, Key, _alarms.Add);
             Assert.Empty(_alarms);
             return isChecked;
         }
 
-        private byte[]? Ask(byte[] data)
+        private CryptoResult<byte[]> Ask(byte[] data)
         {
             TransparencyRequest request = Value(TransparencyRequest.Import(data));
-            CryptoResult<byte[]> answer = request.RequiresOwner ? _network.Log.AnswerOwner(request) : _network.Log.Answer(request);
-            return answer.IsSuccess ? answer.Value : null;
+            return request.RequiresOwner ? _network.Log.AnswerOwner(request) : _network.Log.Answer(request);
         }
 
         private void Wait(int hours)
@@ -417,12 +447,12 @@ namespace Lucinda.Tests.KeyTransparency
         }
 
         // The rest are the examples without any change. Another test compares them with the README.
-        private static byte[]? AnswerRequest(TransparencyLog log, byte[] data, string? signedInUser)
+        private static CryptoResult<byte[]> AnswerRequest(TransparencyLog log, byte[] data, string? signedInUser)
         {
             CryptoResult<TransparencyRequest> request = TransparencyRequest.Import(data);
             if (request.IsFailure)
             {
-                return null;
+                return CryptoResult<byte[]>.Failure(request.Error!, request.ErrorCode);
             }
 
             // Only the owner of a name may change it. The server has to know who has sent the request.
@@ -435,18 +465,18 @@ namespace Lucinda.Tests.KeyTransparency
             }
 
             // An error is normal, for example when somebody asks for a name that does not exist, or when an owner asks for news and there are none.
-            return answer.IsSuccess ? answer.Value : null;
+            return answer;
         }
 
         private static ulong CountStoredEntries() => 0;
         private static void StoreEntry(ulong position, byte[] entry) => Console.WriteLine($"{position}: {entry.Length} bytes");
 
-        private static bool Publish(TransparencyClient client, AccountMessaging account, Func<byte[], byte[]?> askLog)
+        private static bool Publish(TransparencyClient client, AccountMessaging account, Func<byte[], CryptoResult<byte[]>> askLog)
         {
             if (!client.OwnedLabels.Contains("alice"))
             {
                 TransparencyRequest start = client.CreateOwnerInitRequest("alice").Value;
-                if (askLog(start.Export()) is not { } state || client.ProcessOwnerInitResponse(start, state).IsFailure)
+                if (askLog(start.Export()) is not { IsSuccess: true } state || client.ProcessOwnerInitResponse(start, state.Value).IsFailure)
                 {
                     return false;
                 }
@@ -456,7 +486,7 @@ namespace Lucinda.Tests.KeyTransparency
             for (int attempt = 0; attempt < 10; attempt++)
             {
                 TransparencyRequest request = client.CreateUpdateRequest("alice", key).Value;
-                if (askLog(request.Export()) is not { } answer || client.ProcessUpdateResponse(request, answer) is not { IsSuccess: true } update)
+                if (askLog(request.Export()) is not { IsSuccess: true } answer || client.ProcessUpdateResponse(request, answer.Value) is not { IsSuccess: true } update)
                 {
                     return false;
                 }
@@ -473,15 +503,15 @@ namespace Lucinda.Tests.KeyTransparency
             return false;
         }
 
-        private static bool AddContact(TransparencyClient client, AccountMessaging account, DeviceList devicesFromServer, NameClaim claimFromServer, Func<byte[], byte[]?> askLog)
+        private static bool AddContact(TransparencyClient client, AccountMessaging account, DeviceList devicesFromServer, NameClaim claimFromServer, Func<byte[], CryptoResult<byte[]>> askLog)
         {
             TransparencyRequest request = client.CreateSearchRequest("alice").Value;
-            return askLog(request.Export()) is { } answer
-                && client.ProcessSearchResponse(request, answer) is { IsSuccess: true } found
+            return askLog(request.Export()) is { IsSuccess: true } answer
+                && client.ProcessSearchResponse(request, answer.Value) is { IsSuccess: true } found
                 && account.SetProvenDevices("alice", devicesFromServer, claimFromServer, found.Value).IsSuccess;
         }
 
-        private static bool CheckLog(TransparencyClient client, Func<byte[], byte[]?> askLog, byte[] ownKey, Action<string> alarm)
+        private static bool CheckLog(TransparencyClient client, Func<byte[], CryptoResult<byte[]>> askLog, byte[] ownKey, Action<string> alarm)
         {
             bool isEverythingChecked = true;
 
@@ -493,23 +523,23 @@ namespace Lucinda.Tests.KeyTransparency
                 for (int round = 0; round < 100 && !isComplete; round++)
                 {
                     TransparencyRequest request = client.CreateUpdateRequest(label).Value;
-                    if (askLog(request.Export()) is { } news && Check(client.ProcessUpdateResponse(request, news), label, alarm) is { IsSuccess: true } update
+                    if (askLog(request.Export()) is { IsSuccess: true } news && Check(client.ProcessUpdateResponse(request, news.Value), label, alarm) is { IsSuccess: true } update
                         && update.Value.Versions.Any(version => !version.Value.SequenceEqual(ownKey)))
                     {
                         alarm($"There is another key for {label}. Did you create a new account?");
                     }
 
                     request = client.CreateOwnerMonitorRequest(label).Value;
-                    if (askLog(request.Export()) is not { } proof)
+                    CryptoResult<byte[]> proof = askLog(request.Export());
+                    if (proof.ErrorCode == CryptoErrorCode.InvalidArgument)
                     {
-                        // There is no network, or the log refuses the request because of a version that somebody on the way has invented.
+                        // The log refuses the request, for example because somebody on the way has invented a version in an earlier answer.
                         client.ForgetUnprovenVersions(label);
-                        break;
                     }
 
-                    if (Check(client.ProcessOwnerMonitorResponse(request, proof), label, alarm) is not { IsSuccess: true } monitored)
+                    if (proof.IsFailure || Check(client.ProcessOwnerMonitorResponse(request, proof.Value), label, alarm) is not { IsSuccess: true } monitored)
                     {
-                        // After an error, try it again later.
+                        // Without an answer, or after an error, try it again later.
                         break;
                     }
 
@@ -518,7 +548,7 @@ namespace Lucinda.Tests.KeyTransparency
 
                 // What contacts see now. This repeats the alarm until the key is right again.
                 TransparencyRequest search = client.CreateSearchRequest(label).Value;
-                if (askLog(search.Export()) is { } answer && Check(client.ProcessSearchResponse(search, answer), label, alarm) is { IsSuccess: true } current
+                if (askLog(search.Export()) is { IsSuccess: true } answer && Check(client.ProcessSearchResponse(search, answer.Value), label, alarm) is { IsSuccess: true } current
                     && !current.Value.Value.SequenceEqual(ownKey))
                 {
                     alarm($"There is another key for {label}. Did you create a new account?");
@@ -531,7 +561,7 @@ namespace Lucinda.Tests.KeyTransparency
             foreach (string label in client.MonitoredLabels)
             {
                 TransparencyRequest request = client.CreateMonitorRequest(label).Value;
-                isEverythingChecked &= askLog(request.Export()) is { } proof && Check(client.ProcessMonitorResponse(request, proof), label, alarm).IsSuccess;
+                isEverythingChecked &= askLog(request.Export()) is { IsSuccess: true } proof && Check(client.ProcessMonitorResponse(request, proof.Value), label, alarm).IsSuccess;
             }
 
             return isEverythingChecked;
@@ -548,16 +578,16 @@ namespace Lucinda.Tests.KeyTransparency
             return result;
         }
 
-        private static byte[]? UpdateAndExport(TransparencyClient client, Func<byte[], byte[]?> askLog, Action<string> alarm)
+        private static byte[]? UpdateAndExport(TransparencyClient client, Func<byte[], CryptoResult<byte[]>> askLog, Action<string> alarm)
         {
             // Once a day. This is the same for all users, and does not reveal anything.
             TransparencyRequest request = client.CreateDistinguishedRequest().Value;
-            if (askLog(request.Export()) is not { } answer)
+            if (askLog(request.Export()) is not { IsSuccess: true } answer)
             {
                 return null;
             }
 
-            if (client.ProcessDistinguishedResponse(request, answer).ErrorCode == CryptoErrorCode.AuthenticationFailed)
+            if (client.ProcessDistinguishedResponse(request, answer.Value).ErrorCode == CryptoErrorCode.AuthenticationFailed)
             {
                 alarm("The log does not continue what it has shown before.");
                 return null;
@@ -574,20 +604,20 @@ namespace Lucinda.Tests.KeyTransparency
             }
         }
 
-        private static byte[]? AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], CryptoResult<byte[]>> askLog, Action<byte[]> store)
+        private static CryptoResult<byte[]> AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], CryptoResult<byte[]>> askLog, Action<byte[]> store)
         {
             // What was signed before has to be stored first, because nobody may get another value for the same version.
             if (serviceOperator.AuthorizePending(request.Label) is { IsSuccess: true } pending
                 && (askLog(pending.Value) is not { IsSuccess: true } stored || serviceOperator.Confirm(pending.Value, stored.Value, store) is not { IsSuccess: true, Value: true }))
             {
-                return null;
+                return CryptoResult<byte[]>.Failure("An earlier update is not complete.", CryptoErrorCode.General);
             }
 
             // The operator calls store before it signs anything.
             CryptoResult<byte[]> authorized = serviceOperator.Authorize(request, store);
             if (authorized.IsFailure)
             {
-                return null;
+                return authorized;
             }
 
             // The log answers AnswerAuthorized(authorized).
@@ -599,13 +629,12 @@ namespace Lucinda.Tests.KeyTransparency
                 answer = authorized.IsSuccess ? askLog(authorized.Value) : answer;
             }
 
-            if (answer.IsFailure)
+            if (answer.IsSuccess)
             {
-                return null;
+                serviceOperator.Confirm(authorized.Value, answer.Value, store);
             }
 
-            serviceOperator.Confirm(authorized.Value, answer.Value, store);
-            return answer.Value;
+            return answer;
         }
     }
 }
