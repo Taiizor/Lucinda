@@ -55,7 +55,7 @@ namespace Lucinda.KeyManagement
                     stream.Flush(flushToDisk: true);
                 }
 
-                File.Move(temporary, path, overwrite: true);
+                DurableFile.Replace(temporary, path);
                 return true;
             });
         }

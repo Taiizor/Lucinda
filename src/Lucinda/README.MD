@@ -176,8 +176,15 @@ static SecureMessaging Open(string directory, byte[] storageKey)
 }
 ```
 
-Implement `ISessionStorage` to use a database. Do not restore old copies of the storage, because keys would be used again. When a second instance opens the
-same storage, the first one stops working.
+These storages exist, and `ISessionStorage` and `IAsyncSessionStorage` are for your own ones:
+
+| Storage | Package | For |
+|---------|---------|-----|
+| `FileSessionStorage` | `Lucinda` | One file per contact |
+| `SqliteSessionStorage` | `Lucinda.Storage.Sqlite` | An SQLite database, for many contacts |
+| `IndexedDbSessionStorage` | `Lucinda.Storage.Browser` | Applications in the browser |
+
+Do not restore old copies of a storage, because keys would be used again. When a second instance opens the same storage, the first one stops working.
 
 The key of a message is deleted before `ReceiveMessage` returns. To be sure that no message gets lost in a crash, let `ReceiveData` store it first.
 `ReceiveGroupKey` can do the same for a group.
@@ -188,6 +195,48 @@ using Lucinda;
 static bool Receive(SecureMessaging messaging, byte[] message, Action<byte[]> saveToDatabase)
 {
     return messaging.ReceiveData("bob", message, saveToDatabase).IsSuccess;
+}
+```
+
+### Without blocking
+
+Every method that changes something also exists with the ending `Async`. With an `AsyncSessionStorage` these are the only ones, and `OpenAsync` takes the place of the
+constructor. Operations run one after the other. Reading, for example `GetSafetyNumber`, never waits for the storage.
+
+```csharp
+using Lucinda;
+using Lucinda.Storage.Sqlite;
+
+static async Task<byte[]> SendAsync(string path, byte[] storageKey, CancellationToken cancellation)
+{
+    using SqliteSessionStorage storage = new(path);
+    await using SecureMessaging messaging = await SecureMessaging.OpenAsync(new SecureMessagingOptions
+    {
+        AsyncSessionStorage = storage,
+        StorageKey = storageKey,
+    });
+    return (await messaging.SendMessageAsync("bob", "Hello!", cancellation)).Value;
+}
+```
+
+The package `Lucinda.Extensions.DependencyInjection` registers everything in a service collection. The instance is opened when it is needed for the first time:
+
+```csharp
+using Lucinda;
+using Lucinda.Abstractions;
+using Lucinda.Storage.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+
+static void Register(IServiceCollection services, string path, byte[] storageKey)
+{
+    services.AddSingleton<IAsyncSessionStorage>(new SqliteSessionStorage(path));
+    services.AddLucinda((_, options) => options.StorageKey = storageKey);
+}
+
+static async Task<string> GreetAsync(LucindaInstance<SecureMessaging> lucinda, byte[] message)
+{
+    SecureMessaging messaging = await lucinda.GetAsync();
+    return (await messaging.ReceiveMessageAsync("alice", message)).Value;
 }
 ```
 
@@ -210,8 +259,8 @@ Messages are the same with every provider.
 Blazor WebAssembly and other .NET applications in the browser use the same code with `BouncyCastleCryptoProvider`. A user in the browser can talk to users
 on every other platform. On our test machine starting a session took about a tenth of a second there, and later messages some milliseconds.
 
-- **Storage**: `FileSessionStorage` does not keep anything after a reload. The [browser sample](https://github.com/Taiizor/Lucinda/tree/develop/samples/Lucinda.Samples.Browser) keeps sessions in
-  `localStorage`. Only one tab can use a storage.
+- **Storage**: `IndexedDbSessionStorage` from the package `Lucinda.Storage.Browser` keeps sessions after a reload, see the
+  [browser sample](https://github.com/Taiizor/Lucinda/tree/develop/samples/Lucinda.Samples.Browser). `FileSessionStorage` does not. Only one tab can use a storage.
 - **Passwords**: PBKDF2 takes several seconds in WebAssembly and blocks the page. The sample uses the PBKDF2 of the browser, which gives the same key
   in a fraction of a second.
 - **Trust**: the server that delivers the page also delivers the encryption code. It can replace the code at any time, and with it get at the keys.

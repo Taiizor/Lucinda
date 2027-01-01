@@ -139,7 +139,9 @@ jobs:
             - name: Pack
               run: |
                   dotnet build src/Lucinda -c Release
-                  dotnet pack src/Lucinda.BouncyCastle -c Release -o packages
+                  for package in BouncyCastle Extensions.DependencyInjection Storage.Browser Storage.Sqlite; do
+                      dotnet pack "src/Lucinda.$package" -c Release -o packages
+                  done
                   cp src/Lucinda/bin/Release/*.nupkg src/Lucinda/bin/Release/*.snupkg packages/
 
             - uses: actions/upload-artifact@v7

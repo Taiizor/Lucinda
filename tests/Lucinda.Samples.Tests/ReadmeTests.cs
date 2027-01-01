@@ -17,7 +17,7 @@ namespace Lucinda.Samples.Tests
     public partial class ReadmeTests
     {
         private const string ImplicitUsings =
-            "global using System; global using System.Collections.Generic; global using System.IO; global using System.Linq; global using System.Threading.Tasks;";
+            "global using System; global using System.Collections.Generic; global using System.IO; global using System.Linq; global using System.Threading; global using System.Threading.Tasks;";
 
         private static readonly string Repository = Path.GetFullPath(Path.Combine(SampleTests.SamplesDirectory, ".."));
 
@@ -50,7 +50,7 @@ namespace Lucinda.Samples.Tests
             CSharpCompilation compilation = CSharpCompilation.Create(
                 "Example",
                 [CSharpSyntaxTree.ParseText(ImplicitUsings, options, cancellationToken: cancellation), CSharpSyntaxTree.ParseText(code, options, cancellationToken: cancellation)],
-                assemblies.Append(typeof(BouncyCastleCryptoProvider).Assembly.Location).Distinct().Select(path => MetadataReference.CreateFromFile(path)),
+                assemblies.Distinct().Select(path => MetadataReference.CreateFromFile(path)),
                 new CSharpCompilationOptions(OutputKind.ConsoleApplication, nullableContextOptions: NullableContextOptions.Enable));
             Diagnostic[] problems = [.. compilation.GetDiagnostics(cancellation).Where(diagnostic =>
                 diagnostic.Severity == DiagnosticSeverity.Error || (diagnostic.Severity == DiagnosticSeverity.Warning && diagnostic.Id is not "CS8321"))];

@@ -155,5 +155,29 @@ namespace Lucinda.Tests.Primitives
                 Directory.Delete(directory, recursive: true);
             }
         }
+
+        [Fact]
+        public void FileStorage_ReplacesRecordsInLongPaths()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "lucinda-" + Guid.NewGuid().ToString("N"));
+            string directory = Path.Combine(root, new string('a', 120), new string('b', 120));
+            try
+            {
+                Directory.CreateDirectory(directory);
+                FileSessionStorage storage = new(directory);
+                storage.StoreSession("record", [1]).Ok();
+                storage.StoreSession("record", [2, 3]).Ok();
+                Assert.Equal([2, 3], storage.LoadSession("record").Ok());
+                Assert.Single(Directory.GetFiles(directory));
+
+                // A directory is in the way, so the record cannot be stored.
+                Directory.CreateDirectory(Path.Combine(directory, Path.GetFileName(Directory.GetFiles(directory)[0]).Replace("record", "blocked", StringComparison.Ordinal)));
+                Assert.True(storage.StoreSession("blocked", [1]).IsFailure);
+            }
+            finally
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
     }
 }
