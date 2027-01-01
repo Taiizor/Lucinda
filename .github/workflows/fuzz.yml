@@ -1,0 +1,50 @@
+name: "Fuzz"
+
+on:
+    push:
+        paths: ["src/**", "tests/Lucinda.Tests/Fuzzing/**", "tests/Lucinda.Tests.Fuzz/**", ".github/workflows/fuzz.yml"]
+    pull_request:
+        branches: ["develop"]
+        paths: ["src/**", "tests/Lucinda.Tests/Fuzzing/**", "tests/Lucinda.Tests.Fuzz/**", ".github/workflows/fuzz.yml"]
+    schedule:
+        - cron: "23 2 * * *"
+
+permissions:
+    contents: read
+
+concurrency:
+    group: fuzz-${{ github.ref }}-${{ github.event_name }}
+    cancel-in-progress: true
+
+jobs:
+    fuzz:
+        name: Fuzz
+        # Newer versions may have another version of the package afl++.
+        runs-on: ubuntu-24.04
+        timeout-minutes: 120
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: 11.0.x
+
+            - name: Install the tools
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y -qq afl++
+                  dotnet tool install --global SharpFuzz.CommandLine --version 2.3.0
+
+            # A few minutes for every change, and an hour every night
+            - name: Fuzz
+              run: tests/Lucinda.Tests.Fuzz/run.sh ${{ github.event_name == 'schedule' && 300 || 15 }} "$RUNNER_TEMP/fuzz"
+
+            - name: Keep the findings
+              if: failure()
+              uses: actions/upload-artifact@v7
+              with:
+                  name: findings
+                  path: |
+                      ${{ runner.temp }}/fuzz/findings
+                      ${{ runner.temp }}/fuzz/*.log

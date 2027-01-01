@@ -8,6 +8,8 @@
         <IsTestProject>true</IsTestProject>
         <AnalysisLevel>preview</AnalysisLevel>
         <ImplicitUsings>enable</ImplicitUsings>
+        <!-- Set it to the output of Wycheproof/update.py with the option all, to test with all vectors. -->
+        <WycheproofDirectory Condition="'$(WycheproofDirectory)' == ''">Wycheproof\</WycheproofDirectory>
         <TargetFrameworks>net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
     </PropertyGroup>
 
@@ -27,6 +29,8 @@
 
     <ItemGroup>
         <EmbeddedResource Include="Formats\*.txt" LogicalName="Formats/%(Filename)" />
+        <EmbeddedResource Include="$(WycheproofDirectory)*.json.gz" LogicalName="Wycheproof/%(Filename)" />
+        <EmbeddedResource Include="Fuzzing\Regressions\**" LogicalName="Regressions/%(RecursiveDir)%(Filename)%(Extension)" />
     </ItemGroup>
 
     <ItemGroup>

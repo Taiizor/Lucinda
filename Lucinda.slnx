@@ -40,6 +40,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/Lucinda.Samples.Tests/Lucinda.Samples.Tests.csproj" />
     <Project Path="tests/Lucinda.Tests.Browser/Lucinda.Tests.Browser.csproj" />
+    <Project Path="tests/Lucinda.Tests.Fuzz/Lucinda.Tests.Fuzz.csproj" />
     <Project Path="tests/Lucinda.Tests.Legacy/Lucinda.Tests.Legacy.csproj" />
     <Project Path="tests/Lucinda.Tests.Portable/Lucinda.Tests.Portable.csproj" />
     <Project Path="tests/Lucinda.Tests/Lucinda.Tests.csproj" />

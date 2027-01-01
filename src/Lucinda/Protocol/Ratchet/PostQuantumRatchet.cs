@@ -195,7 +195,10 @@ namespace Lucinda.Protocol.Ratchet
 
             for (int i = 0; i < count; i++)
             {
-                chains.Add(reader.UInt32(), new Chain(reader.Vector(), reader.UInt32(), false));
+                if (!chains.TryAdd(reader.UInt32(), new Chain(reader.Vector(), reader.UInt32(), false)))
+                {
+                    throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The session contains an epoch twice.");
+                }
             }
         }
 

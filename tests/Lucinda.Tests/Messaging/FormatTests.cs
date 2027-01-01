@@ -21,7 +21,6 @@ namespace Lucinda.Tests.Messaging
     /// <remarks>To add a file for a new format, set LUCINDA_FORMATS to a directory and run <see cref="NewFile_WorksToo"/>.</remarks>
     public class FormatTests
     {
-        private const string Version = "2.0";
         private const string Password = "correct horse battery staple";
         private static readonly byte[] Data = [1, 2, 3, 4];
 
@@ -75,7 +74,7 @@ namespace Lucinda.Tests.Messaging
             WriteBackups(file, suite, cryptoProvider);
             if (Environment.GetEnvironmentVariable("LUCINDA_FORMATS") is { Length: > 0 } directory)
             {
-                File.WriteAllText(Path.Combine(directory, $"{Version}-{suite}.txt"), file.ToString());
+                File.WriteAllText(Path.Combine(directory, $"{FormatFile.Version}-{suite}.txt"), file.ToString());
             }
 
             file = FormatFile.Parse(file.ToString());
@@ -366,69 +365,6 @@ namespace Lucinda.Tests.Messaging
         private static EndToEndEncryption OpenEncryption(CipherSuite suite, ICryptoProvider provider)
         {
             return new EndToEndEncryption(new EndToEndEncryptionOptions { Suite = suite, CryptoProvider = provider });
-        }
-
-        /// <summary>Named values, one per line. The name of a record in a storage follows after a colon.</summary>
-        private sealed class FormatFile
-        {
-            private readonly SortedDictionary<string, byte[]> _values = new(StringComparer.Ordinal);
-
-            public byte[] this[string name] => [.. _values[name]];
-
-            public bool Contains(string name)
-            {
-                return _values.ContainsKey(name);
-            }
-
-            public static FormatFile Load(CipherSuite suite)
-            {
-                using Stream stream = typeof(FormatFile).Assembly.GetManifestResourceStream($"Formats/{Version}-{suite}")
-                    ?? throw new InvalidOperationException($"There is no file for {suite}.");
-                using StreamReader reader = new(stream, Encoding.UTF8);
-                return Parse(reader.ReadToEnd());
-            }
-
-            public static FormatFile Parse(string text)
-            {
-                FormatFile file = new();
-                foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                {
-                    int space = line.LastIndexOf(' ');
-                    file.Add(line[..space], Convert.FromBase64String(line[(space + 1)..]));
-                }
-
-                return file;
-            }
-
-            public void Add(string name, byte[] value)
-            {
-                _values.Add(name, [.. value]);
-            }
-
-            public void Add(string name, TestStorage storage)
-            {
-                foreach (KeyValuePair<string, byte[]> record in storage.Records)
-                {
-                    Add($"{name}:{record.Key}", record.Value);
-                }
-            }
-
-            public TestStorage Storage(string name)
-            {
-                TestStorage storage = new();
-                foreach (KeyValuePair<string, byte[]> value in _values.Where(value => value.Key.StartsWith(name + ":", StringComparison.Ordinal)))
-                {
-                    storage.Records[value.Key[(name.Length + 1)..]] = [.. value.Value];
-                }
-
-                Assert.NotEmpty(storage.Records);
-                return storage;
-            }
-
-            public override string ToString()
-            {
-                return string.Concat(_values.Select(value => $"{value.Key} {Convert.ToBase64String(value.Value)}\n"));
-            }
         }
     }
 }

@@ -83,7 +83,10 @@ namespace Lucinda.Protocol.Accounts
             Dictionary<uint, long> acknowledged = [];
             for (int i = reader.Count(12); i > 0; i--)
             {
-                acknowledged.Add(reader.UInt32(), reader.Int64());
+                if (!acknowledged.TryAdd(reader.UInt32(), reader.Int64()))
+                {
+                    throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The contact contains a device twice.");
+                }
             }
 
             reader.End();

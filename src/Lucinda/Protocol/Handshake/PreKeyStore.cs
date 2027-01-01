@@ -199,7 +199,10 @@ namespace Lucinda.Protocol.Handshake
             for (int i = 0; i < oneTimeCount; i++)
             {
                 PreKeyRecord record = PreKeyRecord.Read(reader);
-                store._oneTime.Add(record.Public.Id, record);
+                if (!store._oneTime.TryAdd(record.Public.Id, record))
+                {
+                    throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The storage contains a pre-key twice.");
+                }
             }
 
             return store;

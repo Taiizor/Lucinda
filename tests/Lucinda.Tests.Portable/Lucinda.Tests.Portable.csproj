@@ -7,6 +7,8 @@
         <IsPackable>false</IsPackable>
         <LangVersion>preview</LangVersion>
         <ImplicitUsings>enable</ImplicitUsings>
+        <!-- Set it to the output of Wycheproof/update.py with the option all, to test with all vectors. -->
+        <WycheproofDirectory Condition="'$(WycheproofDirectory)' == ''">..\Lucinda.Tests\Wycheproof\</WycheproofDirectory>
         <TargetFrameworks>net6.0;net7.0</TargetFrameworks>
         <RootNamespace>Lucinda.Tests</RootNamespace>
         <CheckEolTargetFramework>false</CheckEolTargetFramework>
@@ -22,6 +24,8 @@
 
     <ItemGroup>
         <EmbeddedResource Include="..\Lucinda.Tests\Formats\*.txt" LogicalName="Formats/%(Filename)" />
+        <EmbeddedResource Include="$(WycheproofDirectory)*.json.gz" LogicalName="Wycheproof/%(Filename)" />
+        <EmbeddedResource Include="..\Lucinda.Tests\Fuzzing\Regressions\**" LogicalName="Regressions/%(RecursiveDir)%(Filename)%(Extension)" />
     </ItemGroup>
 
     <ItemGroup>

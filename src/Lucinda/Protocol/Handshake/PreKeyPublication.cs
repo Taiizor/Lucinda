@@ -187,15 +187,20 @@ namespace Lucinda.Protocol.Handshake
                     PublicPreKey signedPreKey = PublicPreKey.Read(reader);
                     long highestOneTimeId = reader.Int64();
                     PublicPreKey[] oneTimePreKeys = new PublicPreKey[reader.Count(PublicPreKey.MinEncodedSize)];
+                    long previousId = 0;
                     for (int i = 0; i < oneTimePreKeys.Length; i++)
                     {
                         oneTimePreKeys[i] = PublicPreKey.Read(reader);
+                        if (oneTimePreKeys[i].Id <= previousId || oneTimePreKeys[i].Id > highestOneTimeId)
+                        {
+                            throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The one-time pre-keys are not in order.");
+                        }
+
+                        previousId = oneTimePreKeys[i].Id;
                     }
 
                     reader.End();
-                    PreKeyPublication publication = new(suite, agreementKey, signingKey, storeId, signedPreKey, oneTimePreKeys);
-                    publication._highestOneTimeId = Math.Max(publication._highestOneTimeId, highestOneTimeId);
-                    return publication;
+                    return new PreKeyPublication(suite, agreementKey, signingKey, storeId, signedPreKey, oneTimePreKeys) { _highestOneTimeId = highestOneTimeId };
                 });
         }
     }
