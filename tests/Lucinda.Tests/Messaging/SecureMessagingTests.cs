@@ -211,6 +211,28 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal("4", bob.Messaging.ReceiveMessage("alice", messages[4]).Ok());
             Assert.Equal("7", bob.Messaging.ReceiveMessage("alice", messages[7]).Ok());
             Assert.Equal("0", bob.Messaging.ReceiveMessage("alice", messages[0]).Ok());
+
+            // When there is really no way to continue, the recipient starts a new session.
+            byte[] last = Enumerable.Range(0, 8).Select(i => alice.Messaging.SendMessage("bob", $"{i}").Ok()).ToArray()[^1];
+            bob.Messaging.ReceiveMessage("alice", last).Fails(CryptoErrorCode.TooManySkippedMessages);
+            bob.Messaging.InitializeSession("alice", alice.Messaging.CreatePreKeyBundle().Ok()).Ok();
+            alice.Messaging.ReceiveMessage("bob", bob.Messaging.SendMessage("alice", "Please repeat").Ok()).Ok();
+            Assert.Equal("repeated", bob.Messaging.ReceiveMessage("alice", alice.Messaging.SendMessage("bob", "repeated").Ok()).Ok());
+        }
+
+        /// <summary>The server deletes the messages of a user who was on holiday.</summary>
+        [Fact]
+        public void ManyLostMessages_DoNotEndASession()
+        {
+            using MessagingUser alice = new(CipherSuite.ClassicalP384);
+            using MessagingUser bob = new(CipherSuite.ClassicalP384);
+            alice.Connect("alice", bob, "bob");
+            byte[][] messages = [.. Enumerable.Range(0, 3000).Select(i => alice.Messaging.SendMessage("bob", $"{i}").Ok())];
+            Assert.Equal("2999", bob.Messaging.ReceiveMessage("alice", messages[2999]).Ok());
+            Assert.Equal("1500", bob.Messaging.ReceiveMessage("alice", messages[1500]).Ok());
+
+            // Only the keys of the newest 2000 are kept.
+            bob.Messaging.ReceiveMessage("alice", messages[500]).Fails(CryptoErrorCode.DuplicateMessage);
         }
 
         [Fact]

@@ -21,18 +21,24 @@ namespace Lucinda.Protocol.Accounts
         /// <summary>The largest number of devices of one account.</summary>
         public const int MaxDevices = 100;
 
+        /// <summary>The number of removed devices that a list names. When there are more, the oldest ones are left out.</summary>
+        internal const int MaxRemoved = 256;
+        internal const int IdSize = 16;
+
         private const byte DeviceListType = 6;
         private const string SignaturePurpose = "device-list";
         private const int MaxKeySize = 8192;
         private readonly byte[] _signature;
+        private byte[]? _id;
 
-        private DeviceList(CipherSuite suite, byte[] accountKey, long version, uint nextDeviceId, IReadOnlyList<DeviceEntry> entries, byte[] signature)
+        private DeviceList(CipherSuite suite, byte[] accountKey, long version, long start, IReadOnlyList<DeviceEntry> entries, IReadOnlyList<byte[]> removed, byte[] signature)
         {
             Suite = suite;
             AccountKey = accountKey;
             Version = version;
-            NextDeviceId = nextDeviceId;
+            Start = start;
             Entries = entries;
+            Removed = removed;
             _signature = signature;
         }
 
@@ -42,14 +48,23 @@ namespace Lucinda.Protocol.Accounts
         /// <summary>Gets the version, which grows with every change. It is the time of the change in milliseconds, or higher.</summary>
         public long Version { get; }
 
-        /// <summary>Gets the numbers of the devices. The number of a removed device is never used again.</summary>
+        /// <summary>Gets the numbers of the devices. A number comes from the keys of the device, so no other device ever gets it.</summary>
         public IReadOnlyList<uint> Devices => [.. Entries.Select(entry => entry.DeviceId)];
 
         internal byte[] AccountKey { get; }
 
-        internal uint NextDeviceId { get; }
+        /// <summary>
+        /// Gets the version at which the account has started again from a backup. Devices that are only in earlier lists do not belong to it any more, although nobody has removed them one by one.
+        /// </summary>
+        internal long Start { get; }
 
         internal IReadOnlyList<DeviceEntry> Entries { get; }
+
+        /// <summary>Gets what <see cref="DeviceEntry.GetRemovedId"/> returns for the devices that were removed. They never come back.</summary>
+        internal IReadOnlyList<byte[]> Removed { get; }
+
+        /// <summary>Gets a hash of the content. Devices tell each other with it which list they have.</summary>
+        internal byte[] Id => _id ??= Kdf.Hash(SignedPart())[..IdSize];
 
         /// <summary>Serializes the list.</summary>
         /// <returns>The serialized list, which contains only public data.</returns>
@@ -80,6 +95,17 @@ namespace Lucinda.Protocol.Accounts
             return Kdf.Hash(writer.Text(SuiteContext.Label(Suite, "account")).Vector(AccountKey).ToArray());
         }
 
+        /// <summary>
+        /// Tells which one of two lists counts more. A server should only replace the list of an account with a newer one. When it refuses an older one, the device has to get the newer one, and
+        /// pass it to <see cref="AccountMessaging.SetDevices(string?, DeviceList)"/>.
+        /// </summary>
+        /// <param name="other">The other list, or <c>null</c> when there is none yet.</param>
+        /// <returns><c>true</c> when this list has a higher version. When both have the same one, everybody gets the same answer, but it has no meaning.</returns>
+        public bool IsNewerThan(DeviceList? other)
+        {
+            return other == null || Version > other.Version || (Version == other.Version && Id.AsSpan().SequenceCompareTo(other.Id) > 0);
+        }
+
         internal static DeviceList Read(byte[] data)
         {
             WireReader reader = new(data);
@@ -91,59 +117,45 @@ namespace Lucinda.Protocol.Accounts
 
             byte[] accountKey = reader.Vector(MaxKeySize);
             long version = reader.Int64();
-            uint nextDeviceId = reader.UInt32();
-            DeviceEntry[] entries = new DeviceEntry[reader.UInt16()];
-            if (entries.Length > MaxDevices)
-            {
-                throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The list has too many devices.");
-            }
-
+            long start = reader.Int64();
+            DeviceEntry[] entries = new DeviceEntry[ReadCount(reader, MaxDevices)];
             for (int i = 0; i < entries.Length; i++)
             {
-                entries[i] = new DeviceEntry(reader.UInt32(), reader.Raw(PublicIdentity.DigestSize));
-                if (entries[i].DeviceId >= nextDeviceId || (i > 0 && entries[i].DeviceId <= entries[i - 1].DeviceId))
-                {
-                    throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The devices are not in order.");
-                }
+                entries[i] = new DeviceEntry(reader.Raw(PublicIdentity.DigestSize));
             }
 
-            DeviceList list = new(suite, accountKey, version, nextDeviceId, entries, reader.Vector(MaxKeySize));
+            byte[][] removed = new byte[ReadCount(reader, MaxRemoved)][];
+            for (int i = 0; i < removed.Length; i++)
+            {
+                removed[i] = reader.Raw(DeviceEntry.RemovedIdSize);
+            }
+
+            DeviceList list = new(suite, accountKey, version, start, entries, removed, reader.Vector(MaxKeySize));
             reader.End();
+            RequireConsistency(entries, removed);
             return list;
         }
 
         /// <summary>Creates the first list of an account.</summary>
         internal static DeviceList Create(SuiteContext suite, AsymmetricKeyPair accountKey, PublicIdentity device, long now)
         {
-            return Sign(suite, accountKey, now, 2, [new DeviceEntry(1, device.Digest)]);
+            return Sign(suite, accountKey, now, now, [new DeviceEntry(device.Digest)], []);
         }
 
-        /// <summary>Creates the next version with one more device.</summary>
-        internal DeviceList Add(SuiteContext suite, AsymmetricKeyPair accountKey, byte[] deviceDigest, long now)
+        /// <summary>Signs a list.</summary>
+        internal static DeviceList Sign(SuiteContext suite, AsymmetricKeyPair accountKey, long version, long start, IEnumerable<DeviceEntry> entries, IEnumerable<byte[]> removed)
         {
-            if (Entries.Count >= MaxDevices)
+            DeviceEntry[] devices = [.. entries];
+            byte[][] gone = [.. removed.TakeLast(MaxRemoved)];
+            if (devices.Length > MaxDevices)
             {
                 throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"An account can have at most {MaxDevices} devices.");
             }
 
-            return FindDevice(deviceDigest) == null
-                ? Sign(suite, accountKey, Math.Max(now, Version + 1), checked(NextDeviceId + 1), [.. Entries, new DeviceEntry(NextDeviceId, deviceDigest)])
-                : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The device belongs to the account already.");
-        }
-
-        /// <summary>Creates the next version without some devices.</summary>
-        internal DeviceList Remove(SuiteContext suite, AsymmetricKeyPair accountKey, uint[] deviceIds, long now)
-        {
-            return Sign(suite, accountKey, Math.Max(now, Version + 1), NextDeviceId, [.. Entries.Where(entry => !deviceIds.Contains(entry.DeviceId))]);
-        }
-
-        /// <summary>Creates the next version with a new device and only some of the others.</summary>
-        internal DeviceList Replace(SuiteContext suite, AsymmetricKeyPair accountKey, DeviceEntry[] keptDevices, byte[] deviceDigest, long now)
-        {
-            // This list can be an old one. The time makes sure that the new device does not get the number of one that was added later.
-            uint deviceId = Math.Max(NextDeviceId, (uint)Math.Clamp(now / 1000, 0, int.MaxValue));
-            DeviceEntry[] kept = [.. keptDevices.Where(entry => !CryptoHelpers.ConstantTimeEquals(entry.IdentityDigest, deviceDigest))];
-            return Sign(suite, accountKey, Math.Max(now, Version + 1), checked(deviceId + 1), [.. kept, new DeviceEntry(deviceId, deviceDigest)]).Verify(suite);
+            RequireConsistency(devices, gone);
+            DeviceList unsigned = new(suite.Id, accountKey.PublicKey, version, start, devices, gone, []);
+            byte[] signature = suite.Signer.Sign(accountKey.PrivateKey, SignaturePurpose, unsigned.SignedPart());
+            return new DeviceList(suite.Id, accountKey.PublicKey, version, start, devices, gone, signature);
         }
 
         /// <summary>Fails when the list was not signed with the key of the account.</summary>
@@ -160,21 +172,23 @@ namespace Lucinda.Protocol.Accounts
             return suite.Id == Suite ? GetAccountFingerprint() : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The account uses another cipher suite.");
         }
 
-        internal uint? FindDevice(byte[] deviceDigest)
+        internal bool HasSameContentAs(DeviceList? other)
         {
-            return Entries.FirstOrDefault(entry => CryptoHelpers.ConstantTimeEquals(entry.IdentityDigest, deviceDigest))?.DeviceId;
+            return other != null && CryptoHelpers.ConstantTimeEquals(Id, other.Id);
         }
 
-        internal byte[]? FindIdentity(uint deviceId)
+        private static int ReadCount(WireReader reader, int maximum)
         {
-            return Entries.FirstOrDefault(entry => entry.DeviceId == deviceId)?.IdentityDigest;
+            int count = reader.UInt16();
+            return count <= maximum ? count : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The list has too many devices.");
         }
 
-        private static DeviceList Sign(SuiteContext suite, AsymmetricKeyPair accountKey, long version, uint nextDeviceId, DeviceEntry[] entries)
+        private static void RequireConsistency(DeviceEntry[] entries, byte[][] removed)
         {
-            DeviceList unsigned = new(suite.Id, accountKey.PublicKey, version, nextDeviceId, entries, []);
-            byte[] signature = suite.Signer.Sign(accountKey.PrivateKey, SignaturePurpose, unsigned.SignedPart());
-            return new DeviceList(suite.Id, accountKey.PublicKey, version, nextDeviceId, entries, signature);
+            if (entries.Select(entry => entry.DeviceId).Distinct().Count() < entries.Length || entries.Any(entry => entry.IsIn(removed)))
+            {
+                throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The list contains a device twice, or one that was removed.");
+            }
         }
 
         private byte[] SignedPart()
@@ -186,11 +200,17 @@ namespace Lucinda.Protocol.Accounts
                 .Byte(DeviceListType)
                 .Vector(AccountKey)
                 .Int64(Version)
-                .UInt32(NextDeviceId)
+                .Int64(Start)
                 .UInt16((ushort)Entries.Count);
             foreach (DeviceEntry entry in Entries)
             {
-                writer.UInt32(entry.DeviceId).Raw(entry.IdentityDigest);
+                writer.Raw(entry.IdentityDigest);
+            }
+
+            writer.UInt16((ushort)Removed.Count);
+            foreach (byte[] removed in Removed)
+            {
+                writer.Raw(removed);
             }
 
             return writer.ToArray();
@@ -198,8 +218,43 @@ namespace Lucinda.Protocol.Accounts
     }
 
     /// <summary>A device of an account.</summary>
-    /// <param name="DeviceId">The number of the device.</param>
     /// <param name="IdentityDigest">The digest of the identity of the device.</param>
-    internal sealed record DeviceEntry(uint DeviceId, byte[] IdentityDigest);
+    internal sealed record DeviceEntry(byte[] IdentityDigest)
+    {
+        public const int RemovedIdSize = 32;
+
+        /// <summary>
+        /// Gets the number of the device. Two devices that manage the account can add others without knowing of each other, so a number that is counted up would be used twice.
+        /// </summary>
+        public uint DeviceId => GetDeviceId(IdentityDigest);
+
+        /// <summary>Returns the number for an identity. It is never zero, which stands for a device without an account.</summary>
+        public static uint GetDeviceId(byte[] identityDigest)
+        {
+            return Math.Max(1, System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(identityDigest));
+        }
+
+        /// <summary>Returns what stays in a list when the device is removed.</summary>
+        public static byte[] GetRemovedId(byte[] identityDigest)
+        {
+            return identityDigest[..RemovedIdSize];
+        }
+
+        /// <summary>Tells whether the device is one of the removed ones.</summary>
+        public bool IsIn(IEnumerable<byte[]> removed)
+        {
+            return removed.Any(id => IdentityDigest.AsSpan(0, RemovedIdSize).SequenceEqual(id));
+        }
+
+        public bool Equals(DeviceEntry? other)
+        {
+            return other != null && IdentityDigest.AsSpan().SequenceEqual(other.IdentityDigest);
+        }
+
+        public override int GetHashCode()
+        {
+            return (int)DeviceId;
+        }
+    }
 }
 #endif

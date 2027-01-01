@@ -17,6 +17,7 @@ namespace Lucinda.Protocol.Handshake
     {
         private readonly List<SignedEntry> _signed = [];
         private readonly SortedDictionary<long, PreKeyRecord> _oneTime = [];
+        private const long MaxClockDifference = 3600;
         private long _nextId = 1;
 
         /// <summary>
@@ -44,12 +45,13 @@ namespace Lucinda.Protocol.Handshake
         }
 
         /// <summary>
-        /// Creates a signed pre-key when there is none or when the current one is due.
+        /// Creates a signed pre-key when there is none or when the current one is due. One from the future is due as well: the clock was wrong when it was created, and the key would stay for
+        /// a very long time otherwise.
         /// </summary>
         public void RotateSigned(SuiteContext suite, IdentityKeys identity, long now, long interval, bool force)
         {
             PreKeyRecord? current = CurrentSigned;
-            if (force || current == null || now - current.CreatedAt >= interval)
+            if (force || current == null || now - current.CreatedAt >= interval || current.CreatedAt - now > MaxClockDifference)
             {
                 _signed.Add(new SignedEntry(PreKeyRecord.Generate(suite, identity, PublicPreKey.SignedPurpose, TakeId(now), now), []));
             }

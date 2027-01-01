@@ -47,7 +47,7 @@ Lucinda cannot protect against:
 
 - malware on a device, or somebody who uses the unlocked application;
 - an application that ignores errors, logs keys, or restores an old copy of the session storage;
-- somebody who can change the files of the session storage without knowing its key, and puts back an older record. Messages then fail, or keys are used again;
+- somebody who can change the files of the session storage without knowing its key, and puts back an older record. Messages then fail, keys are used again, or a deleted contact, an old comparison of a safety number or a removed device counts again;
 - two instances that use the same session storage at the same time. Lucinda notices most of these cases, but it is no lock;
 - a web server that delivers changed code to a browser;
 - somebody who measures the running time of BouncyCastle or of .NET code very precisely, where the operating system does not do the work: in browsers, and for the verifiable random function of a key transparency log;

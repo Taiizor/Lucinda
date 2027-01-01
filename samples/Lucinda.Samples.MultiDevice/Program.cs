@@ -35,7 +35,7 @@ namespace Lucinda.Samples.MultiDevice
             laptop.CompleteLink(response).OrThrow();
             Publish("alice", phone);
             Publish("alice", laptop);
-            Console.WriteLine($"The laptop is device {laptop.DeviceId} of the account");
+            Console.WriteLine($"The account has {phone.GetDeviceList().OrThrow().Devices.Count} devices");
 
             SampleProvider.Title("Alice writes on the phone. The laptop gets a copy");
             foreach (DeviceMessage message in Send(phone, "alice", "bob", "Hi Bob"))
@@ -47,7 +47,8 @@ namespace Lucinda.Samples.MultiDevice
             SampleProvider.Title("Bob answers. Both devices of Alice get the message");
             foreach (DeviceMessage message in Send(bob, "bob", "alice", "Hi Alice"))
             {
-                Show(message.Recipient.DeviceId == 1 ? "Phone" : "Laptop", message.Recipient.DeviceId == 1 ? phone : laptop, message.Message, "bob");
+                bool isForPhone = message.Recipient.DeviceId == phone.DeviceId;
+                Show(isForPhone ? "Phone" : "Laptop", isForPhone ? phone : laptop, message.Message, "bob");
             }
 
             string number = phone.GetSafetyNumber("bob").OrThrow();
@@ -62,7 +63,7 @@ namespace Lucinda.Samples.MultiDevice
 
             byte[] fromThief = laptop.Send("bob", "Send me money"u8.ToArray()).OrThrow().Messages[0].Message;
             Console.WriteLine($"Bob rejects the thief: {bob.Receive(fromThief).IsFailure}");
-            Console.WriteLine($"Bob sends to devices: {string.Join(", ", Send(bob, "bob", "alice", "Oh no").Select(message => message.Recipient.DeviceId))}");
+            Console.WriteLine($"Bob only sends to the phone: {Send(bob, "bob", "alice", "Oh no").Single().Recipient.DeviceId == phone.DeviceId}");
         }
 
         private static AccountMessaging Create()

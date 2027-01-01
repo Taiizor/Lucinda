@@ -72,7 +72,7 @@ namespace Lucinda.Samples.Tests
             ["Lucinda.Samples.MultiDevice"] =
             [
                 "The code has 149 bytes",
-                "The laptop is device 2 of the account",
+                "The account has 2 devices",
                 "Bob: Hi Bob (from alice)",
                 "Laptop: Hi Bob (copy for bob)",
                 "Phone: Hi Alice (from bob)",
@@ -80,7 +80,7 @@ namespace Lucinda.Samples.Tests
                 "One safety number for all devices: True",
                 "Bob: My laptop is gone (from alice)",
                 "Bob rejects the thief: True",
-                "Bob sends to devices: 1",
+                "Bob only sends to the phone: True",
             ],
             ["Lucinda.Samples.SealedSender"] =
             [

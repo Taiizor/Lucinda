@@ -398,14 +398,17 @@ namespace Lucinda
             return _gate.Run("Decrypting the group key", () => ReceiveGroupKeyCore(peerId, message, group, WithTask(storeGroup)));
         }
 
-        /// <summary>Checks whether there is a session with a peer.</summary>
+        /// <summary>Checks whether there is a session with a peer in which messages can be sent.</summary>
         /// <param name="peerId">The name of the peer.</param>
-        /// <returns><c>true</c> when messages can be sent to the peer.</returns>
+        /// <returns>
+        /// <c>true</c> when messages can be sent to the peer. Otherwise call <see cref="InitializeSession"/> with a new bundle. This is also necessary when the peer has not answered for
+        /// <see cref="SecureMessagingOptions.StaleSessionLifetime"/>, because nobody knows whether the first message has arrived, and its pre-key can be gone.
+        /// </returns>
         public bool HasSession(string peerId)
         {
             lock (_lock)
             {
-                return peerId != null && _peers.TryGetValue(peerId, out PeerRecord? record) && record.Sessions.Count > 0;
+                return peerId != null && _peers.TryGetValue(peerId, out PeerRecord? record) && record.Sessions.Count > 0 && CanSend(record.Sessions[0]);
             }
         }
 
@@ -1158,6 +1161,11 @@ namespace Lucinda
             return !isCorrected && sentAt <= record.PeerSentAt;
         }
 
+        private bool CanSend(Session session)
+        {
+            return session.PendingHandshake == null || Now() - session.CreatedAt <= (long)_options.StaleSessionLifetime.TotalSeconds;
+        }
+
         /// <summary>
         /// Deletes signed pre-keys as soon as their time is over. An application can run for months, and with such a key a thief could open old first messages.
         /// </summary>
@@ -1178,7 +1186,7 @@ namespace Lucinda
             PeerRecord record = RequirePeer(peerId);
             Session session = RequireSession(record);
             long now = Now();
-            if (session.PendingHandshake != null && now - session.CreatedAt > (long)_options.StaleSessionLifetime.TotalSeconds)
+            if (!CanSend(session))
             {
                 throw new ProtocolException(CryptoErrorCode.NoSession, "The peer never answered in this session. Start a new one with a new bundle.");
             }

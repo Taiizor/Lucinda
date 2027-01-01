@@ -216,8 +216,8 @@ namespace Lucinda.Tests.Messaging
             file.Add("account/claim", claim.ToBytes());
             phone.SenderCertificate = issuer.Issue("alice", phone.GetDeviceList().Ok(), claim, key.PrivateKey, TimeSpan.FromDays(1)).Ok();
             file.Add("account/issuer", key.PublicKey);
-            phone.InitializeSession("bob", 1, bob.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
-            phone.InitializeSession(null, 2, laptop.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
+            phone.InitializeSession("bob", bob.DeviceId, bob.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
+            phone.InitializeSession(null, laptop.DeviceId, laptop.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
             IReadOnlyList<DeviceMessage> messages = phone.Send("bob", Data).Ok().Messages;
             file.Add("account/phone", phoneStorage);
             file.Add("account/laptop", laptopStorage);
@@ -233,7 +233,8 @@ namespace Lucinda.Tests.Messaging
                 Assert.Equal(file["account/secret"], file["account/request"][^32..]);
                 newLaptop.LinkSecret = file["account/secret"];
                 newLaptop.CompleteLink(file["account/response"]).Ok();
-                Assert.Equal(2u, newLaptop.DeviceId);
+                Assert.Equal(2, newLaptop.GetDeviceList().Ok().Devices.Count);
+                Assert.Contains(newLaptop.DeviceId, newLaptop.GetDeviceList().Ok().Devices);
                 Assert.Equal(["bob"], newLaptop.ListContacts());
             }
 
@@ -242,16 +243,16 @@ namespace Lucinda.Tests.Messaging
             using AccountMessaging bob = OpenAccount(file.Storage("account/bob"), suite, provider, file["account/issuer"]);
             Assert.Equal(phone.GetSafetyNumber("bob").Ok(), laptop.GetSafetyNumber("bob").Ok());
             AccountMessage message = bob.Receive(file["account/message"]).Ok();
-            Assert.Equal(new AccountDevice("alice", 1), message.Sender);
+            Assert.Equal(new AccountDevice("alice", phone.DeviceId), message.Sender);
             Assert.Equal(Data, message.Data);
             AccountMessage copy = laptop.Receive(file["account/copy"]).Ok();
-            Assert.Equal(new AccountDevice(null, 1), copy.Sender);
+            Assert.Equal(new AccountDevice(null, phone.DeviceId), copy.Sender);
             Assert.Equal("bob", copy.SentTo);
             Assert.Equal(Data, copy.Data);
-            byte[] answer = bob.Send("alice", [6]).Ok().Messages.Single(sent => sent.Recipient.DeviceId == 1).Message;
+            byte[] answer = bob.Send("alice", [6]).Ok().Messages.Single(sent => sent.Recipient.DeviceId == phone.DeviceId).Message;
             Assert.Equal([6], phone.Receive(answer).Ok().Data);
             Assert.Equal(phone.GetSafetyNumber("bob").Ok(), bob.GetSafetyNumber("alice").Ok());
-            Assert.True(phone.RemoveDevice(2).Ok());
+            Assert.True(phone.RemoveDevice(laptop.DeviceId).Ok());
         }
 
         private static void WriteData(FormatFile file, CipherSuite suite, ICryptoProvider provider)

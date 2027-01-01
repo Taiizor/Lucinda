@@ -38,9 +38,9 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void MessageForMallory_IsRejectedByBob()
         {
-            _alice.SetDevices("mallory", Claim(_bob, 1)).Ok();
-            _alice.InitializeSession("mallory", 2, _network.BundleOf("bob", 1)).Ok();
-            byte[] message = MessageFor(_alice.Send("mallory", "I accept your offer"u8.ToArray()).Ok(), "mallory", 2);
+            _alice.SetDevices("mallory", Claim(_bob)).Ok();
+            _alice.InitializeSession("mallory", _bob.DeviceId, _network.BundleOf("bob", 1)).Ok();
+            byte[] message = MessageFor(_alice.Send("mallory", "I accept your offer"u8.ToArray()).Ok(), "mallory", _bob.DeviceId);
 
             _bob.IdentifySender(message).Fails(CryptoErrorCode.AuthenticationFailed);
             _bob.Receive(message).Fails(CryptoErrorCode.AuthenticationFailed);
@@ -53,18 +53,18 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void MessageOfBob_IsNotAttributedToMallory()
         {
-            _alice.SetDevices("mallory", Claim(_bob, 1)).Ok();
+            _alice.SetDevices("mallory", Claim(_bob)).Ok();
             _network.Introduce(_alice, "bob");
             _network.Send(_alice, "bob", "hello");
             _network.ReceiveOne(_bob);
             _network.Send(_bob, "alice", "hi");
             Assert.Equal("bob", _network.ReceiveOne(_alice).Sender.Contact);
 
-            _bob.InitializeSession("alice", 1, _network.BundleOf("alice", 1)).Ok();
-            byte[] message = MessageFor(_bob.Send("alice", "a secret"u8.ToArray()).Ok(), "alice", 1);
+            _bob.InitializeSession("alice", _network.Id("alice", 1), _network.BundleOf("alice", 1)).Ok();
+            byte[] message = MessageFor(_bob.Send("alice", "a secret"u8.ToArray()).Ok(), "alice", _network.Id("alice", 1));
             Assert.Null(_alice.IdentifySender(message).Ok().Devices);
-            Assert.Equal(new AccountDevice("bob", 1), _alice.IdentifySender(message).Ok().Sender);
-            Assert.Equal(new AccountDevice("bob", 1), _alice.Receive(message).Ok().Sender);
+            Assert.Equal(_network.Device("bob", 1), _alice.IdentifySender(message).Ok().Sender);
+            Assert.Equal(_network.Device("bob", 1), _alice.Receive(message).Ok().Sender);
         }
 
         /// <summary>A message of Bob in a session that Alice has started with "Mallory" does not exist, because Bob never accepts the session.</summary>
@@ -72,15 +72,15 @@ namespace Lucinda.Tests.Messaging
         public void Session_WithMalloryNeverReachesBob()
         {
             _network.Introduce(_bob, "alice", withSessions: false);
-            _alice.SetDevices("mallory", Claim(_bob, 1)).Ok();
-            _alice.InitializeSession("mallory", 1, _network.BundleOf("mallory", 1)).Ok();
-            _alice.InitializeSession("mallory", 2, _network.BundleOf("bob", 1)).Ok();
+            _alice.SetDevices("mallory", Claim(_bob)).Ok();
+            _alice.InitializeSession("mallory", _network.Id("mallory", 1), _network.BundleOf("mallory", 1)).Ok();
+            _alice.InitializeSession("mallory", _bob.DeviceId, _network.BundleOf("bob", 1)).Ok();
             AccountSendResult question = _alice.Send("mallory", "On Friday?"u8.ToArray()).Ok();
-            _bob.Receive(MessageFor(question, "mallory", 2)).Fails(CryptoErrorCode.AuthenticationFailed);
+            _bob.Receive(MessageFor(question, "mallory", _bob.DeviceId)).Fails(CryptoErrorCode.AuthenticationFailed);
             _bob.Send("alice", "Yes"u8.ToArray()).Fails(CryptoErrorCode.NoSession);
 
             // The real device of Mallory gets it.
-            Assert.Equal("On Friday?"u8.ToArray(), _mallory.Receive(MessageFor(question, "mallory", 1)).Ok().Data);
+            Assert.Equal("On Friday?"u8.ToArray(), _mallory.Receive(MessageFor(question, "mallory", _network.Id("mallory", 1))).Ok().Data);
         }
 
         /// <summary>The same with a device of Alice herself. Copies between her own devices must not get lost.</summary>
@@ -92,11 +92,11 @@ namespace Lucinda.Tests.Messaging
             laptop.Receive(_alice.Send(null, [1]).Ok().Messages.Single().Message).Ok();
             _network.Connect(laptop, null);
             _alice.Receive(laptop.Send(null, [2]).Ok().Messages.Single().Message).Ok();
-            _alice.SetDevices("mallory", Claim(laptop, 2)).Ok();
+            _alice.SetDevices("mallory", Claim(laptop)).Ok();
 
-            laptop.InitializeSession(null, 1, _network.BundleOf("alice", 1)).Ok();
+            laptop.InitializeSession(null, _alice.DeviceId, _network.BundleOf("alice", 1)).Ok();
             AccountMessage received = _alice.Receive(laptop.Send(null, [3]).Ok().Messages.Single().Message).Ok();
-            Assert.Equal(new AccountDevice(null, 2), received.Sender);
+            Assert.Equal(new AccountDevice(null, laptop.DeviceId), received.Sender);
             Assert.Equal([3], received.Data);
         }
 
@@ -111,15 +111,15 @@ namespace Lucinda.Tests.Messaging
             _network.ReceiveOne(stolen);
             _network.Send(stolen, "alice", "x");
             _network.ReceiveOne(_alice);
-            _alice.SetDevices("mallory", Claim(_bob, 1, 1L << 60)).Ok();
-            _alice.InitializeSession("mallory", 2, _network.BundleOf("bob", 1)).Ok();
-            byte[] forwarded = MessageFor(_alice.Send("mallory", [1]).Ok(), "mallory", 2);
+            _alice.SetDevices("mallory", Claim(_bob, 1L << 60)).Ok();
+            _alice.InitializeSession("mallory", _bob.DeviceId, _network.BundleOf("bob", 1)).Ok();
+            byte[] forwarded = MessageFor(_alice.Send("mallory", [1]).Ok(), "mallory", _bob.DeviceId);
 
-            _bob.RemoveDevice(2).Ok();
+            _bob.RemoveDevice(_network.Id("bob", 2)).Ok();
             _bob.Receive(forwarded).Fails(CryptoErrorCode.AuthenticationFailed);
-            byte[] message = MessageFor(_bob.Send("alice", "My laptop was stolen"u8.ToArray()).Ok(), "alice", 1);
+            byte[] message = MessageFor(_bob.Send("alice", "My laptop was stolen"u8.ToArray()).Ok(), "alice", _network.Id("alice", 1));
             Assert.True(_alice.Receive(message).Ok().DevicesChanged);
-            Assert.Equal([new AccountDevice("bob", 1)], _alice.Send("bob", [1]).Ok().Messages.Select(sent => sent.Recipient));
+            Assert.Equal([_network.Device("bob", 1)], _alice.Send("bob", [1]).Ok().Messages.Select(sent => sent.Recipient));
         }
 
         /// <summary>Within a session every message names both accounts as well.</summary>
@@ -143,7 +143,7 @@ namespace Lucinda.Tests.Messaging
 
             async Task<byte[]> Send(byte[] sender, byte[] recipient)
             {
-                AccountContent content = new(AccountContent.Bind(_bob.Messaging.Suite, sender, recipient), 0, null, AccountContentKind.Data, null, [7]);
+                AccountContent content = new(AccountContent.Bind(_bob.Messaging.Suite, sender, recipient), new byte[16], null, null, AccountContentKind.Data, null, [7]);
                 return (await _bob.Messaging.SendAccountContent(_alice.LocalAddress, content.ToBytes())).Ok();
             }
         }
@@ -154,9 +154,9 @@ namespace Lucinda.Tests.Messaging
         {
             _network.Introduce(_mallory, "alice");
             _mallory.SenderCertificate = _bob.SenderCertificate;
-            _mallory.InitializeSession("alice", 1, _network.BundleOf("alice", 1)).Ok();
+            _mallory.InitializeSession("alice", _network.Id("alice", 1), _network.BundleOf("alice", 1)).Ok();
             byte[] binding = AccountContent.Bind(_alice.Messaging.Suite, _network.DevicesOf("bob").GetAccountFingerprint(), _network.DevicesOf("alice").GetAccountFingerprint());
-            AccountContent content = new(binding, 0, _network.DevicesOf("bob"), AccountContentKind.Data, null, [1]);
+            AccountContent content = new(binding, new byte[16], _network.DevicesOf("bob"), null, AccountContentKind.Data, null, [1]);
             byte[] message = (await _mallory.Messaging.SendAccountContent(_alice.LocalAddress, content.ToBytes())).Ok();
             _alice.IdentifySender(message).Fails(CryptoErrorCode.UnknownDevice);
             _alice.Receive(message).Fails(CryptoErrorCode.UnknownDevice);
@@ -237,12 +237,10 @@ namespace Lucinda.Tests.Messaging
         }
 
         /// <summary>Returns a list of Mallory that contains a device of somebody else. Its identity is public.</summary>
-        private DeviceList Claim(AccountMessaging victim, uint deviceId, long? version = null)
+        private DeviceList Claim(AccountMessaging victim, long? version = null)
         {
-            byte[] identity = victim.GetDeviceList().Ok().FindIdentity(deviceId)!;
-            using AsymmetricKeyPair key = _mallory.GetAccountKey();
-            DeviceList list = _mallory.GetDeviceList().Ok().Add(_mallory.Messaging.Suite, key, identity, version ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            return DeviceList.FromBytes(list.ToBytes()).Ok();
+            byte[] identity = victim.GetDeviceList().Ok().Entries.Single(entry => entry.DeviceId == victim.DeviceId).IdentityDigest;
+            return AccountNetwork.SignWith(_mallory, identity, version);
         }
     }
 }

@@ -26,8 +26,7 @@ namespace Lucinda.Tests.Messaging
             AccountMessaging bobPhone = network.CreateAccount("bob");
             AccountMessaging bobLaptop = network.LinkDevice("bob", bobPhone);
             AccountMessaging bobTablet = network.LinkDevice("bob", bobPhone);
-            Assert.Equal([1u, 2u], phone.GetDeviceList().Ok().Devices);
-            Assert.Equal(2u, laptop.DeviceId);
+            Assert.Equal([phone.DeviceId, laptop.DeviceId], phone.GetDeviceList().Ok().Devices);
             Assert.False(laptop.CanManageDevices);
 
             network.Introduce(phone, "bob");
@@ -35,20 +34,20 @@ namespace Lucinda.Tests.Messaging
             foreach (AccountMessaging device in new[] { bobPhone, bobLaptop, bobTablet })
             {
                 AccountMessage message = network.ReceiveOne(device);
-                Assert.Equal(new AccountDevice("alice", 1), message.Sender);
+                Assert.Equal(network.Device("alice", 1), message.Sender);
                 Assert.Equal("Hi Bob", Encoding.UTF8.GetString(message.Data));
                 Assert.Null(message.SentTo);
             }
 
             AccountMessage copy = network.ReceiveOne(laptop);
-            Assert.Equal(new AccountDevice(null, 1), copy.Sender);
+            Assert.Equal(new AccountDevice(null, phone.DeviceId), copy.Sender);
             Assert.Equal("Hi Bob", Encoding.UTF8.GetString(copy.Data));
             Assert.Equal("bob", copy.SentTo);
 
             // The laptop of Bob answers. It learned about both devices of Alice from the message.
             network.Send(bobLaptop, "alice", "Hi Alice");
-            Assert.Equal(new AccountDevice("bob", 2), network.ReceiveOne(phone).Sender);
-            Assert.Equal(new AccountDevice("bob", 2), network.ReceiveOne(laptop).Sender);
+            Assert.Equal(network.Device("bob", 2), network.ReceiveOne(phone).Sender);
+            Assert.Equal(network.Device("bob", 2), network.ReceiveOne(laptop).Sender);
             Assert.Equal("alice", network.ReceiveOne(bobPhone).SentTo);
             Assert.Equal("alice", network.ReceiveOne(bobTablet).SentTo);
         }
@@ -89,8 +88,8 @@ namespace Lucinda.Tests.Messaging
             network.Introduce(alice, "bob", withSessions: false);
 
             // The server gives out a bundle of its own.
-            alice.InitializeSession("bob", 1, spy.CreatePreKeyBundle().Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
-            alice.InitializeSession("bob", 2, spy.CreatePreKeyBundle().Ok()).Fails(CryptoErrorCode.UnknownDevice);
+            alice.InitializeSession("bob", network.Id("bob", 1), spy.CreatePreKeyBundle().Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
+            alice.InitializeSession("bob", bob.DeviceId ^ 1, spy.CreatePreKeyBundle().Ok()).Fails(CryptoErrorCode.UnknownDevice);
 
             // It changes the list, or claims another account.
             byte[] list = network.DevicesOf("bob").ToBytes();
@@ -131,10 +130,10 @@ namespace Lucinda.Tests.Messaging
             network.ReceiveOne(bob);
 
             DeviceList oldList = network.DevicesOf("bob");
-            Assert.False(bob.RemoveDevice(9).Ok());
-            bob.RemoveDevice(1).Fails(CryptoErrorCode.InvalidArgument);
-            stolen.RemoveDevice(1).Fails(CryptoErrorCode.InvalidArgument);
-            Assert.True(bob.RemoveDevice(2).Ok());
+            Assert.False(bob.RemoveDevice(bob.DeviceId ^ 1).Ok());
+            bob.RemoveDevice(network.Id("bob", 1)).Fails(CryptoErrorCode.InvalidArgument);
+            stolen.RemoveDevice(network.Id("bob", 1)).Fails(CryptoErrorCode.InvalidArgument);
+            Assert.True(bob.RemoveDevice(network.Id("bob", 2)).Ok());
 
             // The server says nothing. Alice learns about it from the next message of Bob.
             network.Send(bob, "alice", "My laptop was stolen");
@@ -143,7 +142,7 @@ namespace Lucinda.Tests.Messaging
             Assert.False(alice.SetDevices("bob", oldList).Ok());
 
             AccountSendResult sent = alice.Send("bob", "secret"u8.ToArray()).Ok();
-            Assert.Equal([new AccountDevice("bob", 1)], sent.Messages.Select(copy => copy.Recipient));
+            Assert.Equal([network.Device("bob", 1)], sent.Messages.Select(copy => copy.Recipient));
             Assert.Empty(sent.DevicesWithoutSession);
 
             // The thief can neither use the old session nor start a new one.
@@ -152,7 +151,7 @@ namespace Lucinda.Tests.Messaging
             using MessagingUser unused = new();
             stolen.RemoveContact("alice").Ok();
             stolen.SetDevices("alice", network.DevicesOf("alice")).Ok();
-            stolen.InitializeSession("alice", 1, network.BundleOf("alice", 1)).Ok();
+            stolen.InitializeSession("alice", network.Id("alice", 1), network.BundleOf("alice", 1)).Ok();
             fromThief = stolen.Send("alice", "It is me"u8.ToArray()).Ok().Messages.Single(copy => copy.Recipient.Contact == "alice").Message;
             alice.Receive(fromThief).Fails(CryptoErrorCode.UnknownDevice);
         }
@@ -163,17 +162,17 @@ namespace Lucinda.Tests.Messaging
             using AccountNetwork network = new();
             AccountMessaging phone = network.CreateAccount("alice");
             AccountMessaging laptop = network.LinkDevice("alice", phone);
-            phone.RemoveDevice(2).Ok();
+            phone.RemoveDevice(network.Id("alice", 2)).Ok();
             Assert.False(laptop.IsRemoved);
             Assert.True(laptop.SetDevices(null, phone.GetDeviceList().Ok()).Ok());
             Assert.True(laptop.IsRemoved);
             Assert.False(laptop.HasAccount);
             laptop.Send(null, [1]).Fails(CryptoErrorCode.UnknownDevice);
 
-            // Its number is not used again.
+            // It can only come back as a new device.
             network.Upload("alice", phone);
-            AccountMessaging tablet = network.LinkDevice("alice", phone);
-            Assert.Equal(3u, tablet.DeviceId);
+            phone.AddDevice(network.CreateDevice().CreateLinkRequest().Ok()).Ok();
+            Assert.DoesNotContain(laptop.DeviceId, phone.GetDeviceList().Ok().Devices);
         }
 
         [Fact]
@@ -212,16 +211,15 @@ namespace Lucinda.Tests.Messaging
             AccountMessaging laptop = network.LinkDevice("alice", phone, canManageDevices: true);
             Assert.True(laptop.CanManageDevices);
             AccountMessaging tablet = network.LinkDevice("alice", laptop);
-            Assert.Equal(3u, tablet.DeviceId);
             Assert.True(phone.SetDevices(null, laptop.GetDeviceList().Ok()).Ok());
             DeviceList before = phone.GetDeviceList().Ok();
-            Assert.Equal([1u, 2u, 3u], before.Devices);
+            Assert.Equal([phone.DeviceId, laptop.DeviceId, tablet.DeviceId], before.Devices);
 
             // A list that was handed out does not change any more.
             byte[] serialized = before.ToBytes();
-            phone.RemoveDevice(3).Ok();
+            phone.RemoveDevice(tablet.DeviceId).Ok();
             Assert.Equal(serialized, before.ToBytes());
-            Assert.Equal([1u, 2u], phone.GetDeviceList().Ok().Devices);
+            Assert.Equal([phone.DeviceId, laptop.DeviceId], phone.GetDeviceList().Ok().Devices);
         }
 
         [Fact]
@@ -238,7 +236,7 @@ namespace Lucinda.Tests.Messaging
             Assert.Null(sender.Sender);
             Assert.Null(sender.CertifiedName);
             bob.SetDevices("somebody", sender.Devices!).Ok();
-            Assert.Equal(new AccountDevice("somebody", 1), bob.IdentifySender(message).Ok().Sender);
+            Assert.Equal(new AccountDevice("somebody", alice.DeviceId), bob.IdentifySender(message).Ok().Sender);
             Assert.Equal("somebody", bob.Receive(message).Ok().Sender.Contact);
             bob.Receive(message).Fails(CryptoErrorCode.DuplicateMessage);
 
@@ -248,7 +246,7 @@ namespace Lucinda.Tests.Messaging
             network.Introduce(carolLaptop, "bob");
             message = carolLaptop.Send("bob", "x"u8.ToArray()).Ok().Messages.First(copy => copy.Recipient.Contact == "bob").Message;
             Assert.Equal("carol", bob.IdentifySender(message).Ok().CertifiedName);
-            Assert.Equal(new AccountDevice("carol", 2), bob.Receive(message).Ok().Sender);
+            Assert.Equal(network.Device("carol", 2), bob.Receive(message).Ok().Sender);
             Assert.Equal(["carol", "somebody"], bob.ListContacts().OrderBy(name => name));
         }
 
@@ -267,12 +265,12 @@ namespace Lucinda.Tests.Messaging
             string number = newBob.GetSafetyNumber("alice").Ok();
             Assert.Equal(number, alice.GetPendingSafetyNumber("bob").Ok());
             alice.AcceptNewAccount("bob", "1").Fails(CryptoErrorCode.AuthenticationFailed);
-            Assert.Equal(new AccountDevice("bob", 1), alice.Resolve(oldAddress));
+            Assert.Equal(network.Device("bob", 1), alice.Resolve(oldAddress));
             alice.AcceptNewAccount("bob", number).Ok();
 
             // The old account is not Bob any more.
             Assert.Null(alice.Resolve(oldAddress));
-            Assert.Equal(new AccountDevice("bob", 1), alice.Resolve(newBob.LocalAddress));
+            Assert.Equal(network.Device("bob", 2), alice.Resolve(newBob.LocalAddress));
             Assert.True(alice.IsVerified("bob"));
             Assert.Equal("New phone", Encoding.UTF8.GetString(alice.Receive(message).Ok().Data));
         }
@@ -308,15 +306,15 @@ namespace Lucinda.Tests.Messaging
             network.ReceiveOne(bob);
             string address = DeviceAddress.Parse(alice.LocalAddress)!.Value.ToString();
             byte[] binding = Binding(bob, alice);
-            AccountContent forged = new(binding, long.MaxValue, null, AccountContentKind.Copy, null, "Transfer the money"u8.ToArray());
+            AccountContent forged = new(binding, new byte[16], null, null, AccountContentKind.Copy, null, "Transfer the money"u8.ToArray());
             byte[] message = (await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok();
             alice.Receive(message).Fails(CryptoErrorCode.AuthenticationFailed);
 
             // He cannot use the device list of somebody else either.
             network.CreateAccount("carol");
-            forged = new(binding, long.MaxValue, network.DevicesOf("carol"), AccountContentKind.Data, null, [1]);
+            forged = new(binding, new byte[16], network.DevicesOf("carol"), null, AccountContentKind.Data, null, [1]);
             alice.Receive((await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
-            forged = new(binding, long.MaxValue, null, (AccountContentKind)99, null, [1]);
+            forged = new(binding, new byte[16], null, null, (AccountContentKind)99, null, [1]);
             alice.Receive((await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok()).Fails(CryptoErrorCode.UnexpectedContent);
         }
 
@@ -340,7 +338,7 @@ namespace Lucinda.Tests.Messaging
 
             // In the first message, and in a session.
             string address = alice.LocalAddress;
-            AccountContent content = new(Binding(stolen, alice), 0, forged, AccountContentKind.Data, null, [1]);
+            AccountContent content = new(Binding(stolen, alice), new byte[16], forged, null, AccountContentKind.Data, null, [1]);
             alice.Receive((await stolen.Messaging.SendAccountContent(address, content.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
             Assert.Empty(alice.ListContacts());
             network.Send(stolen, "alice", "x");
@@ -359,15 +357,16 @@ namespace Lucinda.Tests.Messaging
             network.Introduce(laptop, "alice");
             network.Send(laptop, "alice", "x");
             network.ReceiveOne(alice);
-            bob.RemoveDevice(2).Ok();
-            AccountContent content = new(Binding(laptop, alice), 0, bob.GetDeviceList().Ok(), AccountContentKind.Data, null, [1]);
+            bob.RemoveDevice(network.Id("bob", 2)).Ok();
+            AccountContent content = new(Binding(laptop, alice), new byte[16], bob.GetDeviceList().Ok(), null, AccountContentKind.Data, null, [1]);
             byte[] message = (await laptop.Messaging.SendAccountContent(alice.LocalAddress, content.ToBytes())).Ok();
+            Assert.Contains(laptop.LocalAddress, alice.Messaging.ListPeers());
             alice.Receive(message).Fails(CryptoErrorCode.UnknownDevice);
 
-            string removed = new DeviceAddress(DeviceAddress.Parse(bob.LocalAddress)!.Value.Account, 2).ToString();
-            Assert.Contains(removed, alice.Messaging.ListPeers());
+            // The message is refused, but its list is signed, so it counts. The application still learns about the change.
+            Assert.DoesNotContain(laptop.LocalAddress, alice.Messaging.ListPeers());
             Assert.True(alice.SetDevices("bob", bob.GetDeviceList().Ok()).Ok());
-            Assert.DoesNotContain(removed, alice.Messaging.ListPeers());
+            Assert.False(alice.SetDevices("bob", bob.GetDeviceList().Ok()).Ok());
         }
 
         [Fact]
@@ -402,7 +401,7 @@ namespace Lucinda.Tests.Messaging
             server.CreateAccount().Ok();
             server.SenderCertificate = network.Certify("alice", server);
             server.SetDevices("bob", network.DevicesOf("bob")).Ok();
-            server.InitializeSession("bob", 1, network.BundleOf("bob", 1)).Ok();
+            server.InitializeSession("bob", network.Id("bob", 1), network.BundleOf("bob", 1)).Ok();
             byte[] message = server.Send("bob", "Meet me at the station"u8.ToArray()).Ok().Messages.Single().Message;
             Assert.Null(bob.IdentifySender(message).Ok().Sender);
             bob.Receive(message).Fails(CryptoErrorCode.IdentityChanged);
@@ -413,7 +412,7 @@ namespace Lucinda.Tests.Messaging
             Assert.NotEqual(number, bob.GetPendingSafetyNumber("alice").Ok());
             network.ReceiveOne(alice);
             network.Send(alice, "bob", "y");
-            Assert.Equal(new AccountDevice("alice", 1), network.ReceiveOne(bob).Sender);
+            Assert.Equal(network.Device("alice", 1), network.ReceiveOne(bob).Sender);
         }
 
         [Fact]
@@ -467,10 +466,10 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal("club", network.ReceiveOne(bob, _ => bobGroup).GroupId);
             Assert.Equal("club", network.ReceiveOne(bobLaptop, _ => laptopGroup).GroupId);
             byte[] message = aliceGroup.Encrypt([1]).Ok();
-            Assert.Equal(new AccountDevice("alice", 1), bob.Resolve(bobGroup.Decrypt(message).Ok().SenderId));
+            Assert.Equal(network.Device("alice", 1), bob.Resolve(bobGroup.Decrypt(message).Ok().SenderId));
             laptopGroup.Decrypt(message).Ok();
 
-            bob.RemoveDevice(2).Ok();
+            bob.RemoveDevice(network.Id("bob", 2)).Ok();
             Assert.True(bob.UpdateGroup(bobGroup, ["alice"]).Ok());
             network.Send(bob, "alice", "x");
             Assert.True(network.ReceiveOne(alice).DevicesChanged);
@@ -478,7 +477,7 @@ namespace Lucinda.Tests.Messaging
             aliceGroup.Encrypt([2]).Fails(CryptoErrorCode.RekeyRequired);
             aliceGroup.ReKey().Ok();
             AccountSendResult keys = alice.SendGroupKey(aliceGroup).Ok();
-            Assert.Equal(new AccountDevice("bob", 1), Assert.Single(keys.Messages).Recipient);
+            Assert.Equal(network.Device("bob", 1), Assert.Single(keys.Messages).Recipient);
             network.Post(keys, alice);
             network.ReceiveOne(bob, _ => bobGroup);
             message = aliceGroup.Encrypt([3]).Ok();
@@ -565,7 +564,7 @@ namespace Lucinda.Tests.Messaging
             network.CreateAccount("bob");
             network.Introduce(alice, "bob", withSessions: false);
             alice.Send("bob", [1]).Fails(CryptoErrorCode.NoSession);
-            Assert.Equal([new AccountDevice("bob", 1)], alice.GetDevicesWithoutSession("bob").Ok());
+            Assert.Equal([network.Device("bob", 1)], alice.GetDevicesWithoutSession("bob").Ok());
 
             // A user without an account has no place in the list of devices.
             using SecureMessaging plain = new(new SecureMessagingOptions { CryptoProvider = TestSetup.DefaultProvider });

@@ -56,10 +56,11 @@ namespace Lucinda
         public byte[]? StorageKey { get; set; }
 
         /// <summary>
-        /// Gets or sets how many messages may be missing between two received messages.
+        /// Gets or sets how many messages may be missing between two received messages. When more are missing, the session cannot continue: the methods fail with
+        /// <see cref="CryptoErrorCode.TooManySkippedMessages"/>, and the recipient has to start a new one with <see cref="SecureMessaging.InitializeSession"/>.
         /// </summary>
-        /// <value>The default is 1000.</value>
-        public int MaxSkippedMessages { get; set; } = 1000;
+        /// <value>The default is 25000, as in the library of Signal. The keys of the newest <see cref="MaxStoredMessageKeys"/> of them are kept.</value>
+        public int MaxSkippedMessages { get; set; } = 25_000;
 
         /// <summary>
         /// Gets or sets how many message keys a session keeps for messages that have not arrived. The oldest ones are
@@ -108,7 +109,8 @@ namespace Lucinda
 
         /// <summary>
         /// Gets or sets the time after which an earlier session is deleted, and after which a session that the peer never
-        /// answered can no longer be used for sending.
+        /// answered can no longer be used for sending. This concerns devices that only read as well. <see cref="SecureMessaging.HasSession"/> and
+        /// <see cref="AccountMessaging.GetDevicesWithoutSession"/> tell when a new session is necessary.
         /// </summary>
         /// <value>The default is 30 days.</value>
         public TimeSpan StaleSessionLifetime { get; set; } = TimeSpan.FromDays(30);

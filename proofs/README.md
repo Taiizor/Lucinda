@@ -37,4 +37,8 @@ the protocol description lists it.
 - The models do not show that the sender of a message stays hidden.
 - In the handshake every bundle has a one-time pre-key.
 - `devices.pv`, `accounts.pv` and `group.pv` are only checked against one attacker each. For groups this is one outside of the group, not a malicious member.
+- In `devices.pv` only the phone has the key of the account, and it removes one device. The rules for two devices that change the list without knowing of each other are not covered. A simulation with
+  random changes, wrong clocks and full disks checks that everybody agrees on the devices in the end
+  ([ManagerSimulationTests](../tests/Lucinda.Tests/Messaging/ManagerSimulationTests.cs)).
+- In `group.pv` the members get the sender key over a channel that nobody can read. `handshake.pv` and `accounts.pv` are about these channels.
 - `accounts.pv` gives every honest account one device, and the keys of the sessions come from nowhere. `handshake.pv` shows that only the two devices know them.

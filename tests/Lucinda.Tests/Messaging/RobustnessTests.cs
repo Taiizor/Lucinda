@@ -682,6 +682,35 @@ namespace Lucinda.Tests.Messaging
             bob.Decrypt(late).Fails(CryptoErrorCode.NoSession);
         }
 
+        /// <summary>The clock is a year ahead for a moment. The keys from then must not stay for a year.</summary>
+        [Fact]
+        public void WrongClock_DoesNotKeepKeysForAYear()
+        {
+            TestClock clock = new();
+            GroupSessionOptions options = Options();
+            options.Clock = clock.Read;
+            using MessagingUser user = new(clock: clock);
+            byte[] expected = Key();
+            clock.Advance(TimeSpan.FromDays(365));
+            byte[] early = Key();
+            Assert.NotEqual(expected, early);
+            using GroupSession group = Group("alice", "bob", options);
+            Assert.Equal(early, Key());
+            clock.Advance(TimeSpan.FromDays(-365));
+            byte[] later = Key();
+            Assert.NotEqual(early, later);
+            Assert.Equal(later, Key());
+            Assert.True(group.IsRekeyRequired);
+            group.Encrypt([1]).Fails(CryptoErrorCode.RekeyRequired);
+            group.ReKey().Ok();
+            group.Encrypt([1]).Ok();
+
+            byte[] Key()
+            {
+                return user.Messaging.CreatePreKeyPublication(0).Ok().TakeBundle().SignedPreKey.AgreementKey;
+            }
+        }
+
         [Fact]
         public void RepeatedSenderKey_HelpsAMemberWhoMissedTooMuch()
         {

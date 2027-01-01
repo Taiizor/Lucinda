@@ -15,19 +15,25 @@ namespace Lucinda.Protocol.Accounts
     /// <param name="Name">What the local user calls the account.</param>
     /// <param name="AccountDigest">The digest of the account.</param>
     /// <param name="List">
-    /// The latest known device list, or <c>null</c> when only another own device has seen it. It is kept as it was signed, so it can contain devices from
-    /// <see cref="Removed"/>. Use <see cref="Devices"/> to find out which devices count.
+    /// The newest known device list, or <c>null</c> when only another own device has seen it. It can contain devices that another list names as removed. Use
+    /// <see cref="Devices"/> to find out which devices count.
     /// </param>
+    /// <remarks>
+    /// Two devices that manage an account can change the list without knowing of each other, and then there are two lists. Everybody uses the devices of the newest one. But a removal counts
+    /// no matter in which list it is, and a device with the key of the account combines both lists into a new one.
+    /// </remarks>
     internal sealed record Contact(string Name, byte[] AccountDigest, DeviceList? List)
     {
-        /// <summary>A limit for the memory that the list of a contact can use up. An account has far fewer devices.</summary>
-        private const int MaxRemoved = 256;
-
         /// <summary>Gets a value indicating whether the user has compared the safety number.</summary>
         public bool IsVerified { get; init; }
 
         /// <summary>Gets the identity of the other own device that has reported the comparison, or <c>null</c> when it happened on this one.</summary>
         public byte[]? VerifiedBy { get; init; }
+
+        /// <summary>
+        /// Gets the identity of the other own device that has reported which account the name belongs to, or <c>null</c> when this device knows it from the server or from the user.
+        /// </summary>
+        public byte[]? ReportedBy { get; init; }
 
         /// <summary>Gets the device list of a different account that used the name, if any.</summary>
         public DeviceList? Pending { get; init; }
@@ -35,21 +41,28 @@ namespace Lucinda.Protocol.Accounts
         /// <summary>Gets a value indicating whether the devices have changed, and the application may not know it yet.</summary>
         public bool HasNewDevices { get; init; }
 
-        /// <summary>Gets for each device the version of the own device list that it has.</summary>
-        public IReadOnlyDictionary<uint, long> Acknowledged { get; init; } = new Dictionary<uint, long>();
+        /// <summary>Gets a list that is not the newest one, but contains something that the newest one lacks.</summary>
+        public DeviceList? Other { get; init; }
 
-        /// <summary>
-        /// Gets the identities of devices that were in an earlier list, and then missing. They never come back: somebody who signs a new list on the basis of an old
-        /// one would otherwise bring back a stolen device. A device that is added again gets a new identity.
-        /// </summary>
+        /// <summary>Gets what the devices of the account know.</summary>
+        public IReadOnlyDictionary<uint, DeviceKnowledge> Knowledge { get; init; } = new Dictionary<uint, DeviceKnowledge>();
+
+        /// <summary>Gets the devices that any list has named as removed, see <see cref="DeviceEntry.GetRemovedId"/>.</summary>
         public IReadOnlyList<byte[]> Removed { get; init; } = [];
 
         /// <summary>Gets the devices of the account.</summary>
-        public IEnumerable<DeviceEntry> Devices => List?.Entries.Where(entry => !WasRemoved(entry.IdentityDigest)) ?? [];
+        public IEnumerable<DeviceEntry> Devices => List?.Entries.Where(entry => !entry.IsIn(Removed)) ?? [];
+
+        /// <summary>Gets the devices that a device with the key of the account puts into the next list.</summary>
+        public IEnumerable<DeviceEntry> CombinedDevices => Devices.Concat(MissingDevices(List!, Other, Removed));
+
+        /// <summary>Gets a value indicating whether the newest list lacks something.</summary>
+        public bool NeedsSignature => List != null &&
+            (Other != null || Devices.Count() < List.Entries.Count || (List.Removed.Count < DeviceList.MaxRemoved && Removed.Any(id => !Contains(List.Removed, id))));
 
         public static Contact Create(SuiteContext suite, string name, DeviceList devices)
         {
-            return new Contact(name, devices.GetAccountDigest(suite), devices);
+            return new Contact(name, devices.GetAccountDigest(suite), devices) { Removed = devices.Removed };
         }
 
         public uint? FindDevice(byte[] identityDigest)
@@ -64,36 +77,73 @@ namespace Lucinda.Protocol.Accounts
 
         public bool WasRemoved(byte[] identityDigest)
         {
-            return Removed.Any(removed => CryptoHelpers.ConstantTimeEquals(removed, identityDigest));
+            return new DeviceEntry(identityDigest).IsIn(Removed);
         }
 
-        /// <summary>
-        /// Remembers which device list a device has. A late message can bring back an earlier version. Then the list is only sent once more.
-        /// </summary>
-        public Contact WithAcknowledged(uint deviceId, long version)
+        /// <summary>Changes what is known about a device.</summary>
+        public Contact WithKnowledge(uint deviceId, Func<DeviceKnowledge, DeviceKnowledge> change)
         {
-            return Acknowledged.GetValueOrDefault(deviceId) == version
-                ? this
-                : this with { Acknowledged = new Dictionary<uint, long>(Acknowledged) { [deviceId] = version } };
+            DeviceKnowledge known = Knowledge.GetValueOrDefault(deviceId) ?? DeviceKnowledge.None;
+            DeviceKnowledge next = change(known);
+            return next == known ? this : this with { Knowledge = new Dictionary<uint, DeviceKnowledge>(Knowledge) { [deviceId] = next } };
         }
 
-        /// <summary>Takes over a device list of the same account when it is newer.</summary>
-        public Contact WithDevices(DeviceList? devices)
+        /// <summary>Takes over what a device list of the same account says.</summary>
+        public Contact WithDevices(DeviceList? list)
         {
-            if (devices == null || (List != null && devices.Version <= List.Version))
+            if (list == null || list.HasSameContentAs(List) || list.HasSameContentAs(Other))
             {
                 return this;
             }
 
-            byte[][] gone = [.. Devices.Select(entry => entry.IdentityDigest).Where(identity => devices.FindDevice(identity) == null)];
-            Contact next = this with { List = devices, HasNewDevices = true, Removed = [.. Removed.Concat(gone).TakeLast(MaxRemoved)] };
+            bool isNewer = list.IsNewerThan(List);
+            DeviceList newest = isNewer ? list : List!;
+            DeviceList[] candidates = [.. new[] { isNewer ? List : list, Other }.OfType<DeviceList>()];
+            List<byte[]> all = [.. Removed];
+            all.AddRange(list.Removed.Where(id => !Contains(all, id)));
 
-            // The identity counts, because two devices that manage the account at the same time can give the same number to different devices.
-            return next with
+            // When the account has started again after a list, devices that only this list contains do not belong to it any more.
+            foreach (DeviceEntry entry in candidates.Where(candidate => candidate.Version < newest.Start).SelectMany(candidate => MissingDevices(newest, candidate, all)).ToArray())
             {
-                Acknowledged = new Dictionary<uint, long>(Acknowledged.Where(pair =>
-                    FindIdentity(pair.Key) is { } identity && CryptoHelpers.ConstantTimeEquals(next.FindIdentity(pair.Key), identity))),
-            };
+                all.Add(DeviceEntry.GetRemovedId(entry.IdentityDigest));
+            }
+
+            byte[][] removed = [.. all.TakeLast(DeviceList.MaxRemoved)];
+            DeviceList? other = null;
+            foreach (DeviceList candidate in candidates)
+            {
+                if (candidate.IsNewerThan(other) &&
+                    (MissingDevices(newest, candidate, removed).Any() || candidate.Removed.Any(id => !Contains(newest.Removed, id))))
+                {
+                    other = candidate;
+                }
+            }
+
+            Contact next = this with { List = newest, Other = other, Removed = removed };
+            bool isChanged = isNewer || next.Devices.Count() != Devices.Count();
+            return !isChanged && other == Other && removed.Length == Removed.Count
+                ? this
+                : next with
+                {
+                    HasNewDevices = HasNewDevices || isChanged,
+                    Knowledge = Describe(next, tellsOther: other != null && other != Other),
+                };
+        }
+
+        /// <summary>Keeps what is known about the remaining devices. When there are two lists now, all devices should get the second one as well, because one of them may be able to combine both.</summary>
+        private Dictionary<uint, DeviceKnowledge> Describe(Contact next, bool tellsOther)
+        {
+            Dictionary<uint, DeviceKnowledge> knowledge = [];
+            foreach (uint deviceId in next.Devices.Select(entry => entry.DeviceId))
+            {
+                DeviceKnowledge? known = Knowledge.GetValueOrDefault(deviceId);
+                if (known != null || tellsOther)
+                {
+                    knowledge.Add(deviceId, (known ?? DeviceKnowledge.None) with { NeedsList = tellsOther || known?.NeedsList == true });
+                }
+            }
+
+            return knowledge;
         }
 
         public byte[] Serialize(SuiteContext suite)
@@ -104,20 +154,22 @@ namespace Lucinda.Protocol.Accounts
                 .Text(Name)
                 .Raw(AccountDigest)
                 .Optional(List?.ToBytes())
+                .Optional(Other?.ToBytes())
                 .Bool(IsVerified)
                 .Optional(VerifiedBy)
+                .Optional(ReportedBy)
                 .Optional(Pending?.ToBytes())
                 .Bool(HasNewDevices)
-                .UInt32((uint)Acknowledged.Count);
-            foreach (KeyValuePair<uint, long> pair in Acknowledged)
+                .UInt32((uint)Knowledge.Count);
+            foreach (KeyValuePair<uint, DeviceKnowledge> pair in Knowledge)
             {
-                writer.UInt32(pair.Key).Int64(pair.Value);
+                writer.UInt32(pair.Key).Optional(pair.Value.OwnList).Optional(pair.Value.SentList).Bool(pair.Value.NeedsList);
             }
 
             writer.UInt32((uint)Removed.Count);
-            foreach (byte[] identity in Removed)
+            foreach (byte[] id in Removed)
             {
-                writer.Raw(identity);
+                writer.Raw(id);
             }
 
             return writer.ToArray();
@@ -129,36 +181,76 @@ namespace Lucinda.Protocol.Accounts
             suite.ReadHeader(reader);
             string name = reader.Text(int.MaxValue);
             byte[] digest = reader.Raw(PublicIdentity.DigestSize);
-            byte[]? devices = reader.Optional();
+            DeviceList? list = ReadList(reader);
+            DeviceList? other = ReadList(reader);
             bool isVerified = reader.Bool();
             byte[]? verifiedBy = reader.Optional();
-            byte[]? pending = reader.Optional();
+            byte[]? reportedBy = reader.Optional();
+            DeviceList? pending = ReadList(reader);
             bool hasNewDevices = reader.Bool();
-            Dictionary<uint, long> acknowledged = [];
-            for (int i = reader.Count(12); i > 0; i--)
+            Dictionary<uint, DeviceKnowledge> knowledge = [];
+            for (int i = reader.Count(7); i > 0; i--)
             {
-                if (!acknowledged.TryAdd(reader.UInt32(), reader.Int64()))
+                if (!knowledge.TryAdd(reader.UInt32(), new DeviceKnowledge(reader.Optional(), reader.Optional(), reader.Bool())))
                 {
                     throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The contact contains a device twice.");
                 }
             }
 
-            byte[][] removed = new byte[reader.Count(PublicIdentity.DigestSize)][];
+            byte[][] removed = new byte[reader.Count(DeviceEntry.RemovedIdSize)][];
             for (int i = 0; i < removed.Length; i++)
             {
-                removed[i] = reader.Raw(PublicIdentity.DigestSize);
+                removed[i] = reader.Raw(DeviceEntry.RemovedIdSize);
             }
 
             reader.End();
-            return new Contact(name, digest, devices == null ? null : DeviceList.Read(devices))
+            return new Contact(name, digest, list)
             {
+                Other = other,
                 IsVerified = isVerified,
                 VerifiedBy = verifiedBy,
-                Pending = pending == null ? null : DeviceList.Read(pending),
+                ReportedBy = reportedBy,
+                Pending = pending,
                 HasNewDevices = hasNewDevices,
-                Acknowledged = acknowledged,
+                Knowledge = knowledge,
                 Removed = removed,
             };
+        }
+
+        private static DeviceList? ReadList(WireReader reader)
+        {
+            byte[]? list = reader.Optional();
+            return list == null ? null : DeviceList.Read(list);
+        }
+
+        private static IEnumerable<DeviceEntry> MissingDevices(DeviceList newest, DeviceList? other, IReadOnlyList<byte[]> removed)
+        {
+            return other == null ? [] : other.Entries.Where(entry => !entry.IsIn(removed) && !newest.Entries.Contains(entry));
+        }
+
+        private static bool Contains(IReadOnlyList<byte[]> ids, byte[] id)
+        {
+            return ids.Any(other => other.AsSpan().SequenceEqual(id));
+        }
+    }
+
+    /// <summary>What a device of an account knows about the lists of both accounts. The values are <see cref="DeviceList.Id"/>.</summary>
+    /// <param name="OwnList">The list of the local account that the device has.</param>
+    /// <param name="SentList">The list of its own account in the last message of the device, or <c>null</c> when it had none, because it knows that the local device has the same one.</param>
+    /// <param name="NeedsList">Whether the next message to the device should contain a list of its own account.</param>
+    internal sealed record DeviceKnowledge(byte[]? OwnList, byte[]? SentList, bool NeedsList)
+    {
+        public static DeviceKnowledge None { get; } = new(null, null, false);
+
+        public bool Equals(DeviceKnowledge? other)
+        {
+            return other != null && NeedsList == other.NeedsList
+                && CryptoHelpers.ConstantTimeEquals(OwnList, other.OwnList) && CryptoHelpers.ConstantTimeEquals(SentList, other.SentList);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(OwnList?[0], SentList?[0], NeedsList);
         }
     }
 }

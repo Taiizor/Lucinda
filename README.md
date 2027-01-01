@@ -161,8 +161,13 @@ static void Send(AccountMessaging phone, Action<AccountDevice, byte[]> transport
 }
 ```
 
-The server stores the device lists and the pre-keys. It cannot add a device, and it cannot hide that one was removed, because the lists also travel in the messages. A removed device never comes back,
-not even with the next list of another device that did not know about it.
+The server stores the device lists and the pre-keys. It cannot add a device, and it cannot hide for long that one was removed, because the lists also travel in the messages. A removed device never comes
+back, not even with the next list of another device that did not know about it.
+
+- Before sending, get the lists of the contact and of the own account from the server, and pass them to `SetDevices`. Then call `GetDevicesWithoutSession`, and start the sessions that are missing. A device that
+  has not answered for 30 days needs a new one, too.
+- When `SetDevices` returns `true`, or a message says `DevicesChanged` or `OwnDevicesChanged`, call `UpdateGroup` for the groups. After a change of the own devices also upload `GetDeviceList`.
+- The server should only replace a list with a newer one (`IsNewerThan`). When two devices have changed the list at the same time, each gets the other list with `SetDevices`, and combines both.
 
 Only give the key of the account (`canManageDevices`) to devices that you can protect well. When a device without it is stolen, `RemoveDevice` is enough. Whoever steals and unlocks a device **with** the
 key can sign device lists like the user, so removing it does not help for long. The user then needs a new account, and contacts have to compare the safety number again.

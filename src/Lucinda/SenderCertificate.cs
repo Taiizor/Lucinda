@@ -26,11 +26,12 @@ namespace Lucinda
         private readonly CipherSuite _suite;
         private readonly byte[] _signature;
 
-        private SenderCertificate(CipherSuite suite, string userId, byte[] identityDigest, long expiresAt, byte[] signature)
+        private SenderCertificate(CipherSuite suite, string userId, byte[] identityDigest, long deviceListVersion, long expiresAt, byte[] signature)
         {
             _suite = suite;
             UserId = userId;
             IdentityDigest = identityDigest;
+            DeviceListVersion = deviceListVersion;
             ExpiresAt = DateTimeOffset.FromUnixTimeSeconds(expiresAt);
             _signature = signature;
         }
@@ -43,12 +44,15 @@ namespace Lucinda
 
         internal byte[] IdentityDigest { get; }
 
+        /// <summary>Gets the version of the device list that the server knew, or zero when the certificate is for a single identity.</summary>
+        internal long DeviceListVersion { get; }
+
         /// <summary>Serializes the certificate.</summary>
         /// <returns>The serialized certificate.</returns>
         public byte[] ToBytes()
         {
             using WireWriter writer = new();
-            return writer.Raw(SignedPart(_suite, UserId, IdentityDigest, ExpiresAt.ToUnixTimeSeconds())).Vector(_signature).ToArray();
+            return writer.Raw(SignedPart(_suite, UserId, IdentityDigest, DeviceListVersion, ExpiresAt.ToUnixTimeSeconds())).Vector(_signature).ToArray();
         }
 
         /// <summary>Reads a serialized certificate. Recipients verify the signature later, when they get a message with it.</summary>
@@ -65,12 +69,13 @@ namespace Lucinda
             SuiteContext suite,
             string userId,
             byte[] identityDigest,
+            long deviceListVersion,
             DateTimeOffset expiresAt,
             byte[] privateKey)
         {
             long expires = expiresAt.ToUnixTimeSeconds();
-            byte[] signature = suite.Signer.Sign(privateKey, SignaturePurpose, SignedPart(suite.Id, userId, identityDigest, expires));
-            return new SenderCertificate(suite.Id, userId, identityDigest, expires, signature);
+            byte[] signature = suite.Signer.Sign(privateKey, SignaturePurpose, SignedPart(suite.Id, userId, identityDigest, deviceListVersion, expires));
+            return new SenderCertificate(suite.Id, userId, identityDigest, deviceListVersion, expires, signature);
         }
 
         internal static SenderCertificate Read(byte[] data)
@@ -84,13 +89,14 @@ namespace Lucinda
 
             string userId = Guarded.RequireName(reader.Text(), nameof(userId));
             byte[] identityDigest = reader.Raw(PublicIdentity.DigestSize);
+            long deviceListVersion = reader.Int64();
             long expiresAt = reader.Int64();
             if (expiresAt < 0 || expiresAt > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
             {
                 throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The certificate has an invalid time.");
             }
 
-            SenderCertificate certificate = new(suite, userId, identityDigest, expiresAt, reader.Vector(MaxSignatureSize));
+            SenderCertificate certificate = new(suite, userId, identityDigest, deviceListVersion, expiresAt, reader.Vector(MaxSignatureSize));
             reader.End();
             return certificate;
         }
@@ -102,10 +108,10 @@ namespace Lucinda
                 && now < ExpiresAt
                 && CryptoHelpers.ConstantTimeEquals(IdentityDigest, identityDigest)
                 && trustedKeys.Any(key => suite.Signer.Verify(
-                    key, SignaturePurpose, SignedPart(_suite, UserId, IdentityDigest, ExpiresAt.ToUnixTimeSeconds()), _signature));
+                    key, SignaturePurpose, SignedPart(_suite, UserId, IdentityDigest, DeviceListVersion, ExpiresAt.ToUnixTimeSeconds()), _signature));
         }
 
-        private static byte[] SignedPart(CipherSuite suite, string userId, byte[] identityDigest, long expiresAt)
+        private static byte[] SignedPart(CipherSuite suite, string userId, byte[] identityDigest, long deviceListVersion, long expiresAt)
         {
             using WireWriter writer = new();
             return writer
@@ -114,6 +120,7 @@ namespace Lucinda
                 .Byte(CertificateType)
                 .Text(userId)
                 .Raw(identityDigest)
+                .Int64(deviceListVersion)
                 .Int64(expiresAt)
                 .ToArray();
         }
@@ -165,10 +172,13 @@ namespace Lucinda
         /// <returns>The certificate for the user.</returns>
         public CryptoResult<SenderCertificate> Issue(string userId, PreKeyPublication publication, NameClaim claim, byte[] privateKey, TimeSpan lifetime)
         {
-            return Issue(userId, publication?.Suite, claim, () => (publication!.GetIdentity(_suite).Digest, publication.SigningKey), privateKey, lifetime);
+            return Issue(userId, publication?.Suite, claim, () => (publication!.GetIdentity(_suite).Digest, publication.SigningKey, 0), privateKey, lifetime);
         }
 
-        /// <summary>Certifies an account with all of its devices, for <see cref="AccountMessaging"/>.</summary>
+        /// <summary>
+        /// Certifies an account with all of its devices, for <see cref="AccountMessaging"/>. Recipients who do not know the account yet reject devices with an older list than this one, so create
+        /// new certificates when a device was removed.
+        /// </summary>
         /// <param name="userId">The name of the user, which the server has checked.</param>
         /// <param name="devices">The device list that this user has uploaded.</param>
         /// <param name="claim">The result of <see cref="AccountMessaging.ClaimName"/>, which shows that the uploaded list really belongs to this user.</param>
@@ -177,14 +187,14 @@ namespace Lucinda
         /// <returns>The certificate for all devices of the user.</returns>
         public CryptoResult<SenderCertificate> Issue(string userId, DeviceList devices, NameClaim claim, byte[] privateKey, TimeSpan lifetime)
         {
-            return Issue(userId, devices?.Suite, claim, () => (devices!.Verify(_suite).GetAccountDigest(_suite), devices.AccountKey), privateKey, lifetime);
+            return Issue(userId, devices?.Suite, claim, () => (devices!.Verify(_suite).GetAccountDigest(_suite), devices.AccountKey, devices.Version), privateKey, lifetime);
         }
 
         private CryptoResult<SenderCertificate> Issue(
             string userId,
             CipherSuite? suite,
             NameClaim claim,
-            Func<(byte[] Digest, byte[] PublicKey)> owner,
+            Func<(byte[] Digest, byte[] PublicKey, long DeviceListVersion)> owner,
             byte[] privateKey,
             TimeSpan lifetime)
         {
@@ -201,9 +211,9 @@ namespace Lucinda
                     throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The lifetime must be between 0 and 366 days.");
                 }
 
-                (byte[] digest, byte[] publicKey) = owner();
+                (byte[] digest, byte[] publicKey, long deviceListVersion) = owner();
                 claim.Verify(_suite, userId, digest, publicKey);
-                return SenderCertificate.Create(_suite, userId, digest, Clock() + lifetime, privateKey);
+                return SenderCertificate.Create(_suite, userId, digest, deviceListVersion, Clock() + lifetime, privateKey);
             });
         }
     }

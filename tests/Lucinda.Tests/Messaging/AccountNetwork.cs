@@ -21,6 +21,7 @@ namespace Lucinda.Tests.Messaging
         private readonly Dictionary<string, NameClaim> _claims = [];
         private readonly Dictionary<(string, uint), AccountMessaging> _devices = [];
         private readonly Dictionary<(string, uint), Queue<byte[]>> _mailboxes = [];
+        private readonly Dictionary<string, List<uint>> _numbers = [];
         private SenderCertificateIssuer? _issuer;
         private AsymmetricKeyPair? _key;
 
@@ -76,14 +77,46 @@ namespace Lucinda.Tests.Messaging
             return Issuer.Issue(name, device.GetDeviceList().Ok(), device.ClaimName(name).Ok(), Key.PrivateKey, TimeSpan.FromDays(1)).Ok();
         }
 
+        /// <summary>Signs a list with one more device, which the manager itself would not add.</summary>
+        public static DeviceList SignWith(AccountMessaging manager, byte[] identity, long? version = null)
+        {
+            using AsymmetricKeyPair key = manager.GetAccountKey();
+            DeviceList list = manager.GetDeviceList().Ok();
+            DeviceEntry added = new(identity);
+            byte[][] removed = [.. list.Removed.Where(id => !added.IsIn([id]))];
+            return DeviceList.FromBytes(DeviceList.Sign(
+                manager.Messaging.Suite, key, version ?? DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds(), list.Start, [.. list.Entries, added], removed).ToBytes()).Ok();
+        }
+
+        /// <summary>Returns the number of a device. The first device that a user has uploaded is 1, the second one is 2, and so on.</summary>
+        public uint Id(string name, int index)
+        {
+            return _numbers[name][index - 1];
+        }
+
+        public AccountDevice Device(string name, int index)
+        {
+            return new AccountDevice(name, Id(name, index));
+        }
+
         public void Replace(string name, uint deviceId, AccountMessaging device)
         {
+            if (!_numbers.TryGetValue(name, out List<uint>? numbers))
+            {
+                _numbers.Add(name, numbers = []);
+            }
+
+            if (!numbers.Contains(deviceId))
+            {
+                numbers.Add(deviceId);
+            }
+
             _devices[(name, deviceId)] = device;
         }
 
-        public AccountMessaging DeviceOf(string name, uint deviceId)
+        public AccountMessaging DeviceOf(string name, int index)
         {
-            return _devices[(name, deviceId)];
+            return _devices[(name, Id(name, index))];
         }
 
         public NameClaim ClaimOf(string name)
@@ -94,6 +127,11 @@ namespace Lucinda.Tests.Messaging
         public DeviceList DevicesOf(string name)
         {
             return _lists[name];
+        }
+
+        public PreKeyBundle BundleOf(string name, int index)
+        {
+            return BundleOf(name, Id(name, index));
         }
 
         public PreKeyBundle BundleOf(string name, uint deviceId)

@@ -55,7 +55,7 @@ namespace Lucinda
         }
 
         /// <summary>
-        /// Restores the account from a backup on a new device. The device gets a number of its own, which is a large one. Upload <see cref="GetDeviceList"/> and new pre-keys afterwards,
+        /// Restores the account from a backup on a new device. The device gets a number of its own. Upload <see cref="GetDeviceList"/> and new pre-keys afterwards,
         /// and start new sessions. The safety numbers stay the same.
         /// </summary>
         /// <remarks>
@@ -218,7 +218,8 @@ namespace Lucinda
             }
 
             uint[] wanted = [.. keptDevices ?? []];
-            DeviceEntry[] kept = [.. account.Devices.Where(entry => wanted.Contains(entry.DeviceId))];
+            DeviceEntry[] known = [.. account.CombinedDevices];
+            DeviceEntry[] kept = [.. known.Where(entry => wanted.Contains(entry.DeviceId))];
             if (wanted.Except(kept.Select(entry => entry.DeviceId)).Any())
             {
                 throw new ProtocolException(CryptoErrorCode.UnknownDevice, "A device that should be kept does not belong to the account.");
@@ -227,7 +228,11 @@ namespace Lucinda
             OwnAccount own = new(0, account, privateKey ?? throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The backup does not contain the key of the account."));
             using (AsymmetricKeyPair accountKey = own.GetKeyPair())
             {
-                account = account.WithDevices(own.List.Replace(_suite, accountKey, kept, identity.Digest, Now())) with { HasNewDevices = false };
+                // Devices that only the server knows do not come back either, because the account starts again with this version.
+                long version = Math.Max(Now(), own.List.Version + 1);
+                IEnumerable<byte[]> removed = known.Where(entry => !kept.Contains(entry)).Select(entry => DeviceEntry.GetRemovedId(entry.IdentityDigest));
+                DeviceList list = DeviceList.Sign(_suite, accountKey, version, version, [.. kept, new DeviceEntry(identity.Digest)], account.Removed.Concat(removed)).Verify(_suite);
+                account = account.WithDevices(list) with { HasNewDevices = false };
             }
 
             uint deviceId = account.FindDevice(identity.Digest)
@@ -238,6 +243,7 @@ namespace Lucinda
             }
 
             await CommitOwn(own with { DeviceId = deviceId, Account = account }).ConfigureAwait(false);
+            await Clean(account).ConfigureAwait(false);
             return new RestoredBackup(createdAt, applicationData);
         }
     }

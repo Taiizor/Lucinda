@@ -279,8 +279,8 @@ namespace Lucinda.Tests.Messaging
             (await laptop.CompleteLinkAsync((await phone.AddDeviceAsync((await laptop.CreateLinkRequestAsync()).Ok())).Ok())).Ok();
             (await phone.SetDevicesAsync("bob", bob.GetDeviceList().Ok())).Ok();
             (await bob.SetDevicesAsync("alice", phone.GetDeviceList().Ok())).Ok();
-            (await phone.InitializeSessionAsync("bob", 1, (await bob.CreatePreKeyPublicationAsync(1)).Ok().TakeBundle())).Ok();
-            (await phone.InitializeSessionAsync(null, 2, (await laptop.CreatePreKeyPublicationAsync(1)).Ok().TakeBundle())).Ok();
+            (await phone.InitializeSessionAsync("bob", bob.DeviceId, (await bob.CreatePreKeyPublicationAsync(1)).Ok().TakeBundle())).Ok();
+            (await phone.InitializeSessionAsync(null, laptop.DeviceId, (await laptop.CreatePreKeyPublicationAsync(1)).Ok().TakeBundle())).Ok();
             (await phone.VerifySafetyNumberAsync("bob", bob.GetSafetyNumber("alice").Ok())).Ok();
             IReadOnlyList<DeviceMessage> messages = (await phone.SendAsync("bob", "Hi"u8.ToArray())).Ok().Messages;
             Assert.Equal("bob", (await laptop.ReceiveAsync(messages[1].Message)).Ok().SentTo);
@@ -303,7 +303,7 @@ namespace Lucinda.Tests.Messaging
             phone = await AccountMessaging.OpenAsync(Options(phoneStorage));
             Assert.True(phone.CanManageDevices);
             Assert.True(phone.IsVerified("bob"));
-            Assert.True((await phone.RemoveDeviceAsync(2)).Ok());
+            Assert.True((await phone.RemoveDeviceAsync(laptop.DeviceId)).Ok());
             byte[] answer = (await bob.SendAsync("alice", [1])).Ok().Messages.Single().Message;
             Assert.Equal([1], (await phone.ReceiveAsync(answer)).Ok().Data);
             Assert.True((await phone.RemoveContactAsync("bob")).Ok());
@@ -319,7 +319,7 @@ namespace Lucinda.Tests.Messaging
             (await bob.CreateAccountAsync()).Ok();
             (await alice.SetDevicesAsync("bob", bob.GetDeviceList().Ok())).Ok();
             (await bob.SetDevicesAsync("alice", alice.GetDeviceList().Ok())).Ok();
-            (await alice.InitializeSessionAsync("bob", 1, (await bob.CreatePreKeyPublicationAsync(1)).Ok().TakeBundle())).Ok();
+            (await alice.InitializeSessionAsync("bob", bob.DeviceId, (await bob.CreatePreKeyPublicationAsync(1)).Ok().TakeBundle())).Ok();
             GroupSessionOptions options = new() { CryptoProvider = TestSetup.DefaultProvider };
             using GroupSession aliceGroup = new("club", alice.LocalAddress, options);
             using GroupSession bobGroup = new("club", bob.LocalAddress, options);
@@ -371,7 +371,7 @@ namespace Lucinda.Tests.Messaging
             bob.CreateAccount().Ok();
             alice.SetDevices("bob", bob.GetDeviceList().Ok()).Ok();
             bob.SetDevices("alice", alice.GetDeviceList().Ok()).Ok();
-            alice.InitializeSession("bob", 1, bob.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
+            alice.InitializeSession("bob", bob.DeviceId, bob.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
             byte[] message = alice.Send("bob", [1]).Ok().Messages[0].Message;
             bob.Receive(message, (AccountMessage _) => throw new IOException()).Fails(CryptoErrorCode.General);
             byte[]? stored = null;

@@ -40,13 +40,12 @@ namespace Lucinda.Tests.Messaging
             // The user types the key into the new phone, and confirms that the laptop is still there.
             AccountMessaging newPhone = network.CreateDevice();
             using RecoveryKey typed = RecoveryKey.Parse(key.ToText().ToLowerInvariant().Replace('-', ' ')).Ok();
-            RestoredBackup restored = newPhone.RestoreBackup(backup, typed, network.DevicesOf("alice"), [2]).Ok();
+            RestoredBackup restored = newPhone.RestoreBackup(backup, typed, network.DevicesOf("alice"), [laptop.DeviceId]).Ok();
             Assert.Equal(Groups, restored.ApplicationData);
             Assert.InRange(restored.CreatedAt, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddMinutes(5));
             network.Upload("alice", newPhone);
-            Assert.InRange(newPhone.DeviceId, 3u, uint.MaxValue);
             Assert.True(newPhone.CanManageDevices);
-            Assert.Equal([2u, newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
+            Assert.Equal([laptop.DeviceId, newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
             Assert.True(newPhone.IsVerified("bob@example.com"));
             Assert.Equal(number, newPhone.GetSafetyNumber("bob@example.com").Ok());
 
@@ -64,7 +63,7 @@ namespace Lucinda.Tests.Messaging
             // Whoever has found the old phone is locked out.
             byte[] fromThief = phone.Send("bob@example.com", [1]).Ok().Messages.Single(copy => copy.Recipient.Contact != null).Message;
             Assert.True(bob.Receive(fromThief).IsFailure);
-            Assert.DoesNotContain(bob.Send("alice", [1]).Ok().Messages, copy => copy.Recipient.DeviceId == 1);
+            Assert.DoesNotContain(bob.Send("alice", [1]).Ok().Messages, copy => copy.Recipient.DeviceId == phone.DeviceId);
         }
 
         /// <summary>The server gives the list from before the laptop was stolen, or none at all.</summary>
@@ -83,17 +82,15 @@ namespace Lucinda.Tests.Messaging
             using RecoveryKey key = RecoveryKey.Generate();
             byte[] backup = phone.CreateBackup(key).Ok();
             DeviceList oldList = network.DevicesOf("alice");
-            phone.RemoveDevice(2).Ok();
+            phone.RemoveDevice(network.Id("alice", 2)).Ok();
             AccountMessaging tablet = network.LinkDevice("alice", phone);
-            Assert.Equal(3u, tablet.DeviceId);
             network.Introduce(bob, "alice");
 
             AccountMessaging newPhone = network.CreateDevice();
             newPhone.RestoreBackup(backup, key, serverHasAList ? oldList : null).Ok();
             Assert.Equal([newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
 
-            // The old list does not know that the tablet had the number 3. The new phone gets another one, so nobody mistakes one for the other.
-            Assert.NotEqual(tablet.DeviceId, newPhone.DeviceId);
+            // The old list does not know the tablet, but the account has started again, so it is out as well.
             Assert.True(bob.Messaging.HasSession(tablet.LocalAddress));
             network.Upload("alice", newPhone);
             Assert.True(bob.SetDevices("alice", newPhone.GetDeviceList().Ok()).Ok());
@@ -122,11 +119,11 @@ namespace Lucinda.Tests.Messaging
             DeviceList forged = DeviceList.FromBytes(changed).Ok();
             Assert.True(forged.Version > latest.Version);
             using AccountMessaging newPhone = network.CreateDevice();
-            newPhone.RestoreBackup(backup, key, forged, [2]).Fails(CryptoErrorCode.AuthenticationFailed);
+            newPhone.RestoreBackup(backup, key, forged, [tablet.DeviceId]).Fails(CryptoErrorCode.AuthenticationFailed);
             Assert.False(newPhone.HasAccount);
 
-            newPhone.RestoreBackup(backup, key, latest, [2]).Ok();
-            Assert.Equal([2u, newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
+            newPhone.RestoreBackup(backup, key, latest, [tablet.DeviceId]).Ok();
+            Assert.Equal([tablet.DeviceId, newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
             Assert.True(newPhone.GetDeviceList().Ok().Version > latest.Version);
             Assert.True(tablet.SetDevices(null, newPhone.GetDeviceList().Ok()).Ok());
             Assert.True(tablet.HasAccount);
@@ -162,8 +159,8 @@ namespace Lucinda.Tests.Messaging
             device.RestoreBackup(backup, key, null, [7]).Fails(CryptoErrorCode.UnknownDevice);
             Assert.False(device.HasAccount);
             Assert.Empty(device.ListContacts());
-            device.RestoreBackup(backup, key, null, [1]).Ok();
-            Assert.Equal([1u, device.DeviceId], device.GetDeviceList().Ok().Devices);
+            device.RestoreBackup(backup, key, null, [alice.DeviceId]).Ok();
+            Assert.Equal([alice.DeviceId, device.DeviceId], device.GetDeviceList().Ok().Devices);
             device.RestoreBackup(backup, key, null).Fails(CryptoErrorCode.InvalidArgument);
         }
 

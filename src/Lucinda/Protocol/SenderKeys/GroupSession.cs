@@ -38,6 +38,7 @@ namespace Lucinda.Protocol.SenderKeys
 
         // How many parts of the chain of one sender key are kept when a member missed too many messages.
         private const int MaxParts = 3;
+        private const long MaxClockDifference = 3600;
 
         private readonly object _lock = new();
         private readonly GroupSessionOptions _options;
@@ -46,9 +47,6 @@ namespace Lucinda.Protocol.SenderKeys
         // Everybody in the group except the local user. The newest key of a member comes first. Earlier ones are kept for messages that
         // arrive late.
         private readonly Dictionary<string, List<RemoteSenderKey>> _members = new(StringComparer.Ordinal);
-
-        // The identities of members that are devices of accounts. A number in an address can go to another device.
-        private readonly Dictionary<string, byte[]> _devices = new(StringComparer.Ordinal);
         private OwnSenderKey? _own;
         private bool _rekeyRequired;
         private bool _disposed;
@@ -134,36 +132,6 @@ namespace Lucinda.Protocol.SenderKeys
                     ? _members.TryAdd(participantId, [])
                     : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The local user belongs to the group already.");
             });
-        }
-
-        /// <summary>Adds a device of an account.</summary>
-        internal CryptoResult<bool> AddDevice(string participantId, byte[] identityDigest)
-        {
-            return Run("Adding the participant", () =>
-            {
-                CheckMemberId(participantId);
-                _members.Add(participantId, []);
-                _devices.Add(participantId, identityDigest);
-                return true;
-            });
-        }
-
-        /// <summary>Tells whether a member is the device with this identity.</summary>
-        internal bool IsDevice(string participantId, byte[] identityDigest)
-        {
-            lock (_lock)
-            {
-                return _devices.TryGetValue(participantId, out byte[]? known) && CryptoHelpers.ConstantTimeEquals(known, identityDigest);
-            }
-        }
-
-        /// <summary>Like <see cref="IsDevice"/>, but also true for a member that the application has added without an identity.</summary>
-        internal bool MayBeDevice(string participantId, byte[] identityDigest)
-        {
-            lock (_lock)
-            {
-                return !_devices.ContainsKey(participantId) || IsDevice(participantId, identityDigest);
-            }
         }
 
         /// <inheritdoc/>
@@ -354,7 +322,6 @@ namespace Lucinda.Protocol.SenderKeys
                     return false;
                 }
 
-                _devices.Remove(participantId);
                 keys.ForEach(key => key.WipeExcept(null));
                 return true;
             }
@@ -406,7 +373,7 @@ namespace Lucinda.Protocol.SenderKeys
                 writer.UInt32((uint)_members.Count);
                 foreach (KeyValuePair<string, List<RemoteSenderKey>> member in _members)
                 {
-                    writer.Text(member.Key).Optional(_devices.GetValueOrDefault(member.Key)).UInt32((uint)member.Value.Count);
+                    writer.Text(member.Key).UInt32((uint)member.Value.Count);
                     member.Value.ForEach(key => key.Write(writer));
                 }
 
@@ -445,7 +412,6 @@ namespace Lucinda.Protocol.SenderKeys
                 for (int i = 0; i < memberCount; i++)
                 {
                     string name = reader.Text(MaxIdSize);
-                    byte[]? device = reader.Optional();
                     List<RemoteSenderKey> keys = [];
                     int keyCount = reader.Count(8);
                     for (int j = 0; j < keyCount; j++)
@@ -454,10 +420,6 @@ namespace Lucinda.Protocol.SenderKeys
                     }
 
                     session._members.Add(name, keys);
-                    if (device != null)
-                    {
-                        session._devices.Add(name, device);
-                    }
                 }
 
                 reader.End();
@@ -485,7 +447,6 @@ namespace Lucinda.Protocol.SenderKeys
                 }
 
                 _members.Clear();
-                _devices.Clear();
             }
         }
 
@@ -568,7 +529,10 @@ namespace Lucinda.Protocol.SenderKeys
         {
             return _rekeyRequired
                 || own.Next >= (uint)_options.MaxMessagesPerKey
-                || Now() - own.CreatedAt >= (long)_options.KeyLifetime.TotalSeconds;
+                || Now() - own.CreatedAt >= (long)_options.KeyLifetime.TotalSeconds
+
+                // The clock was wrong when the key was created. Without this it would stay for a very long time.
+                || own.CreatedAt - Now() > MaxClockDifference;
         }
 
         private OwnSenderKey RequireUsableKey()

@@ -133,7 +133,8 @@ under the name, so Mallory cannot upload the public keys of Bob under hers. Cont
 A server can state that an identity belongs to a user. The certificate only travels inside the sealed identity.
 
 ```
-certificate = header || 05 || text(user) || identity digest || i64(end of validity in seconds) || vec(signature)
+certificate = header || 05 || text(user) || identity digest || i64(version of the device list, or 0) || i64(end of validity in seconds)
+              || vec(signature)
 ```
 
 The signature has the purpose `sender-certificate` and covers everything before it. Bob uses the name when the signature is from a server that he trusts, the
@@ -230,7 +231,7 @@ then corrects it and starts again without the old state, the peer may use the ol
 ### Receiving
 
 A receiver works on a copy of the state and keeps it only when everything is authentic. All encrypted headers have the same size, and any other
-size is rejected before keys are tried. Up to 1000 messages may be missing in a row. Their keys are kept for 30 days, and at most 2000 per ratchet.
+size is rejected before keys are tried. Up to 25,000 messages may be missing in a row, as in the library of Signal. Their keys are kept for 30 days, and at most the newest 2000 per ratchet.
 
 ## Groups
 
@@ -256,8 +257,9 @@ computed from an ECDSA signature, which would link the messages of a member. The
 A receiver verifies the signature, moves its chain forward and deletes used keys. Sender keys are only accepted from members, which the application adds and removes.
 
 A new sender key names the last two keys that it replaces, and how many messages were sent with each. A receiver keeps these for late messages for 30 days, and rejects higher message numbers.
-A stolen sender key is therefore useless after its replacement. (Whoever also controls the conversation through which sender keys are sent can block later ones for up to a day.) The generation is the creation time in milliseconds, or one more than that of the previous key. It keeps the order when sender keys arrive
-in another order. One that is more than a day in the future is rejected. A sender key that is sent again never moves a chain back.
+So a thief cannot continue a stolen sender key after its replacement. What remains are the messages that a receiver has not got yet: for 30 days, the thief can read them, and forge them for this
+receiver. (Whoever also controls the conversation through which sender keys are sent can block later ones for up to a day.) The generation is the creation time in milliseconds, or one more than that
+of the previous key. It keeps the order when sender keys arrive in another order. One that is more than a day in the future is rejected. A sender key that is sent again never moves a chain back.
 
 Groups have forward secrecy. They recover from a compromise only through new sender keys, which are required after 7 days, after 1000 messages, and when a member is removed. This is the same
 as with Signal. Group messages are signed, so in contrast to conversations they are not deniable.
@@ -268,17 +270,27 @@ Every device has an identity as described above, and every two devices have a se
 
 ```
 account digest = H(text(label("account")) || vec(account key))
-device list    = header || 06 || vec(account key) || i64(version) || u32(next device ID)
-                 || u16(number of devices) || (u32(device ID) || identity digest) for each || vec(signature)
+device list    = header || 06 || vec(account key) || i64(version) || i64(version of the first list after a restored backup, or of the first one)
+                 || u16(number of devices) || identity digest for each
+                 || u16(number of removed devices) || first 32 bytes of the identity digest for each || vec(signature)
+device ID      = u32 in the first 4 bytes of the identity digest, or 1 when it is 0
 ```
 
-The signature has the purpose `device-list` and covers everything before it. The version is the time of the change in milliseconds, or one more than the previous version. A device
-ID is never used again, unless two devices with the account key change the list at the same time. So only the identity of a device counts, and not its ID. Contacts only take over a list of the
-same account key with a higher version. They compare safety numbers of accounts instead of devices.
+The signature has the purpose `device-list` and covers everything before it. The version is the time of the change in milliseconds, or one more than the highest version that the device knows.
+Contacts compare safety numbers of accounts instead of devices.
 
-A device that was in one list and is missing in the next one never comes back: everybody remembers the identity digests of the last 256 devices of an account that were removed, and ignores them in
-later lists. Otherwise a second device with the account key, to which the server never gave the list without a stolen device, would bring it back with its own next change. A device with the account
-key that finds a removed device in a list signs a new one without it. To join the account again, a device needs a new identity.
+Several devices can have the account key and change the list without knowing of each other, and a server can hide lists. So there can be two valid lists. These rules lead everybody to the same
+devices, in whatever order the lists arrive:
+
+- The devices are the ones in the list with the highest version. When two lists have the same version, the one with the higher hash counts.
+- A device that any valid list names as removed does not count, even when the other list is newer. It never comes back. To join the account again, it needs a new identity. A list names the last 256
+  removed devices.
+- A device that the newest list lacks, but that no list names as removed, was added in another list. It does not count for now, but the sessions with it are kept.
+- A device with the account key that knows such a second list signs a new one: with the devices of both, without the ones that either names as removed. It also does that when it is missing in the
+  newest list itself, as long as no list names it as removed.
+- When an account was restored from a backup, devices that are only in lists from before that are removed as well.
+
+The ID of a device follows from its identity, because two devices that count IDs up independently would give out the same one twice.
 
 **Difference:** Signal shares the identity key between the devices of an account. Whoever gets this key can add a device
 ([analysis](https://eprint.iacr.org/2021/626)). Here only the devices that have the key of the account can do that, by default the first one.
@@ -286,7 +298,9 @@ key that finds a removed device in a list signs a new one without it. To join th
 Devices send each other messages with the kind of content `03`:
 
 ```
-content data = binding || i64(known version of the device list of the recipient, or 0) || opt(device list of the sender) || u8(type) || [recipient of a copy] || vec(data)
+content data = binding || list ID of the recipient || opt(device list of the sender) || opt(device list of the recipient)
+               || u8(type) || [recipient of a copy] || vec(data)
+list ID      = first 16 bytes of H(device list without its signature)
 binding      = first 32 bytes of H(text(label("account-binding")) || account digest of the sender || account digest of the recipient)
 recipient of a copy = 00, or 01 || text(name) || account digest || u8(verified)        (only with type 02)
 ```
@@ -296,12 +310,19 @@ public. Without the binding Mallory could forward a message that Alice has sent 
 Alice knows. A recipient rejects a message whose binding does not consist of the account that it has found for the session, and the own one. When a first message has no device list, the binding tells
 which known account has sent it.
 
-The type is `01` for data, `02` for a copy to another device of the sender, and `03` for a sender key. The device list of the sender is part of every message to a device until this device has shown
-that it knows the version. So a contact learns that a device was removed from the first message of any other device, even when the server does not tell. A recipient rejects messages from
-devices that are not in the latest list it knows, and deletes its sessions with them.
+The type is `01` for data, `02` for a copy to another device of the sender, and `03` for a sender key.
 
-A copy tells whether the user has compared the safety number on the sending device. The recipient takes that over, but only as long as the sending device belongs to the account. A thief could have used
-it before the user removed it.
+The list ID tells the recipient which of its device lists is the newest one that the sender knows. The device list of the sender is part of every message to a device until this device has shown with
+the list ID that it has it. So a contact learns that a device was removed from the first message of any other device, even when the server does not tell. And when the sender knows that the recipient has
+an old list of its own account, it sends the newest one back, once for each message of the recipient. When it knows two lists of an account, every device of this account gets the second one once. So the
+server cannot hide from a device what has changed in its own account either, as long as it delivers messages between the device and a contact who knows it. The list of a message counts even when the rest
+is refused, because it is signed.
+
+A recipient rejects messages from devices that do not count according to these rules. It deletes its sessions with removed ones.
+
+A copy tells whether the user has compared the safety number on the sending device. The recipient takes that over, but only until the sending device is removed from the account. A thief could have used
+it before the user removed it. For the same reason a device forgets the name of a contact that it only knows from a copy of a removed device. It keeps the session, and the user or the server has to
+confirm the name again.
 
 A bundle is only used when its identity is the one in the signed list. A server can therefore replace neither devices nor bundles, except for the account key at the first contact, which
 the safety number protects.
@@ -311,6 +332,10 @@ account helps then, and the contacts have to compare the safety number again. De
 
 Sender keys belong to devices. The participant ID is `<first 16 bytes of the account digest in hexadecimal>-<device ID>`.
 
+A server can certify an account instead of an identity. Then the digest in the certificate is the one of the account, and the certificate contains the version of the device list that the server knew. A
+recipient who does not know the account refuses an older list: a removed device could otherwise introduce itself to new people with the last list that contains it, and with a certificate that it got
+from a message of another device.
+
 ### Adding a device
 
 The new device shows a QR code with its identity and a random secret, and another device with the account key reads it:
@@ -319,9 +344,11 @@ The new device shows a QR code with its identity and a random secret, and anothe
 request  = header || 07 || IK || H(signing key) || secret (32)
 response = header || 08 || Enc(HKDF(secret, empty, label("device-link-key"), 32), label("device-link"),
                                vec(own account) || opt(private account key) || u32(number) || vec(contact) for each, identity digest)
-contact  = header || text(name) || account digest || opt(device list) || u8(verified) || opt(identity digest of the own device that reported it)
+contact  = header || text(name) || account digest || opt(newest device list) || opt(other device list) || u8(verified)
+           || opt(identity digest of the own device that reported the comparison) || opt(identity digest of the own device that reported the account)
            || opt(device list of another account with the name) || u8(1 when the devices have changed, and the application may not know it)
-           || u32(number) || (u32(device ID) || i64(version of the own list that the device has)) for each || u32(number) || identity digest of a removed device for each
+           || u32(number) || (u32(device ID) || opt(ID of the own list that it has) || opt(ID of the list that it has sent) || u8(1 when it needs a list)) for each
+           || u32(number) || first 32 bytes of the identity digest of a removed device for each
 ```
 
 The own account has the same form as a contact, with an empty name.
@@ -339,9 +366,9 @@ content = i64(time in milliseconds) || vec(own account) || opt(private account k
 
 The recovery key is written in Crockford's Base32 with a checksum: the first three bytes of `H(text("Lucinda-2.0/recovery-key") || key)` follow the key.
 
-A backup contains no sessions, because an old session would use its keys again. The device that restores it signs a new device list, in which it has a number of its own. It uses the newer one of
-the lists from the backup and from the server, and removes all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was
-removed since then. The device that restores the backup gets the time in seconds as its ID when that is higher than the next one. So it does not get the ID of a device that was added after the old list.
+A backup contains no sessions, because an old session would use its keys again. The device that restores it signs a new device list. It combines the lists from the backup and from the server, and removes
+all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was removed since then. The new list also says that the account starts again with its
+version. So nobody accepts devices any more that were added after the backup, and that the restoring device does not know.
 
 ## Encryption without sessions
 
@@ -400,7 +427,8 @@ read messages between accounts that know each other already.
 | Sender of a group message | Yes | Yes, with hybrid signatures |
 
 - An attacker with a quantum computer who is active during the handshake could pretend to be Alice. A signature would prevent this, but would take away the deniability of conversations.
-- The transport still sees the recipient, the time and the size of a message, and the network address of the sender. An anonymous sender can also send a lot of messages. A server can demand a
+- The transport still sees the recipient, the time and the size of a message, and the network address of the sender. When a user has several devices, it sees their copies at the same moment, and
+  a message is larger while the recipient does not have the latest device list yet. Both can show who has sent it. An anonymous sender can also send a lot of messages. A server can demand a
   token that the recipient gives to its contacts in an encrypted message, and store only the hash of the token.
 - Whoever has an old copy of the storage and of the storage key can read what the keys in it could read. The copy contains the identity key as well. With it a thief can start new sessions in the
   name of the user until the user has a new identity, or the device is removed from the account. The ratchet does not help against that, and neither does the one of Signal.
