@@ -107,7 +107,7 @@ namespace Lucinda.Tests.KeyTransparency
             if (mode == TransparencyDeploymentMode.ThirdPartyManagement)
             {
                 file.Add($"{mode}/update-authorized", Value(network.Operator.Authorize(update)));
-                Value(network.Operator.Authorize(update));
+                network.LoseVersions("alice", 2, "key 4");
             }
 
             Exchange("update", CryptoResult<TransparencyRequest>.Success(update));
@@ -154,7 +154,7 @@ namespace Lucinda.Tests.KeyTransparency
 
         private static void CheckAnswers(FormatFile file, TransparencyDeploymentMode mode, Func<string, byte[]> getAnswer)
         {
-            // With a manager, the stored answer skips two versions that the service operator has authorized before.
+            // With a manager, the stored answer skips two versions that got lost.
             uint version = mode == TransparencyDeploymentMode.ThirdPartyManagement ? 5u : 3u;
             TransparencySearchResult found = Value(Client(file, mode, "bob").ProcessSearchResponse(Request(file, mode, "search"), getAnswer("search")));
             Assert.Equal((2u, mode == TransparencyDeploymentMode.ContactMonitoring), (found.Version, found.RequiresMonitoring));

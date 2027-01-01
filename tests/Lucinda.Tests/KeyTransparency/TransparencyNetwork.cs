@@ -5,6 +5,8 @@
 
 using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
+using Lucinda.KeyTransparency.Internal;
+using Lucinda.KeyTransparency.Protocol;
 using System.Text;
 using Xunit;
 
@@ -14,6 +16,7 @@ namespace Lucinda.Tests.KeyTransparency
     internal sealed class TransparencyNetwork
     {
         private byte[]? _auditorHead;
+        private TransparencyServiceOperator? _operator;
 
         public TransparencyNetwork(TransparencyLogOptions? options = null, TransparencyDeploymentMode mode = TransparencyDeploymentMode.ContactMonitoring)
         {
@@ -32,7 +35,7 @@ namespace Lucinda.Tests.KeyTransparency
             Log = Value(TransparencyLog.Create(options, () => Now));
             Assert.Equal(mode, Log.Configuration.Mode);
             Auditor = new TransparencyAuditor(Log.Configuration, ThirdPartyKey);
-            Operator = new TransparencyServiceOperator(Log.Configuration, ThirdPartyKey);
+            _operator = mode == TransparencyDeploymentMode.ThirdPartyManagement ? new TransparencyServiceOperator(Log.Configuration, ThirdPartyKey) : null;
         }
 
         /// <summary>Initializes a new instance of the <see cref="TransparencyNetwork"/> class whose log has the same past as another one.</summary>
@@ -42,7 +45,8 @@ namespace Lucinda.Tests.KeyTransparency
             Log = other.Log;
             ThirdPartyKey = other.ThirdPartyKey;
             Auditor = other.Auditor;
-            Operator = other.Operator;
+            _operator = other._operator;
+            _auditorHead = other._auditorHead;
             RestartLog();
         }
 
@@ -54,7 +58,7 @@ namespace Lucinda.Tests.KeyTransparency
 
         public TransparencyAuditor Auditor { get; private set; }
 
-        public TransparencyServiceOperator Operator { get; private set; }
+        public TransparencyServiceOperator Operator => _operator!;
 
         public DateTimeOffset Now { get; set; } = new(2027, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
@@ -76,11 +80,33 @@ namespace Lucinda.Tests.KeyTransparency
         {
             Log = Value(TransparencyLog.Import(Log.ExportKeys(), Enumerable.Range(0, (int)Log.Size).Select(item => Log.ExportEntry((ulong)item)), () => Now));
             Auditor = Value(TransparencyAuditor.Import(Log.Configuration, ThirdPartyKey, Auditor.Export()));
-            Operator = Value(TransparencyServiceOperator.Import(Log.Configuration, ThirdPartyKey, Operator.Export()));
+            _operator = _operator == null ? null : Value(TransparencyServiceOperator.Import(Log.Configuration, ThirdPartyKey, _operator.Export()));
             if (_auditorHead != null)
             {
                 Value(Log.SetAuditorTreeHead(_auditorHead));
             }
+        }
+
+        /// <summary>
+        /// Lets the service operator authorize values, and then believe that the log has stored them, although it has not. Only somebody who can send requests in the name of the owner can do that.
+        /// </summary>
+        /// <param name="label">The label.</param>
+        /// <param name="count">The number of values that get lost. When others are pending, these get lost instead.</param>
+        /// <param name="next">What the service operator authorizes afterwards. The log has to skip the lost versions when it gets these values.</param>
+        public void LoseVersions(string label, int count, params string[] next)
+        {
+            TransparencyRequest request = new(TransparencyRequestType.Update, null, label)
+            {
+                GreatestVersion = Log.GetOrCreateLabel(label).GreatestVersion,
+                Values = [.. Enumerable.Repeat(Bytes("lost"), count)],
+            };
+            CryptoResult<byte[]> authorized = Operator.Authorize(request);
+            ManagerUpdateRequest lost = ManagerUpdateRequest.Read(new WireReader(Value(authorized.IsSuccess ? authorized : Operator.AuthorizePending(request))), Log.Configuration);
+            Value(Operator.Authorize(new TransparencyRequest(TransparencyRequestType.Update, null, label)
+            {
+                GreatestVersion = lost.SignedVersion + (uint)lost.Values.Length - 1,
+                Values = [.. next.Select(Bytes)],
+            }));
         }
 
         /// <summary>Lets the auditor check all new entries and sign the log.</summary>
@@ -110,7 +136,15 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyRequest received = Value(TransparencyRequest.Import(request.Export()));
             if (received.Type == TransparencyRequestType.Update && Log.Configuration.Mode == TransparencyDeploymentMode.ThirdPartyManagement)
             {
-                return Value(Log.AnswerAuthorized(Value(Operator.Authorize(received))));
+                CryptoResult<byte[]> authorized = Operator.Authorize(received);
+                if (authorized.ErrorCode == CryptoErrorCode.General)
+                {
+                    // Values that were authorized before go first. The second answer is the one for the user.
+                    authorized = Operator.AuthorizePending(received);
+                    Value(Log.AnswerAuthorized(Value(authorized)));
+                }
+
+                return Value(Log.AnswerAuthorized(Value(authorized)));
             }
 
             if (Log.Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing && Auditor.Size == 0)

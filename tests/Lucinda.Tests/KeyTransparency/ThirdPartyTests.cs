@@ -207,7 +207,7 @@ namespace Lucinda.Tests.KeyTransparency
 
             // Even a manager that ignores the rules cannot convince users.
             byte[] opening = RandomNumberGenerator.GetBytes(16);
-            LabelValue wrong = new(Bytes("wrong key"), Value(new TransparencyServiceOperator(network.Log.Configuration, RandomKey()).Authorize(request))[^68..^4]);
+            LabelValue wrong = new(Bytes("wrong key"), SignWithAnotherKey());
             Lucinda.KeyTransparency.Server.LabelData label = network.Log.GetOrCreateLabel("alice");
             (byte[] proof, byte[] key) = label.Evaluate(1);
             byte[] commitment = wrong.Commit(network.Log.Configuration, opening, "alice", 1);
@@ -221,10 +221,12 @@ namespace Lucinda.Tests.KeyTransparency
             AssertDishonest(update);
             Assert.Contains("not authorized", update.Error, StringComparison.Ordinal);
 
-            byte[] RandomKey()
+            byte[] SignWithAnotherKey()
             {
                 using AsymmetricKeyPair pair = Value(TransparencyServiceOperator.GenerateKeyPair(suite));
-                return [.. pair.PrivateKey];
+                Assert.Throws<ArgumentException>(() => new TransparencyServiceOperator(network.Log.Configuration, pair.PrivateKey));
+                Assert.Equal(CryptoErrorCode.InvalidArgument, TransparencyServiceOperator.Import(network.Log.Configuration, pair.PrivateKey, network.Operator.Export()).ErrorCode);
+                return network.Log.Configuration.Algorithms.Signature.Sign(pair.PrivateKey, LabelValue.GetSignedData(network.Log.Configuration, "alice", 1, Bytes("wrong key")));
             }
         }
 
@@ -235,32 +237,97 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyNetwork network = new(mode: TransparencyDeploymentMode.ThirdPartyManagement);
             TransparencyClient alice = network.CreateClient();
             network.Own(alice, "alice");
-            TransparencyRequest request = Value(alice.CreateUpdateRequest("alice", Bytes("key 1"), Bytes("key 2")));
-            Assert.Equal([0u, 2u, 4u], Enumerable.Range(0, 3).Select(_ => Authorize(request).SignedVersion));
-            network.RestartLog();
-            TransparencyUpdateResult update = network.Update(alice, "alice", "key");
-            Assert.Equal(6u, Assert.Single(update.Versions).Version);
 
-            // A device that does not know the newest version would waste versions.
-            TransparencyClient otherDevice = network.CreateClient();
-            network.Own(otherDevice, "alice");
-            network.Update(alice, "alice", "key");
-            network.Update(alice, "alice", "key");
-            ManagerUpdateRequest authorized = Authorize(Value(otherDevice.CreateUpdateRequest("alice", Bytes("key"))));
-            Assert.Empty(authorized.Values);
-            Assert.Equal(0u, authorized.SignedVersion);
+            // The log cannot be reached. Repeating the request wastes no versions, also after a restart.
+            TransparencyRequest request = Value(alice.CreateUpdateRequest("alice", Bytes("key 1"), Bytes("key 2")));
             for (int i = 0; i < 3; i++)
             {
-                Assert.False(network.Update(otherDevice, "alice", "key").IsOwnUpdate);
+                ManagerUpdateRequest repeated = Authorize(request);
+                Assert.Equal(0u, repeated.SignedVersion);
+                Assert.Equal([Bytes("key 1"), Bytes("key 2")], repeated.Values.Select(value => value.Value));
+                network.RestartLog();
             }
 
-            // Version 9 is lost: the service operator does not know version 8 before a request mentions it.
-            Assert.Equal(10u, Assert.Single(network.Update(otherDevice, "alice", "key").Versions).Version);
+            // Another value for these versions is refused. After the log has stored the first ones, the user learns about them, and can go on.
+            Assert.Equal(CryptoErrorCode.General, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", Bytes("key 3")))).ErrorCode);
+            TransparencyUpdateResult update = network.Update(alice, "alice", "key 3");
+            Assert.False(update.IsOwnUpdate);
+            Assert.Equal([Bytes("key 1"), Bytes("key 2")], update.Versions.Select(version => version.Value));
+            update = network.Update(alice, "alice", "key 3");
+            Assert.True(update.IsOwnUpdate);
+            Assert.Equal(2u, Assert.Single(update.Versions).Version);
+
+            // The values are pending until the owner mentions their version.
+            Value(network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice"))));
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.AuthorizePending(Value(alice.CreateUpdateRequest("alice"))).ErrorCode);
+
+            // A device that does not know the newest version gets to know it.
+            TransparencyClient otherDevice = network.CreateClient();
+            network.Own(otherDevice, "alice");
+            network.Update(alice, "alice", "key 4");
+            Assert.Equal([2, 1, 1], Enumerable.Range(0, 3).Select(_ => network.Update(otherDevice, "alice", "key 5").Versions.Count));
+            update = network.Update(otherDevice, "alice", "key 5");
+            Assert.Equal((true, 4u), (update.IsOwnUpdate, Assert.Single(update.Versions).Version));
 
             ManagerUpdateRequest Authorize(TransparencyRequest item)
             {
                 return ManagerUpdateRequest.Read(new WireReader(Value(network.Operator.Authorize(item))), network.Log.Configuration);
             }
+        }
+
+        /// <summary>Everything that the log would refuse is refused before it gets a version. Otherwise nobody could ever change the label again, and replace a stolen key.</summary>
+        [Fact]
+        public void ServiceOperator_RefusesWhatTheLogWouldRefuse()
+        {
+            TransparencyNetwork network = new(mode: TransparencyDeploymentMode.ThirdPartyManagement);
+            TransparencyClient alice = network.CreateClient();
+            network.Own(alice, "alice");
+            network.Update(alice, "alice", "key 1");
+            byte[][] tooMany = [.. Enumerable.Repeat(Bytes("x"), 101)];
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", tooMany))).ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", new byte[65537]))).ErrorCode);
+            foreach (uint version in (uint[])[1, 100, uint.MaxValue])
+            {
+                TransparencyRequest invented = new(TransparencyRequestType.Update, null, "alice") { GreatestVersion = version, Values = [Bytes("x")] };
+                Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(invented).ErrorCode);
+            }
+
+            Assert.Equal(1u, Assert.Single(network.Update(alice, "alice", "key 2").Versions).Version);
+        }
+
+        /// <summary>A thief with the session of Alice makes the service operator and the log disagree as much as possible. Alice can replace her key nevertheless.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(4)]
+        public void LostVersions_DoNotLockTheLabel(int times)
+        {
+            TransparencyNetwork network = new(mode: TransparencyDeploymentMode.ThirdPartyManagement);
+            TransparencyClient alice = network.CreateClient();
+            TransparencyClient bob = network.CreateClient();
+            network.Own(alice, "alice");
+            network.Update(alice, "alice", "stolen key");
+            string[] values = [.. Enumerable.Repeat("x", 100)];
+            for (int i = 0; i < times; i++)
+            {
+                network.LoseVersions("alice", 100, values);
+            }
+
+            TransparencyUpdateResult update;
+            int requests = 0;
+            do
+            {
+                update = network.Update(alice, "alice", "new key");
+                Assert.InRange(++requests, 1, 10);
+            }
+            while (!update.IsOwnUpdate);
+
+            Assert.Equal((uint)(1 + (times * 100) + 100), Assert.Single(update.Versions).Version);
+            TransparencySearchResult found = network.Search(bob, "alice");
+            Assert.Equal(Bytes("new key"), found.Value);
+            Assert.Equal(Assert.Single(update.Versions).Version, found.Version);
+            Assert.True(network.MonitorOwned(alice, "alice"));
+            network.RestartLog();
+            Assert.Equal(found.Version, network.Search(network.CreateClient(), "alice").Version);
         }
 
         private static void AssertDishonest<T>(CryptoResult<T> result)

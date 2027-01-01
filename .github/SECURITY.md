@@ -50,7 +50,8 @@ Lucinda cannot protect against:
 - somebody who can change the files of the session storage without knowing its key, and puts back an older record. Messages then fail, or keys are used again;
 - two instances that use the same session storage at the same time. Lucinda notices most of these cases, but it is no lock;
 - a web server that delivers changed code to a browser;
-- somebody who measures the running time of BouncyCastle or of .NET code very precisely, where the operating system does not do the work;
+- somebody who measures the running time of BouncyCastle or of .NET code very precisely, where the operating system does not do the work: in browsers, and for the verifiable random function of a key transparency log;
+- an operator of a key transparency log who shows different histories to users, unless they compare them or a third party takes part;
 - a flood of messages or sessions. The server has to limit them.
 
 ## Reporting a Vulnerability

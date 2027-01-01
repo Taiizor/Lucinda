@@ -24,6 +24,13 @@ namespace Lucinda.KeyTransparency
         /// <summary>The number of distinguished entries that count as recent, section 10.1. This is the maximum that the draft recommends.</summary>
         internal const int RecentEntries = 10;
 
+        /// <summary>The size of a monitoring map in a request.</summary>
+        internal const int MaximumMapEntries = 255;
+
+        /// <summary>Each pending credential needs some kilobytes. A contact who sends one after the other must not fill the memory.</summary>
+        internal const int MaximumPendingPerLabel = 10;
+        internal const int MaximumPending = 1000;
+
         private const byte StateVersion = 1;
         private static readonly IReadOnlyDictionary<uint, VersionData> NoVersions = new Dictionary<uint, VersionData>();
 
@@ -60,10 +67,11 @@ namespace Lucinda.KeyTransparency
         public IReadOnlyList<ulong> DistinguishedPositions => Locked<IReadOnlyList<ulong>>(() => [.. _distinguished.Select(tree => tree.Size - 1)]);
 
         /// <summary>
-        /// Gets the credentials that are not confirmed yet. Call <see cref="CreateDistinguishedRequest"/> regularly: this confirms some of them, and shows which ones need more.
+        /// Gets the credentials that are not confirmed yet. Call <see cref="CreateDistinguishedRequest"/> regularly: this confirms some of them, and shows which ones need more, and which ones
+        /// the log contradicts.
         /// </summary>
         public IReadOnlyList<TransparencyPendingCredential> PendingCredentials => Locked<IReadOnlyList<TransparencyPendingCredential>>(() =>
-            [.. _pending.Select(item => new TransparencyPendingCredential(item.Label, item.Version, [.. item.Data], FindConfirmation(item) != null))]);
+            [.. _pending.Select(item => new TransparencyPendingCredential(item.Label, item.Version, [.. item.Data], FindConfirmation(item)?.Size - 1, IsContradicted(item)))]);
 
         /// <summary>Restores a client.</summary>
         /// <param name="configuration">The configuration of the log.</param>
@@ -130,6 +138,11 @@ namespace Lucinda.KeyTransparency
                 // The owner of the label checks distinguished entries. Until there is one after the entry, the user has to make sure that the version does not disappear.
                 bool requiresMonitoring = Configuration.Mode == TransparencyDeploymentMode.ContactMonitoring && (distinguished == null || terminal > distinguished);
                 _contacts.TryGetValue(label, out LabelState? contact);
+                if (request.Version == null && contact?.Map.Values.Any(item => item > version) == true)
+                {
+                    throw TransparencyException.Invalid("The log has shown a newer version of the label before.");
+                }
+
                 LabelState state = contact?.Clone() ?? new LabelState();
                 foreach ((uint item, VersionData data) in versions)
                 {
@@ -145,7 +158,8 @@ namespace Lucinda.KeyTransparency
 
                 Commit(tree, verified, answer.Head);
                 SetContact(label, state);
-                return new TransparencySearchResult(label, version, answer.Value.Value, requiresMonitoring);
+                bool requiresAudit = Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing && !(terminal < _auditorHead?.Size);
+                return new TransparencySearchResult(label, version, answer.Value.Value, requiresMonitoring, requiresAudit);
             });
         }
 
@@ -170,15 +184,12 @@ namespace Lucinda.KeyTransparency
                 ProofResponse answer = Read(request, TransparencyRequestType.Monitor, response, reader => ProofResponse.Read(reader, Configuration));
                 LabelState state = GetContact(request.Label).Clone();
                 CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
-                List<MonitoredVersion> monitored = tree.Monitor(state.Map, isOwner: false, start: null);
+                Dictionary<ulong, uint> map = GetRequested(request, state);
+                List<MonitoredVersion> monitored = tree.Monitor(map, isOwner: false, start: null);
                 VerifiedTree verified = Finish(tree, answer.Head);
 
                 state.Prove(verified.ProvenVersions);
-                state.Map.Clear();
-                foreach (MonitoredVersion item in monitored)
-                {
-                    state.Map.Add(item.Position, item.Version);
-                }
+                state.Replace(map.Keys, monitored);
 
                 Commit(tree, verified, answer.Head);
                 SetContact(request.Label, state);
@@ -214,23 +225,24 @@ namespace Lucinda.KeyTransparency
                     throw TransparencyException.Invalid("An earlier entry of the log has a newer version.");
                 }
 
+                // The number of versions is checked before their keys. Otherwise one answer could keep the client busy for many seconds.
+                OwnerState state = new() { Verified = request.Start };
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
+                List<ulong> entries = request.Start is ulong start ? tree.GetOwnerEntries(start) : [];
+                if (greatest.Length > entries.Count)
+                {
+                    throw TransparencyException.Invalid("The answer has versions for entries that it does not prove.");
+                }
+
                 uint[] ladder = [.. greatest.Distinct().SelectMany(BinaryLadder.GetVersions).Append(0u).Distinct().OrderBy(item => item)];
                 if (answer.BinaryLadder.Length != ladder.Length)
                 {
                     throw TransparencyException.Invalid("The answer does not have the expected versions.");
                 }
 
-                OwnerState state = new() { Verified = request.Start };
                 foreach ((uint version, BinaryLadderStep step) in ladder.Zip(answer.BinaryLadder))
                 {
                     state.Learn(version, GetVersionData(request.Label, version, step));
-                }
-
-                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
-                List<ulong> entries = request.Start is ulong start ? tree.GetOwnerEntries(start) : [];
-                if (greatest.Length > entries.Count)
-                {
-                    throw TransparencyException.Invalid("The answer has versions for entries that it does not prove.");
                 }
 
                 for (int i = 0; i < entries.Count; i++)
@@ -271,13 +283,18 @@ namespace Lucinda.KeyTransparency
         /// <summary>Verifies that the log has stored new versions of an own label.</summary>
         /// <param name="request">The request from <see cref="CreateUpdateRequest"/>.</param>
         /// <param name="response">The answer of the log.</param>
+        /// <returns>
+        /// The new versions, or an error. After an error with <see cref="CryptoErrorCode.AuthenticationFailed"/> the client forgets versions that the log has reported, but never proven. Ask for
+        /// them again with <see cref="CreateUpdateRequest"/>.
+        /// </returns>
         public CryptoResult<TransparencyUpdateResult> ProcessUpdateResponse(TransparencyRequest request, byte[] response)
         {
-            return Run(() =>
+            return RunForOwner(request, () =>
             {
                 UpdateResponse answer = Read(request, TransparencyRequestType.Update, response, reader => UpdateResponse.Read(reader, Configuration));
                 string label = request.Label;
-                OwnerState state = GetOwned(label).Clone();
+                OwnerState before = GetOwned(label);
+                OwnerState state = before.Clone();
                 uint? previous = state.GreatestVersion;
                 if (previous != request.GreatestVersion)
                 {
@@ -289,11 +306,13 @@ namespace Lucinda.KeyTransparency
                     throw TransparencyException.Invalid("The log claims that a new version is older than the versions that the owner has checked.");
                 }
 
-                bool isOwnUpdate = answer.Values.Length == 0;
+                // With a service operator, an entry can also consist of skipped versions alone. The values then follow in a later entry.
+                bool isSkipped = answer.Values.Length == 0 && answer.Info.Length == 0 && answer.SkippedVersions > 0;
+                bool isOwnUpdate = answer.Values.Length == 0 && !isSkipped;
                 byte[][] values = isOwnUpdate ? request.Values : answer.Values;
                 ulong first = previous + 1UL ?? 0;
                 ulong count = (ulong)answer.SkippedVersions + (ulong)values.Length;
-                if (values.Length == 0 || answer.Info.Length != values.Length || count > byte.MaxValue || first + count - 1 > uint.MaxValue)
+                if (count == 0 || answer.Info.Length != values.Length || count > byte.MaxValue || first + count - 1 > uint.MaxValue)
                 {
                     throw TransparencyException.Invalid("The answer does not have the expected versions.");
                 }
@@ -356,9 +375,14 @@ namespace Lucinda.KeyTransparency
                     state.Watch(answer.Position, greatest, tree.Size);
                 }
 
+                state.BeforeUnproven ??= before;
+                state.DropProven();
                 Commit(tree, verified, answer.Head);
                 state.Prune();
                 _owned[label] = state;
+
+                // When the answer to an earlier attempt got lost, the log already has the versions.
+                isOwnUpdate |= versions.Count > 0 && versions.Select(version => version.Value).SequenceEqual(request.Values, ByteArrayComparer.Instance);
                 return new TransparencyUpdateResult(isOwnUpdate, !isDistinguished, versions);
             });
         }
@@ -384,11 +408,12 @@ namespace Lucinda.KeyTransparency
         /// <param name="response">The answer of the log.</param>
         /// <returns>
         /// Whether the whole log is checked. Otherwise call <see cref="CreateUpdateRequest"/> without values to learn about new versions, and then monitor the label again. When this makes no
-        /// progress, the log hides something.
+        /// progress, the log hides something. After an error with <see cref="CryptoErrorCode.AuthenticationFailed"/>, tell the user. The client then forgets versions that the log has reported, but
+        /// never proven. Ask for them again with <see cref="CreateUpdateRequest"/>.
         /// </returns>
         public CryptoResult<bool> ProcessOwnerMonitorResponse(TransparencyRequest request, byte[] response)
         {
-            return Run(() =>
+            return RunForOwner(request, () =>
             {
                 ProofResponse answer = Read(request, TransparencyRequestType.OwnerMonitor, response, reader => ProofResponse.Read(reader, Configuration));
                 OwnerState state = GetOwned(request.Label).Clone();
@@ -398,7 +423,8 @@ namespace Lucinda.KeyTransparency
                 }
 
                 CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
-                List<MonitoredVersion> monitored = tree.Monitor(state.Map, isOwner: true, state.Verified);
+                Dictionary<ulong, uint> map = GetRequested(request, state);
+                List<MonitoredVersion> monitored = tree.Monitor(map, isOwner: true, state.Verified);
                 ulong? verifiedEntry = state.Verified;
                 bool isComplete = tree.MonitorOwned(state.Verified, state.GetGreatestVersion, _ => tree.HasNoMoreProofs, entry => verifiedEntry = entry);
                 VerifiedTree verified = Finish(tree, answer.Head);
@@ -409,12 +435,8 @@ namespace Lucinda.KeyTransparency
                     state.Verify(position);
                 }
 
-                state.Map.Clear();
-                foreach (MonitoredVersion item in monitored.Where(item => item.Skipped == null || item.Skipped > state.Verified || state.Verified == null))
-                {
-                    state.Map.Add(item.Position, item.Version);
-                }
-
+                state.Replace(map.Keys, monitored.Where(item => item.Skipped == null || item.Skipped > state.Verified || state.Verified == null));
+                state.DropProven();
                 Commit(tree, verified, answer.Head);
                 state.Prune();
                 _owned[request.Label] = state;
@@ -449,13 +471,14 @@ namespace Lucinda.KeyTransparency
                 List<ulong> entries = tree.GetRecentDistinguished(request.Start, RecentEntries);
                 VerifiedTree verified = Finish(tree, answer.Head);
                 entries.Reverse();
-                List<RetainedTree> distinguished = [.. _distinguished.Where(item => item.Size - 1 <= request.Start), .. entries.Select(entry => verified.Retain(entry + 1))];
+                List<RetainedTree> distinguished =
+                [
+                    .. _distinguished.Where(item => item.Size - 1 <= request.Start && !IsExpired(item, tree.LastTimestamp)),
+                    .. entries.Select(entry => verified.Retain(entry + 1)),
+                ];
                 Commit(tree, verified, answer.Head);
                 _distinguished = [.. distinguished.Skip(distinguished.Count - RecentEntries)];
-
-                // A credential is confirmed when all users know the entry that it has searched, and its content is the same.
-                _pending.RemoveAll(credential => _distinguished.Exists(item =>
-                    item.Size - 1 == credential.Terminal && item.Frontier[^1].PrefixRoot.AsSpan().SequenceEqual(credential.PrefixRoot)));
+                _pending.RemoveAll(IsConfirmed);
                 return entries.Count;
             });
         }
@@ -475,7 +498,8 @@ namespace Lucinda.KeyTransparency
                 WireReader reader = new(Operation.Required(credential));
                 Credential content = Credential.Read(reader, Configuration);
                 reader.End();
-                RetainedTree known = _distinguished.Find(tree => tree.Size - 1 == content.Position)
+                ulong now = (ulong)Math.Max(0, _clock().ToUnixTimeMilliseconds());
+                RetainedTree known = _distinguished.Find(tree => tree.Size - 1 == content.Position && !IsExpired(tree, now))
                     ?? throw new TransparencyException(CryptoErrorCode.General, "The credential refers to an entry of the log that the client does not know, or that is too old.");
                 Dictionary<uint, VersionData> versions = ReadLadder(content.Label, content.Version, content.Opening, content.Value, content.BinaryLadder);
                 if (content.Distinguished != null)
@@ -483,7 +507,7 @@ namespace Lucinda.KeyTransparency
                     CombinedTreeVerifier entry = new(Configuration, known.Size, known, new CombinedTreeProof([], [content.Distinguished], [], []), versions);
                     entry.VerifyGreatest(content.Position, content.Version);
                     entry.Finish(null);
-                    return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: true);
+                    return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: true, known.Frontier[^1].Timestamp);
                 }
 
                 TreeHead head = content.Head!;
@@ -507,6 +531,11 @@ namespace Lucinda.KeyTransparency
                     throw TransparencyException.Invalid("The signature of the log is invalid.");
                 }
 
+                if (tree.LastTimestamp > (decimal)now + TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAhead))
+                {
+                    throw TransparencyException.Invalid("The credential contains an entry from the future.");
+                }
+
                 LabelState state = new();
                 foreach ((uint version, VersionData data) in versions.Where(item => item.Key <= content.Version))
                 {
@@ -515,18 +544,29 @@ namespace Lucinda.KeyTransparency
 
                 PendingCredential pending = new(
                     [.. credential], content.Label, content.Version, terminal, verified.Entries[terminal].PrefixRoot, verified.Retain(tree.Size), state);
-                if (!_pending.Exists(item => item.Data.AsSpan().SequenceEqual(credential)))
+                if (IsContradicted(pending))
                 {
+                    throw Contradicted();
+                }
+
+                bool isConfirmed = IsConfirmed(pending);
+                if (!isConfirmed && !_pending.Exists(item => item.Data.AsSpan().SequenceEqual(credential)))
+                {
+                    if (_pending.Count >= MaximumPending || _pending.Count(item => item.Label == content.Label) >= MaximumPendingPerLabel)
+                    {
+                        throw new TransparencyException(CryptoErrorCode.General, "There are too many credentials that are not confirmed yet.");
+                    }
+
                     _pending.Add(pending);
                 }
 
-                return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: false);
+                return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed, tree.LastTimestamp);
             });
         }
 
         /// <summary>Confirms one of the <see cref="PendingCredentials"/>.</summary>
         /// <param name="credential">The credential.</param>
-        /// <param name="update">The data from <see cref="TransparencyLog.CreateCredentialUpdate"/>.</param>
+        /// <param name="update">The data from <see cref="TransparencyLog.CreateCredentialUpdate"/> for the <see cref="TransparencyPendingCredential.ConfirmingPosition"/>.</param>
         /// <returns>
         /// <c>true</c>, or an error. If a credential that <see cref="TransparencyPendingCredential.NeedsConfirmation"/> cannot be confirmed in any way, tell the user: the log has probably
         /// shown a wrong value to somebody, and hides it now.
@@ -537,16 +577,16 @@ namespace Lucinda.KeyTransparency
             {
                 PendingCredential pending = _pending.Find(item => item.Data.AsSpan().SequenceEqual(Operation.Required(credential)))
                     ?? throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The credential is unknown, or confirmed already.");
+                if (IsContradicted(pending))
+                {
+                    throw Contradicted();
+                }
+
                 RetainedTree known = FindConfirmation(pending)
                     ?? throw new TransparencyException(CryptoErrorCode.General, "The client does not know an entry yet that can confirm the credential. Try it again after the next request for distinguished entries.");
                 WireReader reader = new(Operation.Required(update));
                 CombinedTreeProof proof = CombinedTreeProof.Read(reader);
                 reader.End();
-                if (known.Size < pending.Tree.Size)
-                {
-                    throw TransparencyException.Invalid("The log contradicts the credential.");
-                }
-
                 CombinedTreeVerifier tree = new(Configuration, known.Size, pending.Tree, proof, pending.State.Versions);
                 tree.UpdateView();
                 if (Configuration.Mode == TransparencyDeploymentMode.ContactMonitoring)
@@ -628,9 +668,21 @@ namespace Lucinda.KeyTransparency
             return new TransparencyException(CryptoErrorCode.InvalidArgument, "The client has processed another answer since it has created the request. Create a new request.");
         }
 
+        private static TransparencyException Contradicted()
+        {
+            return TransparencyException.Invalid("The credential belongs to another history of the log than the user sees.");
+        }
+
+        /// <summary>Returns what a request can contain of the monitoring map. What is left follows when the earlier entries are done.</summary>
         private static (ulong Position, uint Version)[] ToEntries(LabelState state)
         {
-            return [.. state.Map.Select(item => (item.Key, item.Value))];
+            return [.. state.Map.Take(MaximumMapEntries).Select(item => (item.Key, item.Value))];
+        }
+
+        /// <summary>Returns the part of the monitoring map that the log has answered.</summary>
+        private static Dictionary<ulong, uint> GetRequested(TransparencyRequest request, LabelState state)
+        {
+            return ToEntries(state).SequenceEqual(request.Entries) ? request.Entries.ToDictionary(item => item.Position, item => item.Version) : throw OutdatedRequest();
         }
 
         private T Locked<T>(Func<T> action)
@@ -644,6 +696,26 @@ namespace Lucinda.KeyTransparency
         private CryptoResult<T> Run<T>(Func<T> action)
         {
             return Locked(() => Operation.Run(action));
+        }
+
+        /// <summary>
+        /// Runs an operation of an owner. When the log cannot prove what it has said before, the owner goes back to the last state that is proven. Otherwise one answer that somebody has changed
+        /// would make all later ones invalid.
+        /// </summary>
+        private CryptoResult<T> RunForOwner<T>(TransparencyRequest request, Func<T> action)
+        {
+            return Run(() =>
+            {
+                try
+                {
+                    return action();
+                }
+                catch (TransparencyException ex) when (ex.Code == CryptoErrorCode.AuthenticationFailed && _owned.GetValueOrDefault(request.Label)?.BeforeUnproven is not null)
+                {
+                    _owned[request.Label] = _owned[request.Label].BeforeUnproven!;
+                    throw TransparencyException.Invalid(ex.Message + " The log has not proven the latest versions of the label either. The client has forgotten them.");
+                }
+            });
         }
 
         private LabelState GetContact(string label)
@@ -686,10 +758,40 @@ namespace Lucinda.KeyTransparency
             return answer;
         }
 
-        /// <summary>Returns the first entry that all users know, and that is newer than the version of a credential. The list of them has no gaps.</summary>
+        private bool IsExpired(RetainedTree tree, ulong now)
+        {
+            return Configuration.Lifetime is ulong lifetime && now >= tree.Frontier[^1].Timestamp && now - tree.Frontier[^1].Timestamp >= lifetime;
+        }
+
+        /// <summary>Returns the first entry that all users know, and that is not older than the last entry of a credential.</summary>
         private RetainedTree? FindConfirmation(PendingCredential credential)
         {
-            return _distinguished.Find(tree => tree.Size - 1 >= credential.Terminal);
+            return _distinguished.Find(tree => tree.Size >= credential.Tree.Size);
+        }
+
+        /// <summary>Tells whether all users know an entry of the credential that contains the version, and this entry is the same.</summary>
+        private bool IsConfirmed(PendingCredential credential)
+        {
+            return _distinguished.Exists(tree =>
+                (tree.Size - 1 == credential.Terminal && tree.Frontier[^1].PrefixRoot.AsSpan().SequenceEqual(credential.PrefixRoot)) ||
+                (tree.Size == credential.Tree.Size && tree.Root.AsSpan().SequenceEqual(credential.Tree.Root)));
+        }
+
+        /// <summary>
+        /// Tells whether a credential cannot belong to the history of the log that the user sees. Whoever invents a log can give it any size, so that the real one never has as many entries. But
+        /// the times of the entries have the same order as the entries themselves. So a later entry of the real log at a position inside of the invented one shows the difference.
+        /// </summary>
+        private bool IsContradicted(PendingCredential credential)
+        {
+            RetainedTree theirs = credential.Tree;
+            List<ulong> positions = ImplicitSearchTree.GetFrontier(theirs.Size);
+            return (_tree == null ? _distinguished : _distinguished.Append(_tree)).Any(own =>
+            {
+                LogEntry last = own.Frontier[^1];
+                int index = positions.IndexOf(own.Size - 1);
+                return own.Size > theirs.Size ? last.Timestamp < theirs.Frontier[^1].Timestamp
+                    : last.Timestamp > theirs.Frontier[^1].Timestamp || (index >= 0 && !last.GetValue().AsSpan().SequenceEqual(theirs.Frontier[index].GetValue()));
+            });
         }
 
         /// <summary>Reads what a search result says about the versions of a label.</summary>

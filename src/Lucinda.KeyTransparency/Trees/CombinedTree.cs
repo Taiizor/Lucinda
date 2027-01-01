@@ -67,6 +67,11 @@ namespace Lucinda.KeyTransparency.Trees
         /// <summary>Section 6.1. This asks for the timestamps of the entries above the entry, until one of them is not distinguished.</summary>
         public bool IsDistinguished(ulong entry)
         {
+            if (entry >= Size)
+            {
+                return false;
+            }
+
             ulong left = 0;
             ulong right = LastTimestamp;
             ulong current = ImplicitSearchTree.Root(Size);

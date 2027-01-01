@@ -22,11 +22,14 @@ namespace Lucinda.KeyTransparency
     /// </remarks>
     public sealed class TransparencyLog
     {
-        /// <summary>The number of values that one entry can add to a label. The draft cannot prove more than 255 versions at once.</summary>
+        /// <summary>The number of values, and of skipped versions, that one entry can add to a label. The draft cannot prove more than 255 versions at once.</summary>
         private const int MaximumValues = 100;
 
         /// <summary>The number of versions without a value that can come before them.</summary>
-        private const int MaximumSkippedValues = 100;
+        private const int MaximumSkippedValues = 10_000;
+
+        /// <summary>The log keeps every value forever, and sends it with every search.</summary>
+        private const int MaximumValueSize = 65536;
 
         /// <summary>The number of distinguished entries that one answer to an owner proves.</summary>
         private const int MaximumOwnerProofs = 30;
@@ -271,8 +274,12 @@ namespace Lucinda.KeyTransparency
 
         /// <summary>Proves that the version of a credential is now in an entry of the log that all users know.</summary>
         /// <param name="credential">A credential from <see cref="CreateCredential"/> that is not confirmed yet.</param>
+        /// <param name="position">
+        /// The <see cref="TransparencyPendingCredential.ConfirmingPosition"/> of the recipient, or <c>null</c> for the first entry that can confirm the credential. Somebody who was not online for
+        /// some days does not know that one any more.
+        /// </param>
         /// <returns>The <c>CredentialUpdate</c> structure of the draft, or an error when there is no such entry yet, or when the credential does not need one.</returns>
-        public CryptoResult<byte[]> CreateCredentialUpdate(byte[] credential)
+        public CryptoResult<byte[]> CreateCredentialUpdate(byte[] credential, ulong? position = null)
         {
             return Run(() =>
             {
@@ -289,13 +296,18 @@ namespace Lucinda.KeyTransparency
                 CombinedTreeProver search = CreateProver(content.Position + 1, data, size);
                 ulong terminal = search.SearchGreatest(content.Version);
                 CombinedTreeProver tree = CreateProver((ulong?)null, data);
-                if (tree.IsDistinguished(terminal))
+                if (position == null && tree.IsDistinguished(terminal))
                 {
                     throw InvalidRequest("The credential needs no confirmation, because all users know its entry.");
                 }
 
-                ulong next = ImplicitSearchTree.GetAncestors(terminal, _log.Size).Where(entry => entry > terminal && tree.IsDistinguished(entry)).Cast<ulong?>().Min()
+                ulong next = position ?? ImplicitSearchTree.GetAncestors(terminal, _log.Size).Where(entry => entry > terminal && tree.IsDistinguished(entry)).Cast<ulong?>().Min()
                     ?? throw InvalidRequest("The log does not have an entry yet that can confirm the credential.");
+                if (next < size - 1 || !tree.IsDistinguished(next))
+                {
+                    throw InvalidRequest("The position must be a distinguished entry that is not older than the credential.");
+                }
+
                 tree = CreateProver(size, data, next + 1);
                 if (Configuration.Mode == TransparencyDeploymentMode.ContactMonitoring)
                 {
@@ -502,10 +514,22 @@ namespace Lucinda.KeyTransparency
                     throw InvalidRequest("There are no new versions of the label.");
                 }
 
+                // Everything that can fail comes before the change. Otherwise the log would have stored it, and the user would think that it has not.
+                if (Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing && _auditorHead == null)
+                {
+                    throw NotAudited();
+                }
+
                 long skipped = signedVersion is uint signed ? (long)signed - label.Versions.Count : 0;
                 if (skipped is < 0 or > MaximumSkippedValues)
                 {
                     throw InvalidRequest("The service operator has signed a version that does not fit this label.");
+                }
+
+                CheckValues(request.Values);
+                for (; skipped > MaximumValues; skipped -= MaximumValues)
+                {
+                    Append([new LabelChange(request.Label, MaximumValues, [])]);
                 }
 
                 Append([new LabelChange(request.Label, (int)skipped, newValues)]);
@@ -556,7 +580,12 @@ namespace Lucinda.KeyTransparency
 
             return new FullTreeHead(
                 GetTreeHead(),
-                Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing ? _auditorHead ?? throw InvalidRequest("The auditor has not signed the log yet.") : null);
+                Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing ? _auditorHead ?? throw NotAudited() : null);
+        }
+
+        private static TransparencyException NotAudited()
+        {
+            return InvalidRequest("The auditor has not signed the log yet.");
         }
 
         private TreeHead GetTreeHead()
@@ -612,11 +641,25 @@ namespace Lucinda.KeyTransparency
             return map;
         }
 
+        /// <summary>Checks the new values for one label.</summary>
+        internal static void CheckValues(IReadOnlyCollection<byte[]> values)
+        {
+            if (values.Count > MaximumValues)
+            {
+                throw InvalidRequest($"A label can get at most {MaximumValues} new versions at once.");
+            }
+
+            if (values.Any(value => value.Length > MaximumValueSize))
+            {
+                throw InvalidRequest($"A value can have at most {MaximumValueSize} bytes.");
+            }
+        }
+
         private ulong Append(IReadOnlyList<LabelChange> changes)
         {
-            if (changes.Any(change => change.Values.Count > MaximumValues))
+            foreach (LabelChange change in changes)
             {
-                throw InvalidRequest("One entry cannot add so many versions to a label.");
+                CheckValues([.. change.Values.Select(value => value.Value)]);
             }
 
             ulong timestamp = (ulong)Math.Max(0, _clock().ToUnixTimeMilliseconds());

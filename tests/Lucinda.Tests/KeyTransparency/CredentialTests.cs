@@ -136,7 +136,8 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.True(Assert.Single(_bob.PendingCredentials).NeedsConfirmation);
             CryptoResult<bool> result = _bob.ConfirmCredential(credential, WireWriter.Write(new CombinedTreeProof([], [], [], []).Write));
             AssertDishonest(result);
-            Assert.Contains("contradicts", result.Error, StringComparison.Ordinal);
+            Assert.Contains("another history", result.Error, StringComparison.Ordinal);
+            Assert.True(Assert.Single(_bob.PendingCredentials).IsContradicted);
         }
 
         /// <summary>Those who were not online for some time know only older entries.</summary>
@@ -312,6 +313,27 @@ namespace Lucinda.Tests.KeyTransparency
             }
         }
 
+        /// <summary>
+        /// Mallory writes to Bob in the name of Alice, and sends a credential. It is valid, but it is for her own name.
+        /// </summary>
+        [Fact]
+        public void CredentialOfSomebodyElse_IsNotTakenForTheContact()
+        {
+            using AccountMessaging mallory = new(new SecureMessagingOptions { Suite = CipherSuite.ClassicalP384, CryptoProvider = TestSetup.DefaultProvider });
+            using AccountMessaging bob = new(new SecureMessagingOptions { Suite = CipherSuite.ClassicalP384, CryptoProvider = TestSetup.DefaultProvider });
+            mallory.CreateAccount().Ok();
+            bob.CreateAccount().Ok();
+            DeviceList devices = mallory.GetDeviceList().Ok();
+            Value(_network.Log.Publish([new("mallory", devices.GetTransparencyValue())]));
+            Wait(30);
+            _network.UpdateDistinguished(_bob);
+            TransparencyCredential proven = Value(_bob.VerifyCredential(Value(_network.Log.CreateCredential("mallory"))));
+            AssertDishonest(bob.SetProvenDevices("alice", devices, mallory.ClaimName("alice").Ok(), proven));
+            Assert.Empty(bob.ListContacts());
+            Assert.True(bob.SetProvenDevices("mallory", devices, mallory.ClaimName("mallory").Ok(), proven).Ok());
+            Assert.Equal(CryptoErrorCode.InvalidArgument, bob.SetProvenDevices("mallory", devices, mallory.ClaimName("mallory").Ok(), (TransparencyCredential)null!).ErrorCode);
+        }
+
         /// <summary>From a user name to an account that can receive messages, without comparing safety numbers.</summary>
         [Fact]
         public void Accounts_AreVerifiedWithTheLog()
@@ -323,15 +345,26 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyRequest request = Value(_alice.CreateUpdateRequest("alice", devices.GetTransparencyValue()));
             Assert.True(Value(_alice.ProcessUpdateResponse(request, _network.Send(request))).IsOwnUpdate);
 
-            byte[] proven = _network.Search(_bob, "alice").Value;
-            Assert.Equal(65, proven.Length);
+            TransparencySearchResult proven = _network.Search(_bob, "alice");
+            Assert.Equal(65, proven.Value.Length);
             CryptoResult<bool> result = bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), stranger.ClaimName("alice").Ok(), proven);
             AssertDishonest(result);
             Assert.Empty(bob.ListContacts());
 
             // Mallory publishes the value of Alice under her own name. The log contains it, but Alice never claimed this name.
             NameClaim claim = alice.ClaimName("alice").Ok();
-            Assert.Equal(CryptoErrorCode.AuthenticationFailed, bob.SetProvenDevices("mallory", devices, claim, proven).ErrorCode);
+            TransparencyClient mallory = _network.CreateClient();
+            _network.Own(mallory, "mallory");
+            request = Value(mallory.CreateUpdateRequest("mallory", devices.GetTransparencyValue()));
+            Assert.True(Value(mallory.ProcessUpdateResponse(request, _network.Send(request))).IsOwnUpdate);
+            TransparencySearchResult forMallory = _network.Search(_bob, "mallory");
+            Assert.Equal(proven.Value, forMallory.Value);
+            AssertDishonest(bob.SetProvenDevices("mallory", devices, claim, forMallory));
+
+            // She cannot use the proof for her own name in the name of Alice either, and not with a claim that she signs herself.
+            AssertDishonest(bob.SetProvenDevices("alice", devices, claim, forMallory));
+            AssertDishonest(bob.SetProvenDevices("mallory", devices, claim, proven));
+            Assert.Equal(CryptoErrorCode.InvalidArgument, bob.SetProvenDevices("alice", devices, claim, (TransparencySearchResult)null!).ErrorCode);
             Assert.Equal(CryptoErrorCode.AuthenticationFailed, bob.SetProvenDevices("alice", devices, stranger.ClaimName("alice").Ok(), proven).ErrorCode);
             Assert.Empty(bob.ListContacts());
             Assert.True(bob.SetProvenDevices("alice", devices, claim, proven).Ok());
@@ -340,9 +373,12 @@ namespace Lucinda.Tests.KeyTransparency
             using AccountMessaging tablet = new(Options());
             tablet.CompleteLink(alice.AddDevice(tablet.CreateLinkRequest().Ok()).Ok()).Ok();
             Assert.Equal(2, alice.GetDeviceList().Ok().Devices.Count);
-            Assert.Equal(proven, alice.GetDeviceList().Ok().GetTransparencyValue());
-            Assert.NotEqual(proven, stranger.GetDeviceList().Ok().GetTransparencyValue());
-            Assert.Equal(CryptoErrorCode.IdentityChanged, bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), stranger.ClaimName("alice").Ok(), stranger.GetDeviceList().Ok().GetTransparencyValue()).ErrorCode);
+            Assert.Equal(proven.Value, alice.GetDeviceList().Ok().GetTransparencyValue());
+            Assert.NotEqual(proven.Value, stranger.GetDeviceList().Ok().GetTransparencyValue());
+            Value(_network.Log.Publish([new("alice", stranger.GetDeviceList().Ok().GetTransparencyValue())]));
+            Assert.Equal(
+                CryptoErrorCode.IdentityChanged,
+                bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), stranger.ClaimName("alice").Ok(), _network.Search(_bob, "alice")).ErrorCode);
 
             static AccountMessaging CreateAccount()
             {

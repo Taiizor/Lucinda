@@ -41,6 +41,7 @@ namespace Lucinda.Tests.KeyTransparency
 
             string[] labels = ["alice", "bob", "carol", "dave"];
             Dictionary<string, List<string?>> published = labels.ToDictionary(label => label, _ => new List<string?>());
+            Dictionary<string, string> pending = [];
             TransparencyClient[] clients = [.. labels.Select(_ => network.CreateClient())];
             Dictionary<string, int> operations = [];
             int value = 0;
@@ -69,11 +70,9 @@ namespace Lucinda.Tests.KeyTransparency
                         if (mode == TransparencyDeploymentMode.ThirdPartyManagement)
                         {
                             // The service operator signs something that never arrives at the log. The next change has to skip these versions.
-                            if (client.OwnedLabels.Count > 0)
-                            {
-                                Value(network.Operator.Authorize(Value(client.CreateUpdateRequest(labels[user], Bytes("lost"), Bytes("lost")))));
-                                Count("lost");
-                            }
+                            pending[labels[user]] = "value " + value++;
+                            network.LoseVersions(labels[user], random.Next(5) == 0 ? 90 : random.Next(1, 4), pending[labels[user]]);
+                            Count("lost");
 
                             break;
                         }
@@ -179,7 +178,7 @@ namespace Lucinda.Tests.KeyTransparency
             string[] expected =
             [
                 "own", "update", "owner monitor", "search", "search version",
-                .. (string[])(mode == TransparencyDeploymentMode.ThirdPartyManagement ? ["lost", "skipped"] : ["publish", "foreign update"]),
+                .. (string[])(mode == TransparencyDeploymentMode.ThirdPartyManagement ? ["lost", "skipped", "foreign update"] : ["publish", "foreign update"]),
             ];
             Assert.All(expected, name => Assert.True(operations.GetValueOrDefault(name) > 0, name));
 
@@ -194,15 +193,31 @@ namespace Lucinda.Tests.KeyTransparency
                 while (true)
                 {
                     TransparencyUpdateResult update = network.Update(client, label, values);
-                    if (update.IsOwnUpdate)
+                    if (mode == TransparencyDeploymentMode.ThirdPartyManagement)
                     {
-                        Count("update");
-                        while (published[label].Count < update.Versions[0].Version)
+                        while (update.Versions.Count > 0 && published[label].Count < update.Versions[0].Version)
                         {
-                            Assert.Equal(TransparencyDeploymentMode.ThirdPartyManagement, mode);
                             published[label].Add(null);
                         }
 
+                        if (pending.Remove(label, out string? earlier))
+                        {
+                            // The values that were authorized before come first, maybe after an entry without values.
+                            if (update.Versions.Count == 0)
+                            {
+                                Count("only skipped");
+                                pending.Add(label, earlier);
+                                continue;
+                            }
+
+                            Assert.False(update.IsOwnUpdate);
+                            published[label].Add(earlier);
+                        }
+                    }
+
+                    if (update.IsOwnUpdate)
+                    {
+                        Count("update");
                         published[label].AddRange(values);
                         Assert.Equal(published[label].Count - values.Length, (int)update.Versions[0].Version);
                         CheckVersions(label, update);

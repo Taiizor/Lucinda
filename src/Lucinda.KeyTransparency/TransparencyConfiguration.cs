@@ -92,6 +92,13 @@ namespace Lucinda.KeyTransparency
         {
             Algorithms = SuiteAlgorithms.Get(CipherSuite) ?? throw TransparencyException.Malformed("The cipher suite is unknown.");
             Algorithms.Vrf.ValidatePublicKey(VrfPublicKey);
+            if (!Algorithms.Signature.IsPublicKey(SignaturePublicKey) ||
+                (Mode == TransparencyDeploymentMode.ThirdPartyManagement && !Algorithms.Signature.IsPublicKey(LeafPublicKey)) ||
+                (Mode == TransparencyDeploymentMode.ThirdPartyAuditing && !Algorithms.Signature.IsPublicKey(AuditorPublicKey)))
+            {
+                throw TransparencyException.Malformed("A public key is invalid, or belongs to another cipher suite.");
+            }
+
             return MaximumLifetime == null || (MaximumLifetime > TimeSpan.Zero && MaximumLifetime > ReasonableMonitoringWindow)
                 ? this
                 : throw TransparencyException.Malformed("The maximum lifetime of entries must be greater than the reasonable monitoring window.");

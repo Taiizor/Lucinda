@@ -8,12 +8,13 @@ namespace Lucinda.KeyTransparency
     /// <summary>The verified value of a label.</summary>
     public sealed class TransparencySearchResult
     {
-        internal TransparencySearchResult(string label, uint version, byte[] value, bool requiresMonitoring)
+        internal TransparencySearchResult(string label, uint version, byte[] value, bool requiresMonitoring, bool requiresAudit)
         {
             Label = label;
             Version = version;
             Value = value;
             RequiresMonitoring = requiresMonitoring;
+            RequiresAudit = requiresAudit;
         }
 
         /// <summary>Gets the label.</summary>
@@ -26,21 +27,29 @@ namespace Lucinda.KeyTransparency
         public byte[] Value { get; }
 
         /// <summary>
-        /// Gets a value indicating whether the version is so new that its owner may not have checked it. The client then remembers it, and the application has to call
-        /// <see cref="TransparencyClient.CreateMonitorRequest"/> regularly.
+        /// Gets a value indicating whether the version is newer than all entries that its owner checks. The client then remembers it, and the application has to call
+        /// <see cref="TransparencyClient.CreateMonitorRequest"/> regularly. <c>false</c> does not mean that the owner has looked already: this happens about once a day.
         /// </summary>
         public bool RequiresMonitoring { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether the version is newer than all entries that the auditor has checked. This only happens with <see cref="TransparencyDeploymentMode.ThirdPartyAuditing"/>.
+        /// A dishonest log could show such an entry to this user alone, and drop it before the auditor sees it. Search the label again after
+        /// <see cref="TransparencyConfiguration.MaximumAuditorLag"/>: an error then shows that this has happened.
+        /// </summary>
+        public bool RequiresAudit { get; }
     }
 
     /// <summary>The value of a label that another user has proven with a credential.</summary>
     public sealed class TransparencyCredential
     {
-        internal TransparencyCredential(string label, uint version, byte[] value, bool isConfirmed)
+        internal TransparencyCredential(string label, uint version, byte[] value, bool isConfirmed, ulong timestamp)
         {
             Label = label;
             Version = version;
             Value = value;
             IsConfirmed = isConfirmed;
+            AsOf = DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Min(timestamp, (ulong)DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()));
         }
 
         /// <summary>Gets the label.</summary>
@@ -57,17 +66,24 @@ namespace Lucinda.KeyTransparency
         /// <see cref="TransparencyClient.PendingCredentials"/> until this is the case.
         /// </summary>
         public bool IsConfirmed { get; }
+
+        /// <summary>
+        /// Gets the time of the entry for which the credential shows that this was the newest version. There can be a newer one since then, for example because the key was stolen. When that
+        /// matters, limit the age, and ask the sender for a new credential.
+        /// </summary>
+        public DateTimeOffset AsOf { get; }
     }
 
     /// <summary>A credential whose version is not yet in an entry of the log that all users know.</summary>
     public sealed class TransparencyPendingCredential
     {
-        internal TransparencyPendingCredential(string label, uint version, byte[] data, bool needsConfirmation)
+        internal TransparencyPendingCredential(string label, uint version, byte[] data, ulong? confirmingPosition, bool isContradicted)
         {
             Label = label;
             Version = version;
             Data = data;
-            NeedsConfirmation = needsConfirmation;
+            ConfirmingPosition = confirmingPosition;
+            IsContradicted = isContradicted;
         }
 
         /// <summary>Gets the label.</summary>
@@ -80,10 +96,20 @@ namespace Lucinda.KeyTransparency
         public byte[] Data { get; }
 
         /// <summary>
-        /// Gets a value indicating whether there is an entry that can confirm the credential. Ask its sender for the result of <see cref="TransparencyLog.CreateCredentialUpdate"/>, or the log
-        /// in a way that does not reveal the user, and pass it to <see cref="TransparencyClient.ConfirmCredential"/>.
+        /// Gets the entry of the log that can confirm the credential, or <c>null</c> as long as there is none. Ask the sender of the credential for the result of
+        /// <see cref="TransparencyLog.CreateCredentialUpdate"/> with this position, or the log in a way that does not reveal the user, and pass it to
+        /// <see cref="TransparencyClient.ConfirmCredential"/>.
         /// </summary>
-        public bool NeedsConfirmation { get; }
+        public ulong? ConfirmingPosition { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether the credential belongs to another history of the log than the user sees. This needs no confirmation any more: the log is dishonest, and the user must
+        /// not trust the value.
+        /// </summary>
+        public bool IsContradicted { get; }
+
+        /// <summary>Gets a value indicating whether something has to be done now: there is a <see cref="ConfirmingPosition"/>, or the credential <see cref="IsContradicted"/>.</summary>
+        public bool NeedsConfirmation => ConfirmingPosition != null || IsContradicted;
     }
 
     /// <summary>New versions of a label, for its owner.</summary>
@@ -97,14 +123,14 @@ namespace Lucinda.KeyTransparency
         }
 
         /// <summary>
-        /// Gets a value indicating whether the versions are those of the request. Otherwise somebody else has created them before, and the log has ignored the request. The application
-        /// must tell the user when they do not come from another device of the user.
+        /// Gets a value indicating whether the versions have the values of the request. This is also the case when an earlier answer to the same request was lost. Otherwise somebody else has
+        /// created them before, and the log has ignored the request. The application must tell the user when they do not come from another device of the user.
         /// </summary>
         public bool IsOwnUpdate { get; }
 
         /// <summary>
         /// Gets a value indicating whether the log has proven already that it contains exactly these versions. Otherwise the next answer to
-        /// <see cref="TransparencyClient.CreateOwnerMonitorRequest"/> proves it, and the application should send this request immediately.
+        /// <see cref="TransparencyClient.CreateOwnerMonitorRequest"/> proves it, and the application should send this request immediately. Until then nothing shows that the versions exist at all.
         /// </summary>
         public bool IsProven { get; }
 

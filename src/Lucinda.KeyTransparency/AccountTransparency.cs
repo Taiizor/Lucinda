@@ -33,21 +33,53 @@ namespace Lucinda.KeyTransparency
         /// everybody can publish the public value of somebody else under the own name.
         /// </summary>
         /// <param name="account">The account of the local user.</param>
-        /// <param name="contact">The name of the contact, which must be the label of the search or of the credential.</param>
+        /// <param name="contact">The name of the contact. It has to be the label of the search.</param>
         /// <param name="devices">The device list from the server.</param>
         /// <param name="claim">The result of <see cref="AccountMessaging.ClaimName"/> from the server.</param>
-        /// <param name="provenValue">The <see cref="TransparencySearchResult.Value"/> or the <see cref="TransparencyCredential.Value"/>.</param>
+        /// <param name="proof">The result of the search.</param>
         /// <returns>
         /// The result of <see cref="AccountMessaging.SetDevices(string?, DeviceList)"/>. An error with <see cref="CryptoErrorCode.AuthenticationFailed"/> means that the server has sent the devices of another account
-        /// than the log contains, or that the account does not go by this name. An error with <see cref="CryptoErrorCode.IdentityChanged"/> means that the contact really has a new account; the application should tell the user.
+        /// than the log contains, that the proof is for another name, or that the account does not go by this name. An error with <see cref="CryptoErrorCode.IdentityChanged"/> means that the contact really has a new account; the application should tell the user.
         /// </returns>
-        public static CryptoResult<bool> SetProvenDevices(this AccountMessaging account, string contact, DeviceList devices, NameClaim claim, byte[] provenValue)
+        /// <remarks>
+        /// The log only knows the account, and not its devices. A server can still give a new contact an old list with a device that was removed since then. The next message of the contact
+        /// corrects that.
+        /// </remarks>
+        public static CryptoResult<bool> SetProvenDevices(this AccountMessaging account, string contact, DeviceList devices, NameClaim claim, TransparencySearchResult proof)
+        {
+            return SetProvenDevices(account, contact, devices, claim, Operation.Run(() => (Operation.Required(proof).Label, proof.Value)));
+        }
+
+        /// <param name="account">The account of the local user.</param>
+        /// <param name="contact">The name of the contact. It has to be the label of the credential: everybody can send a valid credential for the own name.</param>
+        /// <param name="devices">The device list from the contact or from the server.</param>
+        /// <param name="claim">The result of <see cref="AccountMessaging.ClaimName"/> of the contact.</param>
+        /// <param name="proof">
+        /// The verified credential. When it is not <see cref="TransparencyCredential.IsConfirmed"/>, the devices are set nevertheless, and
+        /// <see cref="TransparencyClient.PendingCredentials"/> tells later whether the log was honest.
+        /// </param>
+        /// <inheritdoc cref="SetProvenDevices(AccountMessaging, string, DeviceList, NameClaim, TransparencySearchResult)"/>
+        public static CryptoResult<bool> SetProvenDevices(this AccountMessaging account, string contact, DeviceList devices, NameClaim claim, TransparencyCredential proof)
+        {
+            return SetProvenDevices(account, contact, devices, claim, Operation.Run(() => (Operation.Required(proof).Label, proof.Value)));
+        }
+
+        private static CryptoResult<bool> SetProvenDevices(AccountMessaging account, string contact, DeviceList devices, NameClaim claim, CryptoResult<(string Label, byte[] Value)> proof)
         {
             ArgumentNullException.ThrowIfNull(account);
             CryptoResult<bool> isProven = Operation.Run(() =>
             {
-                Operation.Required(contact);
-                return CryptoHelpers.ConstantTimeEquals(Operation.Required(devices).GetTransparencyValue(), Operation.Required(provenValue))
+                if (proof.IsFailure)
+                {
+                    throw new TransparencyException(proof.ErrorCode, proof.Error);
+                }
+
+                if (Operation.Required(contact) != proof.Value.Label)
+                {
+                    throw TransparencyException.Invalid($"The proof is for '{proof.Value.Label}', and not for this contact.");
+                }
+
+                return CryptoHelpers.ConstantTimeEquals(Operation.Required(devices).GetTransparencyValue(), proof.Value.Value)
                     ? true
                     : throw TransparencyException.Invalid("The devices belong to another account than the log contains for this contact.");
             });

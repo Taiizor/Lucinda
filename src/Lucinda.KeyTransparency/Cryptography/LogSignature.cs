@@ -3,6 +3,7 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 
+using Lucinda.Abstractions;
 using Lucinda.BouncyCastle;
 using Lucinda.KeyTransparency.Internal;
 using Org.BouncyCastle.Asn1.X9;
@@ -25,6 +26,9 @@ namespace Lucinda.KeyTransparency.Cryptography
         public abstract byte[] GetPublicKey(byte[] privateKey);
 
         public abstract byte[] Sign(byte[] privateKey, byte[] message);
+
+        /// <summary>Tells whether something is a public key for this algorithm. A log with a wrong key of a third party could never answer a request.</summary>
+        public abstract bool IsPublicKey(byte[] publicKey);
 
         /// <summary>Returns <c>false</c> for an invalid signature, and also for an invalid key.</summary>
         public abstract bool Verify(byte[] publicKey, byte[] message, byte[] signature);
@@ -64,6 +68,18 @@ namespace Lucinda.KeyTransparency.Cryptography
                 Q = ToCoordinates(publicKey),
             });
             return ecdsa.SignData(message, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        }
+
+        public override bool IsPublicKey(byte[] publicKey)
+        {
+            try
+            {
+                return publicKey.Length == 1 + (2 * CoordinateSize) && publicKey[0] == 4 && !Curve.Curve.DecodePoint(publicKey).IsInfinity;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
         }
 
         public override bool Verify(byte[] publicKey, byte[] message, byte[] signature)
@@ -125,17 +141,35 @@ namespace Lucinda.KeyTransparency.Cryptography
 
         public override byte[] GetPublicKey(byte[] privateKey)
         {
-            return Ed25519.GetPublicKey(privateKey).Value!;
+            return Unwrap(Ed25519.GetPublicKey(privateKey));
         }
 
         public override byte[] Sign(byte[] privateKey, byte[] message)
         {
-            return Ed25519.Sign(privateKey, message).Value!;
+            return Unwrap(Ed25519.Sign(privateKey, message));
+        }
+
+        public override bool IsPublicKey(byte[] publicKey)
+        {
+            try
+            {
+                Edwards25519Vrf.Instance.ValidatePublicKey(publicKey);
+                return true;
+            }
+            catch (TransparencyException)
+            {
+                return false;
+            }
         }
 
         public override bool Verify(byte[] publicKey, byte[] message, byte[] signature)
         {
             return Ed25519.Verify(publicKey, message, signature).GetValueOrDefault(false);
+        }
+
+        private static byte[] Unwrap(CryptoResult<byte[]> result)
+        {
+            return result.IsSuccess ? result.Value : throw TransparencyException.Malformed("The private signing key is invalid.");
         }
     }
 }

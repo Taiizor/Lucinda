@@ -84,6 +84,21 @@ namespace Lucinda.KeyTransparency.Protocol
             Map.TryAdd(position, version);
         }
 
+        /// <summary>Takes over the result of monitoring some entries of the map.</summary>
+        public void Replace(IEnumerable<ulong> checkedEntries, IEnumerable<MonitoredVersion> monitored)
+        {
+            foreach (ulong position in checkedEntries.ToArray())
+            {
+                Map.Remove(position);
+            }
+
+            foreach (MonitoredVersion item in monitored)
+            {
+                // Another entry that was not checked yet can have a newer version already.
+                Map[item.Position] = Math.Max(item.Version, Map.GetValueOrDefault(item.Position));
+            }
+        }
+
         /// <summary>Forgets the versions that no proof can look up anymore.</summary>
         public virtual void Prune()
         {
@@ -127,9 +142,23 @@ namespace Lucinda.KeyTransparency.Protocol
         /// <summary>Gets the entries that have added versions, and the greatest version since then. The first one can be <see cref="Verified"/> instead of the actual entry.</summary>
         public List<(ulong Position, uint Version)> History { get; private init; } = [];
 
+        /// <summary>
+        /// Gets or sets the state before versions that the log has reported, but not proven yet. When the log cannot prove them, they do not exist, and the owner has to go back: somebody on the
+        /// way could have changed the answer.
+        /// </summary>
+        public OwnerState? BeforeUnproven { get; set; }
+
         public uint? GreatestVersion => History.Count == 0 ? null : History[^1].Version;
 
         public static new OwnerState Read(WireReader reader)
+        {
+            OwnerState state = ReadOne(reader);
+            OwnerState[] before = reader.Vector(4, 14, ReadOne);
+            state.BeforeUnproven = before.Length <= 1 ? before.SingleOrDefault() : throw TransparencyException.Malformed("The state of a label is invalid.");
+            return state;
+        }
+
+        private static OwnerState ReadOne(WireReader reader)
         {
             OwnerState state = new();
             state.ReadContent(reader);
@@ -140,6 +169,13 @@ namespace Lucinda.KeyTransparency.Protocol
 
         public override void Write(WireWriter writer)
         {
+            WriteContent(writer);
+            OwnerState[] before = BeforeUnproven == null ? [] : [BeforeUnproven];
+            writer.Vector(before, 4, (item, state) => state.WriteContent(item));
+        }
+
+        private void WriteContent(WireWriter writer)
+        {
             base.Write(writer);
             writer.Optional(Verified, (item, position) => item.UInt64(position))
                 .Vector(History, 4, (item, entry) => item.UInt64(entry.Position).UInt32(entry.Version));
@@ -147,7 +183,7 @@ namespace Lucinda.KeyTransparency.Protocol
 
         public new OwnerState Clone()
         {
-            OwnerState state = new() { Verified = Verified, History = [.. History] };
+            OwnerState state = new() { Verified = Verified, History = [.. History], BeforeUnproven = BeforeUnproven };
             foreach ((ulong position, uint version) in Map)
             {
                 state.Map.Add(position, version);
@@ -159,6 +195,15 @@ namespace Lucinda.KeyTransparency.Protocol
             }
 
             return state;
+        }
+
+        /// <summary>Forgets the earlier state when everything is proven.</summary>
+        public void DropProven()
+        {
+            if (History.TrueForAll(entry => Versions.TryGetValue(entry.Version, out VersionData? data) && data.IsProven))
+            {
+                BeforeUnproven = null;
+            }
         }
 
         /// <summary>Returns the version that the label had in an entry after <see cref="Verified"/>.</summary>
