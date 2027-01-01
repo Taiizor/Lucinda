@@ -36,7 +36,7 @@
         <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
         <RuntimeIdentifier>iossimulator-arm64</RuntimeIdentifier>
         <MtouchLink>None</MtouchLink>
-        <!-- A simulator accepts the signature of the linker. Another one fails in CI, because the clock of the machines is wrong. -->
+        <!-- This fails in CI, because the clock of the machines is wrong. run-ios.sh signs the application instead. -->
         <EnableCodeSigning>false</EnableCodeSigning>
         <AppManifest>Platforms\iOS\Info.plist</AppManifest>
         <NoWarn>$(NoWarn);CA1416;CA1422</NoWarn>
