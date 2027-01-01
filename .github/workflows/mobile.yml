@@ -50,11 +50,21 @@ jobs:
                   sudo udevadm trigger --name-match=kvm
                   tools="$ANDROID_HOME/cmdline-tools/latest/bin"
                   "$tools/sdkmanager" --install emulator platform-tools "$EMULATOR_IMAGE" > /dev/null
+
+                  # Otherwise the two tools use different directories.
+                  export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+                  mkdir "$ANDROID_AVD_HOME"
                   echo no | "$tools/avdmanager" create avd --name tests --package "$EMULATOR_IMAGE"
                   echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
                   nohup "$ANDROID_HOME/emulator/emulator" -avd tests -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
-                  timeout 600 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' ||
-                      { tail -n 50 "$RUNNER_TEMP/emulator.log"; exit 1; }
+                  emulator=$!
+                  for attempt in $(seq 200); do
+                      [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && exit 0
+                      kill -0 "$emulator" 2> /dev/null || break
+                      sleep 3
+                  done
+                  tail -n 50 "$RUNNER_TEMP/emulator.log"
+                  exit 1
 
             - name: Test
               run: tests/Lucinda.Tests.Mobile/run-android.sh "$(find tests/Lucinda.Tests.Mobile/bin -name '*-Signed.apk' | head -n 1)"
