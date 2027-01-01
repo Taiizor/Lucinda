@@ -5,6 +5,7 @@
 
 #if NET6_0_OR_GREATER
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using Lucinda.Providers;
 
 namespace Lucinda
@@ -35,7 +36,8 @@ namespace Lucinda
         /// <remarks>
         /// Never restore an old copy of the storage while the conversation goes on, because keys would be used again. When a second instance
         /// opens the storage, the first one can no longer change anything, and its methods fail with
-        /// <see cref="CryptoErrorCode.StorageFailed"/>.
+        /// <see cref="CryptoErrorCode.StorageFailed"/>. This helps to find a mistake, but it is no lock: a write of the first instance that has started already can
+        /// still arrive, and put old keys back. So make sure that only one instance runs at a time, also when an app and its extension share the storage.
         /// </remarks>
         /// <value>The default is <c>null</c>, which keeps everything in memory only.</value>
         public ISessionStorage? SessionStorage { get; set; }
@@ -48,7 +50,8 @@ namespace Lucinda
         public IAsyncSessionStorage? AsyncSessionStorage { get; set; }
 
         /// <summary>
-        /// Gets or sets the 32-byte key that encrypts the content of the storage. It is required together with one. Keep the key in the key store of the operating system, or derive it from a password.
+        /// Gets or sets the 32-byte key that encrypts the content of the storage. It is required together with one. Keep the key in the key store of the operating system,
+        /// or derive it from a password.
         /// </summary>
         public byte[]? StorageKey { get; set; }
 
@@ -146,9 +149,9 @@ namespace Lucinda
                 throw new ArgumentException("Only one of SessionStorage and AsyncSessionStorage can be used.", nameof(AsyncSessionStorage));
             }
 
-            if ((SessionStorage != null || AsyncSessionStorage != null) && StorageKey?.Length != 32)
+            if ((SessionStorage != null || AsyncSessionStorage != null) && !Guarded.IsKey(StorageKey, 32))
             {
-                throw new ArgumentException("A storage needs a StorageKey of 32 bytes.", nameof(StorageKey));
+                throw new ArgumentException("A storage needs a StorageKey of 32 bytes, which cannot all be zero.", nameof(StorageKey));
             }
         }
 

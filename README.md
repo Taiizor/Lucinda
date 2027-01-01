@@ -119,9 +119,10 @@ using Lucinda.Protocol.Handshake;
 using Lucinda.Protocol.SenderKeys;
 
 // On the server, after Alice has signed in. The applications contain the public key of the server.
-static SenderCertificate Certify(PreKeyPublication uploadedByAlice, byte[] privateKeyOfTheServer)
+// She has created the claim with alice.ClaimName("alice"). It shows that she did not upload the public keys of somebody else.
+static SenderCertificate Certify(PreKeyPublication uploadedByAlice, NameClaim claim, byte[] privateKeyOfTheServer)
 {
-    return new SenderCertificateIssuer().Issue("alice", uploadedByAlice, privateKeyOfTheServer, TimeSpan.FromDays(1)).Value;
+    return new SenderCertificateIssuer().Issue("alice", uploadedByAlice, claim, privateKeyOfTheServer, TimeSpan.FromDays(1)).Value;
 }
 
 static void Receive(SecureMessaging bob, byte[] message, GroupSession bookClub)
@@ -160,7 +161,13 @@ static void Send(AccountMessaging phone, Action<AccountDevice, byte[]> transport
 }
 ```
 
-The server stores the device lists and the pre-keys. It cannot add a device, and it cannot hide that one was removed, because the lists also travel in the messages.
+The server stores the device lists and the pre-keys. It cannot add a device, and it cannot hide that one was removed, because the lists also travel in the messages. A removed device never comes back,
+not even with the next list of another device that did not know about it.
+
+Only give the key of the account (`canManageDevices`) to devices that you can protect well. When a device without it is stolen, `RemoveDevice` is enough. Whoever steals and unlocks a device **with** the
+key can sign device lists like the user, so removing it does not help for long. The user then needs a new account, and contacts have to compare the safety number again.
+
+When a contact registers, let it upload the result of `ClaimName` as well, and pass it to `SetDevices`. Then nobody can give the devices of somebody else as the own ones.
 The [sample](samples/Lucinda.Samples.MultiDevice) shows everything together, including a stolen laptop.
 
 ### Backups
@@ -216,7 +223,8 @@ These storages exist, and `ISessionStorage` and `IAsyncSessionStorage` are for y
 
 Do not restore old copies of a storage, because keys would be used again. When a second instance opens the same storage, the first one stops working.
 
-The key of a message is deleted before `ReceiveMessage` returns. To be sure that no message gets lost in a crash, let `ReceiveData` store it first.
+The key of a message is deleted before `ReceiveMessage` returns. To be sure that no message gets lost in a crash, or when a storage reports an error although it has written the change, let
+`ReceiveData` store it first.
 `ReceiveGroupKey` can do the same for a group.
 
 ```csharp
@@ -454,6 +462,7 @@ static string Read(SecureMessaging messaging, byte[] message)
     return result.ErrorCode switch
     {
         CryptoErrorCode.DuplicateMessage => "Received again, ignore it.",
+        CryptoErrorCode.StorageFailed => "Receive it again when the storage works.",
         CryptoErrorCode.IdentityChanged => "Compare the safety number.",
         CryptoErrorCode.AuthenticationFailed => "Changed on the way, or not for us.",
         _ => result.Error,

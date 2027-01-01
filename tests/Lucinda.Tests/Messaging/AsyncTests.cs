@@ -92,7 +92,7 @@ namespace Lucinda.Tests.Messaging
             AsyncTestStorage storage = new();
             await (await SecureMessaging.OpenAsync(Options(storage))).DisposeAsync();
             SecureMessagingOptions options = Options(storage);
-            options.StorageKey = new byte[32];
+            options.StorageKey = [.. Enumerable.Repeat((byte)1, 32)];
             await Assert.ThrowsAsync<InvalidOperationException>(() => SecureMessaging.OpenAsync(options));
             storage.CallsUntilFailure = 0;
             InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => AccountMessaging.OpenAsync(Options(storage)));

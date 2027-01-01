@@ -158,7 +158,14 @@ namespace Lucinda
                 cancellationToken).AsTask();
         }
 
-        /// <summary>Decrypts a file. The output only appears, or replaces an existing file, when everything is authentic and complete.</summary>
+        /// <summary>
+        /// Decrypts a file. The output only appears, or replaces an existing file, when everything is authentic and complete. Until then a temporary file next to it, which ends with
+        /// <c>.tmp</c>, contains the data. It stays there when the process is killed.
+        /// </summary>
+        /// <remarks>
+        /// On Linux, macOS, Android and iOS, with .NET 7 or later, the output gets the rights of the file that it replaces, or else the ones of the encrypted file, and only the user of the process
+        /// can read the temporary file.
+        /// </remarks>
         /// <param name="inputPath">The path of the encrypted file.</param>
         /// <param name="outputPath">The path of the decrypted file.</param>
         /// <param name="key">The key that was used for encryption.</param>
@@ -260,8 +267,8 @@ namespace Lucinda
             Func<Stream, Stream, ValueTask<long>> action,
             CancellationToken cancellationToken)
         {
-            Guarded.RequireName(inputPath, nameof(inputPath));
-            string path = Path.GetFullPath(Guarded.RequireName(outputPath, nameof(outputPath)));
+            Guarded.RequireText(inputPath, nameof(inputPath));
+            string path = Path.GetFullPath(Guarded.RequireText(outputPath, nameof(outputPath)));
             string temporary = $"{path}.{Convert.ToHexString(SecureRandom.GenerateBytes(8))}.tmp";
             long size;
             try
@@ -269,7 +276,7 @@ namespace Lucinda
                 FileStream input = new(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 await using (input.ConfigureAwait(false))
                 {
-                    FileStream output = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous);
+                    FileStream output = DurableFile.CreatePrivate(temporary);
                     await using (output.ConfigureAwait(false))
                     {
                         size = await action(input, output).ConfigureAwait(false);
@@ -279,6 +286,7 @@ namespace Lucinda
 
                 // Both files are closed here, so the output may even replace the input.
                 cancellationToken.ThrowIfCancellationRequested();
+                DurableFile.CopyRights(File.Exists(path) ? path : inputPath, temporary);
                 DurableFile.Replace(temporary, path);
             }
             catch
@@ -346,9 +354,9 @@ namespace Lucinda
 
         private static byte[] RequireKey(byte[] key)
         {
-            return key is { Length: KeySize }
+            return Guarded.IsKey(key, KeySize)
                 ? key
-                : throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"The key needs {KeySize} bytes.");
+                : throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"The key needs {KeySize} bytes, which cannot all be zero.");
         }
 
         private static T Required<T>(T? value, string name)

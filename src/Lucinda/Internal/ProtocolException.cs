@@ -5,6 +5,7 @@
 
 using Lucinda.Abstractions;
 using System;
+using System.Linq;
 using System.Text;
 using System.Threading;
 #if NET6_0_OR_GREATER
@@ -27,10 +28,34 @@ namespace Lucinda.Internal
     /// </summary>
     internal static class Guarded
     {
+        /// <summary>The number of bytes that a name can have in a message.</summary>
+        public const int MaxNameSize = 4096;
+
         /// <summary>
-        /// Rejects text that has no exact UTF-8 encoding. Two such names would become the same one when they are stored.
+        /// Rejects text that has no exact UTF-8 encoding, and names that are too long for a message. Two names without an exact encoding would become the same one when they
+        /// are stored.
         /// </summary>
         public static string RequireName(string? value, string name)
+        {
+            return CountBytes(value, name) <= MaxNameSize
+                ? value!
+                : throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"The argument '{name}' has more than {MaxNameSize} bytes.");
+        }
+
+        /// <summary>Like <see cref="RequireName"/>, but for text that is in no message.</summary>
+        public static string RequireText(string? value, string name)
+        {
+            CountBytes(value, name);
+            return value!;
+        }
+
+        /// <summary>Tells whether a key has the right size, and was not wiped.</summary>
+        public static bool IsKey(byte[]? key, int size)
+        {
+            return key?.Length == size && key.Any(value => value != 0);
+        }
+
+        private static int CountBytes(string? value, string name)
         {
             if (string.IsNullOrEmpty(value))
             {
@@ -39,8 +64,7 @@ namespace Lucinda.Internal
 
             try
             {
-                new UTF8Encoding(false, true).GetByteCount(value);
-                return value!;
+                return new UTF8Encoding(false, true).GetByteCount(value);
             }
             catch (EncoderFallbackException)
             {

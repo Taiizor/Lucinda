@@ -75,6 +75,13 @@ namespace Lucinda
             return _gate.RunAsync("Setting the devices", () => SetDevicesCore(contact, devices), cancellationToken);
         }
 
+        /// <inheritdoc cref="SetDevices(string, DeviceList, NameClaim)"/>
+        /// <remarks>The token cancels the wait for other operations. An operation that has started always runs to its end.</remarks>
+        public Task<CryptoResult<bool>> SetDevicesAsync(string contact, DeviceList devices, NameClaim claim, CancellationToken cancellationToken = default)
+        {
+            return _gate.RunAsync("Setting the devices", () => SetDevicesCore(contact, devices, claim), cancellationToken);
+        }
+
         /// <inheritdoc cref="InitializeSession(string?, uint, PreKeyBundle)"/>
         /// <remarks>The token cancels the wait for other operations. An operation that has started always runs to its end.</remarks>
         public Task<CryptoResult<bool>> InitializeSessionAsync(string? contact, uint deviceId, PreKeyBundle bundle, CancellationToken cancellationToken = default)

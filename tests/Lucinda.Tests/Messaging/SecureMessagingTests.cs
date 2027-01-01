@@ -466,7 +466,7 @@ namespace Lucinda.Tests.Messaging
             Assert.All(alice.Storage.Records, record => Assert.Equal(-1, record.Value.AsSpan().IndexOf("bob@example.com"u8)));
             Assert.DoesNotContain(alice.Storage.Records.Keys, name => name.Contains("bob@example.com"));
 
-            SecureMessagingOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, SessionStorage = alice.Storage, StorageKey = new byte[32] };
+            SecureMessagingOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, SessionStorage = alice.Storage, StorageKey = [.. Enumerable.Repeat((byte)1, 32)] };
             Assert.Throws<InvalidOperationException>(() => new SecureMessaging(options));
 
             // Two records cannot be exchanged.

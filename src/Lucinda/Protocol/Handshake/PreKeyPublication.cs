@@ -54,6 +54,8 @@ namespace Lucinda.Protocol.Handshake
             return PublicIdentity.FromKeys(suite, _agreementKey, _signingKey);
         }
 
+        internal byte[] SigningKey => _signingKey;
+
         /// <summary>Gets the cipher suite of all keys.</summary>
         public CipherSuite Suite { get; }
 

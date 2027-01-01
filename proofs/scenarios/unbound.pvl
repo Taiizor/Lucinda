@@ -1,0 +1,3 @@
+(* Not the protocol: the same without the hash of the two accounts. It shows that the model finds the attack which the hash prevents. *)
+
+letfun binding(sender: bitstring, recipient: bitstring) = nothing.

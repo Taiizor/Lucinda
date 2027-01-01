@@ -88,7 +88,8 @@ namespace Lucinda.Tests.Primitives
             MemoryStream output = new();
             (await Encryption.EncryptAsync(new MemoryStream(Data(10)), output, Key, [1, 2])).Ok();
             byte[] encrypted = output.ToArray();
-            (await Encryption.DecryptAsync(new MemoryStream(encrypted), new MemoryStream(), new byte[32], [1, 2])).Fails(CryptoErrorCode.AuthenticationFailed);
+            (await Encryption.DecryptAsync(new MemoryStream(encrypted), new MemoryStream(), StreamEncryption.GenerateKey(), [1, 2])).Fails(CryptoErrorCode.AuthenticationFailed);
+            (await Encryption.DecryptAsync(new MemoryStream(encrypted), new MemoryStream(), new byte[32], [1, 2])).Fails(CryptoErrorCode.InvalidArgument);
             (await Encryption.DecryptAsync(new MemoryStream(encrypted), new MemoryStream(), Key, [1, 3])).Fails(CryptoErrorCode.AuthenticationFailed);
             (await Encryption.DecryptAsync(new MemoryStream(encrypted), new MemoryStream(), Key)).Fails(CryptoErrorCode.AuthenticationFailed);
             Assert.Equal(10, (await Encryption.DecryptAsync(new MemoryStream(encrypted), new MemoryStream(), Key, [1, 2])).Ok());
@@ -152,6 +153,46 @@ namespace Lucinda.Tests.Primitives
             {
                 Directory.Delete(directory, recursive: true);
             }
+        }
+
+        /// <summary>Other users of the computer must not be able to read a file only because it was encrypted and decrypted.</summary>
+        [Fact]
+        public async Task Files_KeepTheirRights()
+        {
+#if NET7_0_OR_GREATER
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsBrowser())
+            {
+                return;
+            }
+
+            const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            const UnixFileMode Shared = Private | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+            string directory = Directory.CreateTempSubdirectory().FullName;
+            try
+            {
+                string plain = Path.Combine(directory, "plain");
+                string encrypted = Path.Combine(directory, "encrypted");
+                string copy = Path.Combine(directory, "copy");
+                File.WriteAllBytes(plain, Data(100));
+                File.SetUnixFileMode(plain, Private);
+                (await Encryption.EncryptFileAsync(plain, encrypted, Key)).Ok();
+                Assert.Equal(Private, File.GetUnixFileMode(encrypted));
+                (await Encryption.DecryptFileAsync(encrypted, copy, Key)).Ok();
+                Assert.Equal(Private, File.GetUnixFileMode(copy));
+                File.SetUnixFileMode(encrypted, Shared);
+                (await Encryption.DecryptFileAsync(encrypted, plain, Key)).Ok();
+                Assert.Equal(Private, File.GetUnixFileMode(plain));
+                File.SetUnixFileMode(plain, Shared);
+                (await Encryption.DecryptFileAsync(encrypted, plain, Key)).Ok();
+                Assert.Equal(Shared, File.GetUnixFileMode(plain));
+            }
+            finally
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+#else
+            await Task.CompletedTask;
+#endif
         }
 
         [Theory]

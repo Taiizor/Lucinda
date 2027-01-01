@@ -139,8 +139,8 @@ namespace Lucinda.Tests.Messaging
 
             SenderCertificate.FromBytes(valid.ToBytes()[..^1]).Fails(CryptoErrorCode.InvalidFormat);
             SenderCertificate.FromBytes(null!).Fails(CryptoErrorCode.InvalidArgument);
-            Issuer.Issue("alice", alice.Messaging.CreatePreKeyPublication(0).Ok(), ServerKey.PrivateKey, TimeSpan.Zero).Fails(CryptoErrorCode.InvalidArgument);
-            Issuer.Issue(string.Empty, alice.Messaging.CreatePreKeyPublication(0).Ok(), ServerKey.PrivateKey, TimeSpan.FromDays(1)).Fails(CryptoErrorCode.InvalidArgument);
+            Issuer.Issue("alice", alice.Messaging.CreatePreKeyPublication(0).Ok(), alice.Messaging.ClaimName("alice").Ok(), ServerKey.PrivateKey, TimeSpan.Zero).Fails(CryptoErrorCode.InvalidArgument);
+            Issuer.Issue(string.Empty, alice.Messaging.CreatePreKeyPublication(0).Ok(), alice.Messaging.ClaimName("alice").Ok(), ServerKey.PrivateKey, TimeSpan.FromDays(1)).Fails(CryptoErrorCode.InvalidArgument);
         }
 
         [Fact]
@@ -235,7 +235,7 @@ namespace Lucinda.Tests.Messaging
 
         private static SenderCertificate Issue(MessagingUser user, string name, AsymmetricKeyPair server)
         {
-            return Issuer.Issue(name, user.Messaging.CreatePreKeyPublication(0).Ok(), server.PrivateKey, TimeSpan.FromDays(1)).Ok();
+            return Issuer.Issue(name, user.Messaging.CreatePreKeyPublication(0).Ok(), user.Messaging.ClaimName(name).Ok(), server.PrivateKey, TimeSpan.FromDays(1)).Ok();
         }
 
         private static string? CertifiedName(MessagingUser sender, SenderCertificate certificate, TestClock clock)

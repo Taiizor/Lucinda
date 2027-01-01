@@ -15,7 +15,7 @@ namespace Lucinda.KeyManagement
     /// </summary>
     /// <remarks>
     /// The class does not encrypt. <see cref="SecureMessaging"/> encrypts its records before it stores them; other callers have to do the
-    /// same. After a power failure the last change can be missing, because .NET cannot flush a directory.
+    /// same. A change is on the disk when the method returns, as far as the operating system and the file system keep that promise.
     /// </remarks>
     public sealed class FileSessionStorage : ISessionStorage
     {
@@ -73,7 +73,7 @@ namespace Lucinda.KeyManagement
             {
                 string path = GetPath(sessionId);
                 bool exists = File.Exists(path);
-                File.Delete(path);
+                DurableFile.Delete(path);
                 return exists;
             });
         }

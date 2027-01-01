@@ -128,7 +128,7 @@ namespace Lucinda.Tests.Primitives
                 {
                     CryptoProvider = TestSetup.DefaultProvider,
                     SessionStorage = storage,
-                    StorageKey = new byte[32],
+                    StorageKey = Messaging.MessagingUser.StorageKey,
                 };
                 using Messaging.MessagingUser alice = new();
                 using (SecureMessaging bob = new(options))

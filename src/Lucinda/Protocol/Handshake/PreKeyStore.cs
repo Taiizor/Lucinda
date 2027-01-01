@@ -27,6 +27,8 @@ namespace Lucinda.Protocol.Handshake
 
         public int OneTimeCount => _oneTime.Count;
 
+        public int SignedCount => _signed.Count;
+
         public PreKeyRecord? CurrentSigned => _signed.Count == 0 ? null : _signed[^1].Record;
 
         public PreKeyStore Clone()
@@ -52,6 +54,12 @@ namespace Lucinda.Protocol.Handshake
                 _signed.Add(new SignedEntry(PreKeyRecord.Generate(suite, identity, PublicPreKey.SignedPurpose, TakeId(now), now), []));
             }
 
+        }
+
+        /// <summary>Tells whether there are signed pre-keys whose retention time has passed.</summary>
+        public bool HasExpired(long now, long retention)
+        {
+            return _signed.Count > 0 && IsExpired(0, now, retention);
         }
 
         /// <summary>Drops the signed pre-keys whose retention time has passed.</summary>

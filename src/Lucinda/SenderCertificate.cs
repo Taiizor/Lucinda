@@ -159,38 +159,51 @@ namespace Lucinda
         /// <summary>Certifies the identity of a user.</summary>
         /// <param name="userId">The name of the user, which the server has checked.</param>
         /// <param name="publication">The pre-keys that this user has uploaded. They contain the identity.</param>
+        /// <param name="claim">The result of <see cref="SecureMessaging.ClaimName"/>, which shows that the uploaded keys really belong to this user.</param>
         /// <param name="privateKey">The private signing key of the server.</param>
         /// <param name="lifetime">How long the certificate is valid. A short time limits what a stolen device can do. A day is a good choice.</param>
         /// <returns>The certificate for the user.</returns>
-        public CryptoResult<SenderCertificate> Issue(string userId, PreKeyPublication publication, byte[] privateKey, TimeSpan lifetime)
+        public CryptoResult<SenderCertificate> Issue(string userId, PreKeyPublication publication, NameClaim claim, byte[] privateKey, TimeSpan lifetime)
         {
-            return Issue(userId, publication?.Suite, () => publication!.GetIdentity(_suite).Digest, privateKey, lifetime);
+            return Issue(userId, publication?.Suite, claim, () => (publication!.GetIdentity(_suite).Digest, publication.SigningKey), privateKey, lifetime);
         }
 
         /// <summary>Certifies an account with all of its devices, for <see cref="AccountMessaging"/>.</summary>
         /// <param name="userId">The name of the user, which the server has checked.</param>
         /// <param name="devices">The device list that this user has uploaded.</param>
+        /// <param name="claim">The result of <see cref="AccountMessaging.ClaimName"/>, which shows that the uploaded list really belongs to this user.</param>
         /// <param name="privateKey">The private signing key of the server.</param>
         /// <param name="lifetime">How long the certificate is valid.</param>
         /// <returns>The certificate for all devices of the user.</returns>
-        public CryptoResult<SenderCertificate> Issue(string userId, DeviceList devices, byte[] privateKey, TimeSpan lifetime)
+        public CryptoResult<SenderCertificate> Issue(string userId, DeviceList devices, NameClaim claim, byte[] privateKey, TimeSpan lifetime)
         {
-            return Issue(userId, devices?.Suite, () => devices!.Verify(_suite).GetAccountDigest(_suite), privateKey, lifetime);
+            return Issue(userId, devices?.Suite, claim, () => (devices!.Verify(_suite).GetAccountDigest(_suite), devices.AccountKey), privateKey, lifetime);
         }
 
-        private CryptoResult<SenderCertificate> Issue(string userId, CipherSuite? suite, Func<byte[]> digest, byte[] privateKey, TimeSpan lifetime)
+        private CryptoResult<SenderCertificate> Issue(
+            string userId,
+            CipherSuite? suite,
+            NameClaim claim,
+            Func<(byte[] Digest, byte[] PublicKey)> owner,
+            byte[] privateKey,
+            TimeSpan lifetime)
         {
             return Guarded.Run("Creating the sender certificate", () =>
             {
                 Guarded.RequireName(userId, nameof(userId));
-                if (privateKey == null || suite != _suite.Id)
+                if (privateKey == null || claim == null || suite != _suite.Id)
                 {
-                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Keys of the same cipher suite and a private key are required.");
+                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "Keys of the same cipher suite, a name claim and a private key are required.");
                 }
 
-                return lifetime > TimeSpan.Zero && lifetime <= MaxLifetime
-                    ? SenderCertificate.Create(_suite, userId, digest(), Clock() + lifetime, privateKey)
-                    : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The lifetime must be between 0 and 366 days.");
+                if (lifetime <= TimeSpan.Zero || lifetime > MaxLifetime)
+                {
+                    throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The lifetime must be between 0 and 366 days.");
+                }
+
+                (byte[] digest, byte[] publicKey) = owner();
+                claim.Verify(_suite, userId, digest, publicKey);
+                return SenderCertificate.Create(_suite, userId, digest, Clock() + lifetime, privateKey);
             });
         }
     }

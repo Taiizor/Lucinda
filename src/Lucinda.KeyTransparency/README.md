@@ -55,16 +55,19 @@ static void Publish(TransparencyClient client, AccountMessaging account, Func<by
     Console.WriteLine(update.IsSuccess && update.Value.IsOwnUpdate ? "Published" : "Somebody else has used this name.");
 }
 
-static void AddContact(TransparencyClient client, AccountMessaging account, DeviceList devicesFromServer, Func<byte[], byte[]> askLog)
+static void AddContact(TransparencyClient client, AccountMessaging account, DeviceList devicesFromServer, NameClaim claimFromServer, Func<byte[], byte[]> askLog)
 {
     TransparencyRequest request = client.CreateSearchRequest("alice").Value;
     CryptoResult<TransparencySearchResult> found = client.ProcessSearchResponse(request, askLog(request.Export()));
-    if (found.IsSuccess && account.SetProvenDevices("alice", devicesFromServer, found.Value.Value).IsSuccess)
+    if (found.IsSuccess && account.SetProvenDevices("alice", devicesFromServer, claimFromServer, found.Value.Value).IsSuccess)
     {
         Console.WriteLine("This is the same account that everybody sees.");
     }
 }
 ```
+
+The claim is the result of `account.ClaimName("alice")`, which Alice uploads together with her devices. The log alone only shows that everybody sees the same value. Mallory could publish the value of
+Alice under her own name, and messages of Alice would then seem to come from Mallory.
 
 The client remembers what it has seen of the log, and this is what protects the user. Store `client.Export()` encrypted after every answer, and restore it with `TransparencyClient.Import`.
 

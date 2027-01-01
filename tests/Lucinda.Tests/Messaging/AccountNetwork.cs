@@ -18,6 +18,7 @@ namespace Lucinda.Tests.Messaging
     {
         private readonly ICryptoProvider _provider = provider == null ? TestSetup.DefaultProvider : TestSetup.Provider(provider);
         private readonly Dictionary<string, DeviceList> _lists = [];
+        private readonly Dictionary<string, NameClaim> _claims = [];
         private readonly Dictionary<(string, uint), AccountMessaging> _devices = [];
         private readonly Dictionary<(string, uint), Queue<byte[]>> _mailboxes = [];
         private SenderCertificateIssuer? _issuer;
@@ -61,12 +62,27 @@ namespace Lucinda.Tests.Messaging
             _lists[name] = DeviceList.FromBytes(device.GetDeviceList().Ok().ToBytes()).Ok();
             Replace(name, device.DeviceId, device);
             _mailboxes.TryAdd((name, device.DeviceId), []);
-            device.SenderCertificate = Issuer.Issue(name, _lists[name], Key.PrivateKey, TimeSpan.FromDays(1)).Ok();
+            if (device.CanManageDevices)
+            {
+                _claims[name] = NameClaim.FromBytes(device.ClaimName(name).Ok().ToBytes()).Ok();
+            }
+
+            device.SenderCertificate = Issuer.Issue(name, _lists[name], _claims[name], Key.PrivateKey, TimeSpan.FromDays(1)).Ok();
         }
 
         public void Replace(string name, uint deviceId, AccountMessaging device)
         {
             _devices[(name, deviceId)] = device;
+        }
+
+        public AccountMessaging DeviceOf(string name, uint deviceId)
+        {
+            return _devices[(name, deviceId)];
+        }
+
+        public NameClaim ClaimOf(string name)
+        {
+            return _claims[name];
         }
 
         public DeviceList DevicesOf(string name)

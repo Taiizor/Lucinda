@@ -66,6 +66,14 @@ namespace Lucinda.Tests.Fuzzing
                     carol.InitializeSession("bob", bundle);
                 }
             });
+            yield return new("name-claim", [File["account/claim"]], data =>
+            {
+                CryptoResult<NameClaim> claim = NameClaim.FromBytes(data);
+                if (claim.IsSuccess)
+                {
+                    RequireSame(data, claim.Value.ToBytes());
+                }
+            });
             yield return new("certificate", [Certificate()], data =>
             {
                 CryptoResult<SenderCertificate> certificate = SenderCertificate.FromBytes(data);
@@ -186,7 +194,7 @@ namespace Lucinda.Tests.Fuzzing
         private static IEnumerable<FuzzTarget> Structures()
         {
             DeviceList devices = DeviceList.FromBytes(AccountDevices()).Ok();
-            Contact contact = Contact.Create(Suite, "bob", devices).WithAcknowledged(1, 5) with { Pending = devices };
+            Contact contact = Contact.Create(Suite, "bob", devices).WithAcknowledged(1, 5) with { Pending = devices, Removed = [new byte[64]], VerifiedBy = new byte[64] };
             CopiedRecipient recipient = new("bob", contact.AccountDigest, true);
             yield return new("message-content", [MessageContent.Encode(ContentKind.Application, 1, [1, 2, 3])], data => Parse(() =>
             {
@@ -196,8 +204,8 @@ namespace Lucinda.Tests.Fuzzing
             yield return new(
                 "account-content",
                 [
-                    new AccountContent(1, devices, AccountContentKind.Data, null, [1]).ToBytes(),
-                    new AccountContent(1, null, AccountContentKind.Copy, recipient, [1]).ToBytes(),
+                    new AccountContent(new byte[32], 1, devices, AccountContentKind.Data, null, [1]).ToBytes(),
+                    new AccountContent(new byte[32], 1, null, AccountContentKind.Copy, recipient, [1]).ToBytes(),
                 ],
                 data => Parse(() => (data, AccountContent.Read(data).ToBytes())));
             yield return new("contact", [contact.Serialize(Suite)], data => Parse(() => (data, Contact.Deserialize(Suite, data).Serialize(Suite))));
@@ -446,7 +454,8 @@ namespace Lucinda.Tests.Fuzzing
         {
             SenderCertificateIssuer issuer = new(provider: Provider) { Clock = new TestClock().Read };
             using AsymmetricKeyPair key = issuer.GenerateKeyPair().Ok();
-            return issuer.Issue("alice", DeviceList.FromBytes(AccountDevices()).Ok(), key.PrivateKey, TimeSpan.FromDays(1)).Ok().ToBytes();
+            using AccountMessaging phone = OpenAccount("account/phone");
+            return issuer.Issue("alice", phone.GetDeviceList().Ok(), phone.ClaimName("alice").Ok(), key.PrivateKey, TimeSpan.FromDays(1)).Ok().ToBytes();
         }
 
         /// <summary>Reads one of the vectors at the start of a serialized private key.</summary>

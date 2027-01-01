@@ -100,6 +100,21 @@ the signed pre-key is deleted, so it cannot be replayed even after the session w
 
 Bob trusts the first identity that uses a name. Another identity under the same name is rejected until the application accepts it.
 
+The handshake proves that both sides have the private keys of their identities. It does not prove which names they have: Mallory can hand out the public keys of Bob as her own, and
+then Alice takes Bob for Mallory. This is called identity misbinding, and PQXDH leaves it to the application as well. Name claims and the binding of accounts below prevent it.
+
+### Name claims
+
+A user signs the own name with the signing key of the identity, or of the account:
+
+```
+claim       = header || 0a || text(user) || i64(time in seconds) || vec(signature)
+signed data = header || 0a || text(user) || i64(time in seconds) || identity digest or account digest
+```
+
+The signature has the purpose `name-claim`. The user uploads the claim once, and it does not expire. A server needs it before it issues a certificate or publishes the keys of a user
+under the name, so Mallory cannot upload the public keys of Bob under hers. Contacts can verify it as well.
+
 ### Sender certificates
 
 A server can state that an identity belongs to a user. The certificate only travels inside the sealed identity.
@@ -241,7 +256,12 @@ device list    = header || 06 || vec(account key) || i64(version) || u32(next de
 ```
 
 The signature has the purpose `device-list` and covers everything before it. The version is the time of the change in milliseconds, or one more than the previous version. A device
-ID is never used again. Contacts only take over a list of the same account key with a higher version. They compare safety numbers of accounts instead of devices.
+ID is never used again, unless two devices with the account key change the list at the same time. So only the identity of a device counts, and not its ID. Contacts only take over a list of the
+same account key with a higher version. They compare safety numbers of accounts instead of devices.
+
+A device that was in one list and is missing in the next one never comes back: everybody remembers the identity digests of the last 256 devices of an account that were removed, and ignores them in
+later lists. Otherwise a second device with the account key, to which the server never gave the list without a stolen device, would bring it back with its own next change. A device with the account
+key that finds a removed device in a list signs a new one without it. To join the account again, a device needs a new identity.
 
 **Difference:** Signal shares the identity key between the devices of an account. Whoever gets this key can add a device
 ([analysis](https://eprint.iacr.org/2021/626)). Here only the devices that have the key of the account can do that, by default the first one.
@@ -249,16 +269,28 @@ ID is never used again. Contacts only take over a list of the same account key w
 Devices send each other messages with the kind of content `03`:
 
 ```
-content data = i64(known version of the device list of the recipient, or 0) || opt(device list of the sender) || u8(type) || [recipient of a copy] || vec(data)
+content data = binding || i64(known version of the device list of the recipient, or 0) || opt(device list of the sender) || u8(type) || [recipient of a copy] || vec(data)
+binding      = first 32 bytes of H(text(label("account-binding")) || account digest of the sender || account digest of the recipient)
 recipient of a copy = 00, or 01 || text(name) || account digest || u8(verified)        (only with type 02)
 ```
+
+The binding ties every message to both accounts. The sessions alone only tie it to two identities, and an account can list the identity of a device of somebody else, because identities are
+public. Without the binding Mallory could forward a message that Alice has sent to her to Bob, who would take it for one to him. And a message of Bob could belong to two accounts that
+Alice knows. A recipient rejects a message whose binding does not consist of the account that it has found for the session, and the own one. When a first message has no device list, the binding tells
+which known account has sent it.
 
 The type is `01` for data, `02` for a copy to another device of the sender, and `03` for a sender key. The device list of the sender is part of every message to a device until this device has shown
 that it knows the version. So a contact learns that a device was removed from the first message of any other device, even when the server does not tell. A recipient rejects messages from
 devices that are not in the latest list it knows, and deletes its sessions with them.
 
+A copy tells whether the user has compared the safety number on the sending device. The recipient takes that over, but only as long as the sending device belongs to the account. A thief could have used
+it before the user removed it.
+
 A bundle is only used when its identity is the one in the signed list. A server can therefore replace neither devices nor bundles, except for the account key at the first contact, which
 the safety number protects.
+
+**Limit:** whoever has the key of the account is the account. When a device with this key is stolen and unlocked, the user can remove it from the list, but the thief can sign a newer list. Only a new
+account helps then, and the contacts have to compare the safety number again. Devices without the key do not have this problem.
 
 Sender keys belong to devices. The participant ID is `<first 16 bytes of the account digest in hexadecimal>-<device ID>`.
 
@@ -269,8 +301,13 @@ The new device shows a QR code with its identity and a random secret, and anothe
 ```
 request  = header || 07 || IK || H(signing key) || secret (32)
 response = header || 08 || Enc(HKDF(secret, empty, label("device-link-key"), 32), label("device-link"),
-                               vec(device list) || opt(private account key) || u32(number) || vec(contact) for each, identity digest)
+                               vec(own account) || opt(private account key) || u32(number) || vec(contact) for each, identity digest)
+contact  = header || text(name) || account digest || opt(device list) || u8(verified) || opt(identity digest of the own device that reported it)
+           || opt(device list of another account with the name) || u8(1 when the devices have changed, and the application may not know it)
+           || u32(number) || (u32(device ID) || i64(version of the own list that the device has)) for each || u32(number) || identity digest of a removed device for each
 ```
+
+The own account has the same form as a contact, with an empty name.
 
 The secret never goes through the server. It proves to the new device that the response comes from the device that has read the code, so nobody can add it to a wrong account.
 
@@ -280,14 +317,14 @@ The secret never goes through the server. It proves to the new device that the r
 backup  = header || 09 || protection || Enc(HKDF(secret, empty, label("backup-key"), 32), label("backup"), content, everything before)
 protection = 01                                              the secret is a random recovery key with 32 bytes
            | 02 || vec(salt) || u32(iterations)              the secret is PBKDF2-HMAC-SHA-256 of the password, with at least 600,000 iterations
-content = i64(time in milliseconds) || vec(device list) || vec(private account key) || u32(number) || vec(contact) for each || vec(data of the application)
+content = i64(time in milliseconds) || vec(own account) || opt(private account key) || u32(number) || vec(contact) for each || vec(data of the application)
 ```
 
 The recovery key is written in Crockford's Base32 with a checksum: the first three bytes of `H(text("Lucinda-2.0/recovery-key") || key)` follow the key.
 
 A backup contains no sessions, because an old session would use its keys again. The device that restores it signs a new device list, in which it has a number of its own. It uses the newer one of
 the lists from the backup and from the server, and removes all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was
-removed since then. Such a list can lead to a device number that another device had before. Contacts therefore delete a session when the identity behind the number has changed.
+removed since then. The device that restores the backup gets the time in seconds as its ID when that is higher than the next one. So it does not get the ID of a device that was added after the old list.
 
 ## Encryption without sessions
 
@@ -323,11 +360,12 @@ The sealed key is a message as above with type 35, the key as its plaintext, and
 ## Key transparency
 
 The package `Lucinda.KeyTransparency` follows [draft-ietf-keytrans-protocol-06](https://datatracker.ietf.org/doc/draft-ietf-keytrans-protocol/06/), and not a format of Lucinda. Its
-[README](../src/Lucinda.KeyTransparency/README.md) lists the choices that the draft leaves to the implementation. Two things connect it with the protocol above:
+[README](../src/Lucinda.KeyTransparency/README.md) lists the choices that the draft leaves to the implementation. Three things connect it with the protocol above:
 
 - The label is the name of the user in UTF-8.
 - The value is the byte 1, and then the 64 bytes of the account digest, `H(text(label("account")) || vec(account key))`. Safety numbers are computed from the same hash, so that the
   log and a safety number always speak of the same account.
+- Before a client uses the value, it verifies the name claim of the account for the label. Everybody can publish the value of somebody else under an own label.
 
 Nothing in the messages depends on the log. Its signatures and verifiable random functions are not post-quantum: somebody with a quantum computer could present another log to a user, but not
 read messages between accounts that know each other already.
@@ -338,7 +376,7 @@ read messages between accounts that know each other already.
 |----------|--------------------|------------------|
 | Confidentiality of recorded messages | Yes | Yes |
 | Forward secrecy | Per message | Per message |
-| Recovery after a compromise | One round trip | At most two post-quantum exchanges (56 round trips, or 66 with ML-KEM-768) |
+| Recovery after a compromise, when the attacker only listens afterwards | One round trip | At most two post-quantum exchanges (56 round trips, or 66 with ML-KEM-768) |
 | The transport does not learn the sender | Yes | Yes |
 | Bob is authenticated to Alice (signatures) | Yes | Yes |
 | Alice is authenticated to Bob (DH1) | Yes | **No**, as in PQXDH |
@@ -347,7 +385,8 @@ read messages between accounts that know each other already.
 - An attacker with a quantum computer who is active during the handshake could pretend to be Alice. A signature would prevent this, but would take away the deniability of conversations.
 - The transport still sees the recipient, the time and the size of a message, and the network address of the sender. An anonymous sender can also send a lot of messages. A server can demand a
   token that the recipient gives to its contacts in an encrypted message, and store only the hash of the token.
-- Whoever has an old copy of the storage and of the storage key can read what the keys in it could read.
+- Whoever has an old copy of the storage and of the storage key can read what the keys in it could read. The copy contains the identity key as well. With it a thief can start new sessions in the
+  name of the user until the user has a new identity, or the device is removed from the account. The ratchet does not help against that, and neither does the one of Signal.
 - In the browser P-384 and AES come from BouncyCastle, because .NET has none there. BouncyCastle does not promise that their running time is independent of
   the keys. Lucinda uses a multiplication with a fixed sequence of steps for ECDH, but the arithmetic below it and the tables of AES may still leak through
   timing. On all other platforms both come from the operating system.
@@ -361,9 +400,10 @@ Version 2.0 fixes this format. The files in [`tests/Lucinda.Tests/Formats`](../t
 ## Storage
 
 Every record is `Enc(storage key, "Lucinda-2.0/storage", data, name of the record)`. The names contain an HMAC of the peer name instead of the name itself. An encrypted index lists all records, so a wrong
-key and a deleted record are noticed when the storage is opened. It is not noticed when the index or the whole storage was replaced by an older copy.
+key and a deleted record are noticed when the storage is opened. It is not noticed when the index, a single record or the whole storage was replaced by an older copy. Somebody who can write to the storage,
+but does not know the storage key, can therefore bring back an old session. Its messages then fail, or keys are used again.
 
 Another record contains a random value of the instance that opened the storage last. It is compared before and after every change, so an earlier instance fails instead of using the same
-keys again.
+keys again. This finds mistakes, but is no lock: a write of the earlier instance that has passed the first check can still arrive later. Only one instance may run at a time.
 
 The session is written before the pre-key is marked as used. When the application crashes in between, the next start completes the change.

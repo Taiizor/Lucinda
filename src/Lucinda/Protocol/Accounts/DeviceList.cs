@@ -131,22 +131,19 @@ namespace Lucinda.Protocol.Accounts
                 : throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The device belongs to the account already.");
         }
 
-        /// <summary>Creates the next version without a device.</summary>
-        internal DeviceList Remove(SuiteContext suite, AsymmetricKeyPair accountKey, uint deviceId, long now)
+        /// <summary>Creates the next version without some devices.</summary>
+        internal DeviceList Remove(SuiteContext suite, AsymmetricKeyPair accountKey, uint[] deviceIds, long now)
         {
-            return Sign(suite, accountKey, Math.Max(now, Version + 1), NextDeviceId, [.. Entries.Where(entry => entry.DeviceId != deviceId)]);
+            return Sign(suite, accountKey, Math.Max(now, Version + 1), NextDeviceId, [.. Entries.Where(entry => !deviceIds.Contains(entry.DeviceId))]);
         }
 
         /// <summary>Creates the next version with a new device and only some of the others.</summary>
-        internal DeviceList Replace(SuiteContext suite, AsymmetricKeyPair accountKey, HashSet<uint> keptDevices, byte[] deviceDigest, long now)
+        internal DeviceList Replace(SuiteContext suite, AsymmetricKeyPair accountKey, DeviceEntry[] keptDevices, byte[] deviceDigest, long now)
         {
-            if (!keptDevices.IsSubsetOf(Devices))
-            {
-                throw new ProtocolException(CryptoErrorCode.UnknownDevice, "A device that should be kept does not belong to the account.");
-            }
-
-            DeviceEntry[] kept = [.. Entries.Where(entry => keptDevices.Contains(entry.DeviceId) && !CryptoHelpers.ConstantTimeEquals(entry.IdentityDigest, deviceDigest))];
-            return Sign(suite, accountKey, Math.Max(now, Version + 1), checked(NextDeviceId + 1), [.. kept, new DeviceEntry(NextDeviceId, deviceDigest)]).Verify(suite);
+            // This list can be an old one. The time makes sure that the new device does not get the number of one that was added later.
+            uint deviceId = Math.Max(NextDeviceId, (uint)Math.Clamp(now / 1000, 0, int.MaxValue));
+            DeviceEntry[] kept = [.. keptDevices.Where(entry => !CryptoHelpers.ConstantTimeEquals(entry.IdentityDigest, deviceDigest))];
+            return Sign(suite, accountKey, Math.Max(now, Version + 1), checked(deviceId + 1), [.. kept, new DeviceEntry(deviceId, deviceDigest)]).Verify(suite);
         }
 
         /// <summary>Fails when the list was not signed with the key of the account.</summary>

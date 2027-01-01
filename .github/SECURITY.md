@@ -35,9 +35,10 @@ which parts are proven formally. A report about anything in the second column is
 | Who | Must not be able to | Can |
 |-----|---------------------|-----|
 | Somebody on the network | Read or change messages, or see in them who sent them | See addresses, times and approximate sizes, and block messages |
-| The server that delivers messages | The same. It also cannot add a device to an account, or replace the keys of a device | See the recipient. Hold messages back. Give a **wrong account at the first contact**, unless users compare safety numbers or use `Lucinda.KeyTransparency`. Hide for some time that a device was removed |
-| A contact, or a member of a group | Read other conversations, write in the name of others, or read a group after the key was replaced | Keep and forward what they have received. Prove to nobody else who has written a message in a conversation between two |
-| Somebody who has copied a device once | Read messages whose keys were deleted before, and follow a conversation after both sides have written again | Read what the device had stored, and write in its name until the contacts notice or the device is removed |
+| The server that delivers messages | The same. It also cannot add a device to an account, or replace the keys of a device | See the recipient. Hold messages back. Give a **wrong account at the first contact**, unless users compare safety numbers or use `Lucinda.KeyTransparency`. Hide for some time that a device was removed. Publish the keys of one user under the name of another, unless contacts verify the `NameClaim` |
+| A contact, or a member of a group | Read other conversations, write in the name of others, pass on a message as if it had been written to somebody else, or read a group after the key was replaced | Keep and forward what they have received. Prove to nobody else who has written a message in a conversation between two |
+| Somebody who has copied a device once | Read messages whose keys were deleted before. Follow a conversation by only listening after both sides have written again. Come back after the device was removed, when it did not have the key of the account | Read what the device had stored. Start new conversations in its name, and so get answers that were meant for it, until the device is removed or has a new identity |
+| Somebody who has copied a device with the key of the account (the first one, and those that were added with `canManageDevices`), or who has opened a backup | Read messages whose keys were deleted before | Everything that the user can do: add devices, and take the account back after the device was removed. **Only a new account helps** |
 | Somebody who has recorded everything and gets a quantum computer later | Read conversations, groups, files and backups | Read data of `ClassicalP384`, and of the classical building blocks |
 | Somebody with a quantum computer during the first message | Read it, or pretend to be the recipient | Pretend to be the sender, as in PQXDH |
 | Somebody who has an encrypted backup | Open it without the recovery key | Guess a weak password |
@@ -46,6 +47,8 @@ Lucinda cannot protect against:
 
 - malware on a device, or somebody who uses the unlocked application;
 - an application that ignores errors, logs keys, or restores an old copy of the session storage;
+- somebody who can change the files of the session storage without knowing its key, and puts back an older record. Messages then fail, or keys are used again;
+- two instances that use the same session storage at the same time. Lucinda notices most of these cases, but it is no lock;
 - a web server that delivers changed code to a browser;
 - somebody who measures the running time of BouncyCastle or of .NET code very precisely, where the operating system does not do the work;
 - a flood of messages or sessions. The server has to limit them.
@@ -160,6 +163,8 @@ When using Lucinda, please follow these security best practices:
 
 ### Conversations
 - Let users compare safety numbers, and show them when an identity has changed
+- Demand a `NameClaim` when a user registers, and verify it before you certify or publish the keys
+- Give the key of the account only to devices that are well protected
 - Give every contact its own pre-key bundle
 - Keep the storage key in the key store of the operating system, and never restore old copies of the session storage
 

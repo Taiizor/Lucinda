@@ -1,0 +1,3 @@
+RESULT event(Accepted(sender_2,recipient_1,text_2)) ==> event(Sent(sender_2,recipient_1,text_2)) is true.
+RESULT not attacker(confidential[]) is true.
+RESULT not event(Accepted(sender_2,recipient_1,text_2)) is false.

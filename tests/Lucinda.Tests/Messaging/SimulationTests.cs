@@ -149,7 +149,7 @@ namespace Lucinda.Tests.Messaging
         {
             const int Steps = 500;
             Random random = new(seed);
-            byte[] storageKey = new byte[32];
+            byte[] storageKey = MessagingUser.StorageKey;
             string[] names = ["alice", "bob", "carol", "dave"];
             GroupSessionOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, MaxMessagesPerKey = 40 };
             GroupSession[] members = [.. names.Select(name => new GroupSession("group", name, options))];

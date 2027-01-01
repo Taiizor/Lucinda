@@ -81,6 +81,12 @@ namespace Lucinda.Tests
         /// <summary>Gets or sets the number of write operations that succeed before the next ones fail.</summary>
         public int WritesUntilFailure { get; set; } = int.MaxValue;
 
+        /// <summary>Gets or sets a value indicating whether all operations fail after <see cref="WritesUntilFailure"/>, also deletions, and not only one write.</summary>
+        public bool StaysFull { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether an operation that fails has happened nevertheless, for example because the answer of a database got lost.</summary>
+        public bool FailsTooLate { get; set; }
+
         /// <summary>Gets or sets an action that runs after every write and every deletion.</summary>
         public Action AfterWrite { get; set; } = () => { };
 
@@ -95,7 +101,12 @@ namespace Lucinda.Tests
         {
             if (WritesUntilFailure <= 0)
             {
-                WritesUntilFailure = int.MaxValue;
+                WritesUntilFailure = StaysFull ? 0 : int.MaxValue;
+                if (FailsTooLate)
+                {
+                    Records[sessionId] = [.. sessionData];
+                }
+
                 return CryptoResult<bool>.Failure("The disk is full.");
             }
 
@@ -112,6 +123,16 @@ namespace Lucinda.Tests
 
         public CryptoResult<bool> DeleteSession(string sessionId)
         {
+            if (StaysFull && WritesUntilFailure-- <= 0)
+            {
+                if (FailsTooLate)
+                {
+                    Records.TryRemove(sessionId, out _);
+                }
+
+                return CryptoResult<bool>.Failure("The disk is full.");
+            }
+
             bool removed = Records.TryRemove(sessionId, out _);
             AfterWrite();
             return CryptoResult<bool>.Success(removed);

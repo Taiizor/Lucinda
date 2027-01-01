@@ -55,9 +55,13 @@ namespace Lucinda
         }
 
         /// <summary>
-        /// Restores the account from a backup on a new device. The device gets a number of its own. Upload <see cref="GetDeviceList"/> and new pre-keys afterwards,
+        /// Restores the account from a backup on a new device. The device gets a number of its own, which is a large one. Upload <see cref="GetDeviceList"/> and new pre-keys afterwards,
         /// and start new sessions. The safety numbers stay the same.
         /// </summary>
+        /// <remarks>
+        /// When the lost device had the key of the account, and somebody can unlock it, that person can still take the account back. Then <see cref="CreateAccount"/> is the only safe way, and the
+        /// contacts have to compare the safety number again.
+        /// </remarks>
         /// <param name="backup">The backup.</param>
         /// <param name="recoveryKey">The key that protects the backup.</param>
         /// <param name="latestDevices">
@@ -119,7 +123,7 @@ namespace Lucinda
         private static byte[] DeriveBackupKey(string password, byte[] salt, int iterations)
         {
             using Pbkdf2KeyDerivation pbkdf2 = new();
-            CryptoResult<byte[]> key = pbkdf2.DeriveKey(Guarded.RequireName(password, nameof(password)), salt, iterations, Kdf.KeySize);
+            CryptoResult<byte[]> key = pbkdf2.DeriveKey(Guarded.RequireText(password, nameof(password)), salt, iterations, Kdf.KeySize);
             return key.IsSuccess ? key.Value : throw new ProtocolException(key.ErrorCode, key.Error);
         }
 
@@ -170,12 +174,8 @@ namespace Lucinda
                 _gate.ThrowIfClosed();
                 OwnAccount own = RequireManager();
                 using WireWriter writer = new();
-                writer.Int64(Now()).Vector(own.Devices.ToBytes()).Vector(own.PrivateKey!).UInt32((uint)_contacts.Count);
-                foreach (Contact contact in _contacts.Values)
-                {
-                    writer.Vector(contact.Serialize(_suite));
-                }
-
+                writer.Int64(Now());
+                WriteAccount(writer, own, own.PrivateKey);
                 return writer.Vector(applicationData).ToArray();
             }
         }
@@ -204,45 +204,41 @@ namespace Lucinda
 
             WireReader payload = new(data);
             DateTimeOffset createdAt = DateTimeOffset.FromUnixTimeMilliseconds(payload.Int64());
-            DeviceList devices = DeviceList.Read(payload.Vector()).Verify(_suite);
-            byte[] privateKey = payload.Vector();
-            Contact[] contacts = new Contact[payload.Count(4)];
-            for (int i = 0; i < contacts.Length; i++)
-            {
-                contacts[i] = Contact.Deserialize(_suite, payload.Vector()) with { Acknowledged = new Dictionary<uint, long>() };
-            }
-
+            (Contact account, byte[]? privateKey, Contact[] contacts) = ReadAccount(payload);
             byte[] applicationData = payload.Vector();
             payload.End();
             CryptoHelpers.SecureClear(data);
 
             PublicIdentity identity = await EnsureIdentity().ConfigureAwait(false);
-            devices = Newest(devices, latestDevices);
-            using (AsymmetricKeyPair accountKey = new([.. devices.AccountKey], [.. privateKey]))
+            if (latestDevices != null)
             {
-                devices = devices.Replace(_suite, accountKey, [.. keptDevices ?? []], identity.Digest, Now());
+                account = CryptoHelpers.ConstantTimeEquals(latestDevices.Verify(_suite).GetAccountDigest(_suite), account.AccountDigest)
+                    ? account.WithDevices(latestDevices)
+                    : throw new ProtocolException(CryptoErrorCode.IdentityChanged, "The device list belongs to another account.");
             }
 
+            uint[] wanted = [.. keptDevices ?? []];
+            DeviceEntry[] kept = [.. account.Devices.Where(entry => wanted.Contains(entry.DeviceId))];
+            if (wanted.Except(kept.Select(entry => entry.DeviceId)).Any())
+            {
+                throw new ProtocolException(CryptoErrorCode.UnknownDevice, "A device that should be kept does not belong to the account.");
+            }
+
+            OwnAccount own = new(0, account, privateKey ?? throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The backup does not contain the key of the account."));
+            using (AsymmetricKeyPair accountKey = own.GetKeyPair())
+            {
+                account = account.WithDevices(own.List.Replace(_suite, accountKey, kept, identity.Digest, Now())) with { HasNewDevices = false };
+            }
+
+            uint deviceId = account.FindDevice(identity.Digest)
+                ?? throw new ProtocolException(CryptoErrorCode.InvalidArgument, "This device was removed from the account before. It needs an empty storage.");
             foreach (Contact contact in contacts)
             {
                 await CommitContact(contact).ConfigureAwait(false);
             }
 
-            await CommitOwn(new OwnAccount(devices.FindDevice(identity.Digest)!.Value, Contact.Create(_suite, string.Empty, devices), privateKey)).ConfigureAwait(false);
+            await CommitOwn(own with { DeviceId = deviceId, Account = account }).ConfigureAwait(false);
             return new RestoredBackup(createdAt, applicationData);
-        }
-
-        private DeviceList Newest(DeviceList fromBackup, DeviceList? fromServer)
-        {
-            if (fromServer == null)
-            {
-                return fromBackup;
-            }
-
-            fromServer.Verify(_suite);
-            return !CryptoHelpers.ConstantTimeEquals(fromServer.AccountKey, fromBackup.AccountKey)
-                ? throw new ProtocolException(CryptoErrorCode.IdentityChanged, "The device list belongs to another account.")
-                : fromServer.Version > fromBackup.Version ? fromServer : fromBackup;
         }
     }
 

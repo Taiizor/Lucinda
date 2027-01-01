@@ -44,16 +44,16 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal(Groups, restored.ApplicationData);
             Assert.InRange(restored.CreatedAt, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddMinutes(5));
             network.Upload("alice", newPhone);
-            Assert.Equal(3u, newPhone.DeviceId);
+            Assert.InRange(newPhone.DeviceId, 3u, uint.MaxValue);
             Assert.True(newPhone.CanManageDevices);
-            Assert.Equal([2u, 3u], newPhone.GetDeviceList().Ok().Devices);
+            Assert.Equal([2u, newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
             Assert.True(newPhone.IsVerified("bob@example.com"));
             Assert.Equal(number, newPhone.GetSafetyNumber("bob@example.com").Ok());
 
             // Bob learns about the new phone from its first message, and the number that he has compared is still valid.
             network.Send(newPhone, "bob@example.com", "from the new phone");
             AccountMessage message = network.ReceiveOne(bob);
-            Assert.Equal(new AccountDevice("alice", 3), message.Sender);
+            Assert.Equal(new AccountDevice("alice", newPhone.DeviceId), message.Sender);
             Assert.True(message.DevicesChanged);
             Assert.Equal(number, bob.GetSafetyNumber("alice").Ok());
             Assert.Equal("from the new phone", Encoding.UTF8.GetString(network.ReceiveOne(laptop).Data));
@@ -92,16 +92,14 @@ namespace Lucinda.Tests.Messaging
             newPhone.RestoreBackup(backup, key, serverHasAList ? oldList : null).Ok();
             Assert.Equal([newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
 
-            // The old list does not know that the tablet had the number 3. Bob must not mistake one for the other.
-            Assert.Equal(3u, newPhone.DeviceId);
-            string address = newPhone.LocalAddress;
-            Assert.Equal(tablet.LocalAddress, address);
-            Assert.True(bob.Messaging.HasSession(address));
+            // The old list does not know that the tablet had the number 3. The new phone gets another one, so nobody mistakes one for the other.
+            Assert.NotEqual(tablet.DeviceId, newPhone.DeviceId);
+            Assert.True(bob.Messaging.HasSession(tablet.LocalAddress));
             network.Upload("alice", newPhone);
             Assert.True(bob.SetDevices("alice", newPhone.GetDeviceList().Ok()).Ok());
-            Assert.False(bob.Messaging.HasSession(address));
+            Assert.False(bob.Messaging.HasSession(tablet.LocalAddress));
             network.Send(bob, "alice", "only for the new phone");
-            byte[] message = network.TakeMessage("alice", 3);
+            byte[] message = network.TakeMessage("alice", newPhone.DeviceId);
             Assert.True(tablet.Receive(message).IsFailure);
             Assert.True(stolen.Receive(message).IsFailure);
             Assert.Equal("only for the new phone", Encoding.UTF8.GetString(newPhone.Receive(message).Ok().Data));
@@ -128,7 +126,7 @@ namespace Lucinda.Tests.Messaging
             Assert.False(newPhone.HasAccount);
 
             newPhone.RestoreBackup(backup, key, latest, [2]).Ok();
-            Assert.Equal([2u, 3u], newPhone.GetDeviceList().Ok().Devices);
+            Assert.Equal([2u, newPhone.DeviceId], newPhone.GetDeviceList().Ok().Devices);
             Assert.True(newPhone.GetDeviceList().Ok().Version > latest.Version);
             Assert.True(tablet.SetDevices(null, newPhone.GetDeviceList().Ok()).Ok());
             Assert.True(tablet.HasAccount);
@@ -165,7 +163,7 @@ namespace Lucinda.Tests.Messaging
             Assert.False(device.HasAccount);
             Assert.Empty(device.ListContacts());
             device.RestoreBackup(backup, key, null, [1]).Ok();
-            Assert.Equal([1u, 2u], device.GetDeviceList().Ok().Devices);
+            Assert.Equal([1u, device.DeviceId], device.GetDeviceList().Ok().Devices);
             device.RestoreBackup(backup, key, null).Fails(CryptoErrorCode.InvalidArgument);
         }
 
@@ -240,6 +238,22 @@ namespace Lucinda.Tests.Messaging
             using AccountMessaging reopened = network.CreateDevice(storage);
             Assert.True(reopened.CanManageDevices);
             Assert.Equal(["bob"], reopened.ListContacts());
+        }
+
+        /// <summary>A wiped key consists of zeros. A backup with it could be opened by everybody, and not by the user.</summary>
+        [Fact]
+        public void RecoveryKey_IsNotUsedAfterItWasWiped()
+        {
+            using AccountNetwork network = new();
+            AccountMessaging alice = network.CreateAccount("alice");
+            RecoveryKey key = RecoveryKey.Generate();
+            byte[] backup = alice.CreateBackup(key).Ok();
+            key.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => alice.CreateBackup(key));
+            Assert.Throws<ObjectDisposedException>(key.ToText);
+            Assert.Throws<ObjectDisposedException>(key.ToBytes);
+            using AccountMessaging device = network.CreateDevice();
+            Assert.Throws<ObjectDisposedException>(() => device.RestoreBackup(backup, key, null));
         }
 
         [Fact]

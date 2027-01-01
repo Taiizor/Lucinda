@@ -258,7 +258,7 @@ namespace Lucinda.Tests.Messaging
         public void WrongStorageKey_IsReportedBeforeThereArePeers()
         {
             TestStorage storage = new();
-            SecureMessagingOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, SessionStorage = storage, StorageKey = new byte[32] };
+            SecureMessagingOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, SessionStorage = storage, StorageKey = MessagingUser.StorageKey };
             using (SecureMessaging first = new(options))
             {
                 first.CreateIdentity().Ok();
@@ -266,7 +266,7 @@ namespace Lucinda.Tests.Messaging
 
             options.StorageKey = [.. Enumerable.Repeat((byte)1, 32)];
             Assert.Throws<InvalidOperationException>(() => new SecureMessaging(options));
-            options.StorageKey = new byte[32];
+            options.StorageKey = MessagingUser.StorageKey;
             using SecureMessaging again = new(options);
             Assert.True(again.HasIdentity);
         }
@@ -331,6 +331,108 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal(["important"], stored);
         }
 
+        /// <summary>
+        /// A storage reports a failure, and nobody knows whether the write has happened. Every record that the index names must exist, or the whole storage could not be opened any more.
+        /// </summary>
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public void FailingStorage_CanAlwaysBeOpenedAgain(bool staysFull, bool failsTooLate)
+        {
+            int failures = 0;
+            for (int writes = 0; writes < 8; writes++)
+            {
+                using MessagingUser alice = new();
+                using MessagingUser bob = new();
+                using MessagingUser carol = new();
+                alice.Messaging.InitializeSession("carol", carol.Messaging.CreatePreKeyBundle().Ok()).Ok();
+                byte[] message = Start(bob, alice, "alice");
+                alice.Storage.StaysFull = staysFull;
+                alice.Storage.FailsTooLate = failsTooLate;
+                Fail(() => alice.Messaging.InitializeSession("bob", bob.Messaging.CreatePreKeyBundle().Ok()));
+                Fail(() => alice.Messaging.ReceiveMessage("bob", message));
+                Fail(() => alice.Messaging.ForgetPeer("carol"));
+
+                // Repeating it in the same instance helps, and the peer does not come back.
+                alice.Messaging.ForgetPeer("carol").Ok();
+                alice.Restart();
+                Assert.False(alice.Messaging.HasSession("carol"));
+                Assert.DoesNotContain("carol", alice.Messaging.ListPeers());
+                alice.Connect("alice", bob, "bob");
+
+                void Fail<T>(Func<CryptoResult<T>> action)
+                {
+                    alice.Storage.WritesUntilFailure = writes;
+                    failures += action().IsFailure ? 1 : 0;
+                    alice.Storage.WritesUntilFailure = int.MaxValue;
+                    using SecureMessaging restarted = alice.Steal();
+                    Assert.True(restarted.HasIdentity);
+                }
+            }
+
+            Assert.InRange(failures, 6, 24);
+
+            static byte[] Start(MessagingUser sender, MessagingUser recipient, string name)
+            {
+                sender.Messaging.InitializeSession(name, recipient.Messaging.CreatePreKeyBundle().Ok()).Ok();
+                return sender.Messaging.SendMessage(name, "hello").Ok();
+            }
+        }
+
+        /// <summary>An application runs for months, and is used every day. A key that is not needed any more has to go without a restart.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ExpiredSignedPreKey_IsDeletedWhileMessagesArriveOrLeave(bool receives)
+        {
+            TestClock clock = new();
+            using MessagingUser alice = new(clock: clock);
+            using MessagingUser bob = new(clock: clock);
+            bob.Connect("bob", alice, "alice");
+            alice.Messaging.RotateSignedPreKey().Ok();
+            Assert.Equal(2, CountSignedPreKeys(alice));
+            clock.Advance(TimeSpan.FromDays(29));
+            Use();
+            Assert.Equal(2, CountSignedPreKeys(alice));
+            clock.Advance(TimeSpan.FromDays(2));
+            Use();
+            Assert.Equal(1, CountSignedPreKeys(alice));
+
+            void Use()
+            {
+                if (receives)
+                {
+                    alice.Messaging.ReceiveMessage("bob", bob.Messaging.SendMessage("alice", "x").Ok()).Ok();
+                }
+                else
+                {
+                    alice.Messaging.SendMessage("bob", "x").Ok();
+                }
+            }
+
+            static int CountSignedPreKeys(MessagingUser user)
+            {
+                // As a thief would do it, who has the storage and its key.
+                SuiteContext suite = user.Messaging.Suite;
+                SealedStorage storage = SealedStorage.Open(new SynchronousStorage(user.Storage.Copy()), suite.Cipher, MessagingUser.StorageKey).AsTask().GetAwaiter().GetResult();
+                WireReader reader = new(storage.Load("prekeys", string.Empty).AsTask().GetAwaiter().GetResult()!);
+                suite.ReadHeader(reader);
+                return PreKeyStore.Read(reader).SignedCount;
+            }
+        }
+
+        [Fact]
+        public void KeyOfZeros_IsRefused()
+        {
+            SecureMessagingOptions options = new() { CryptoProvider = TestSetup.DefaultProvider, SessionStorage = new TestStorage(), StorageKey = new byte[32] };
+            Assert.Throws<ArgumentException>(() => new SecureMessaging(options));
+            using GroupSession group = Group("alice", "bob");
+            group.ExportState(new byte[32]).Fails(CryptoErrorCode.InvalidArgument);
+            Assert.Throws<ArgumentException>(() => RecoveryKey.FromBytes(new byte[32]));
+        }
+
         [Fact]
         public void SecondInstance_TakesOverTheStorage()
         {
@@ -381,8 +483,8 @@ namespace Lucinda.Tests.Messaging
             byte[] key = alice.Messaging.SendGroupKey("bob", aliceGroup).Ok();
             byte[]? state = null;
             bob.Messaging.ReceiveGroupKey("alice", key, bobGroup, () => throw new IOException("The disk is full.")).Fails(CryptoErrorCode.General);
-            bob.Messaging.ReceiveGroupKey("alice", key, bobGroup, () => state = bobGroup.ExportState(new byte[32]).Ok()).Ok();
-            using GroupSession restored = GroupSession.ImportState(state!, new byte[32], Options()).Ok();
+            bob.Messaging.ReceiveGroupKey("alice", key, bobGroup, () => state = bobGroup.ExportState(MessagingUser.StorageKey).Ok()).Ok();
+            using GroupSession restored = GroupSession.ImportState(state!, MessagingUser.StorageKey, Options()).Ok();
             Assert.True(restored.HasSenderKey("alice"));
         }
 
@@ -530,7 +632,7 @@ namespace Lucinda.Tests.Messaging
             bob.ProcessDistributionMessage("alice", alice.CreateDistributionMessage().Ok()).Ok();
             byte[] late = alice.Encrypt([1]).Ok();
             bob.Decrypt(alice.Encrypt([2]).Ok()).Ok();
-            using GroupSession thief = GroupSession.ImportState(alice.ExportState(new byte[32]).Ok(), new byte[32], Options()).Ok();
+            using GroupSession thief = GroupSession.ImportState(alice.ExportState(MessagingUser.StorageKey).Ok(), MessagingUser.StorageKey, Options()).Ok();
             byte[] forgedBefore = thief.Encrypt([3]).Ok();
 
             alice.ReKey().Ok();
@@ -676,9 +778,9 @@ namespace Lucinda.Tests.Messaging
             byte[] missing = alice.Encrypt([1]).Ok();
             bob.Decrypt(alice.Encrypt([2]).Ok()).Ok();
             clock.Advance(TimeSpan.FromDays(31));
-            byte[] state = bob.ExportState(new byte[32]).Ok();
+            byte[] state = bob.ExportState(MessagingUser.StorageKey).Ok();
             clock.Advance(TimeSpan.FromDays(-31));
-            using GroupSession stolen = GroupSession.ImportState(state, new byte[32], options).Ok();
+            using GroupSession stolen = GroupSession.ImportState(state, MessagingUser.StorageKey, options).Ok();
             stolen.Decrypt(missing).Fails(CryptoErrorCode.DuplicateMessage);
         }
 

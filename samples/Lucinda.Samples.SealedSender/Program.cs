@@ -50,7 +50,7 @@ namespace Lucinda.Samples.SealedSender
                 SenderCertificateKeys = [server.PublicKey],
             });
             messaging.CreateIdentity().OrThrow();
-            messaging.SenderCertificate = server.Certify(name, messaging.CreatePreKeyPublication().OrThrow());
+            messaging.SenderCertificate = server.Certify(name, messaging.CreatePreKeyPublication().OrThrow(), messaging.ClaimName(name).OrThrow());
             return messaging;
         }
 
@@ -69,11 +69,11 @@ namespace Lucinda.Samples.SealedSender
             /// <summary>Gets the key that is built into the application of the users.</summary>
             public byte[] PublicKey => _key.PublicKey;
 
-            /// <summary>The server has checked the password of the user before this.</summary>
-            public SenderCertificate Certify(string name, Protocol.Handshake.PreKeyPublication publication)
+            /// <summary>The server has checked the password of the user before this. The claim shows that the keys are not the ones of somebody else.</summary>
+            public SenderCertificate Certify(string name, Protocol.Handshake.PreKeyPublication publication, NameClaim claim)
             {
                 _mailboxes[name] = [];
-                return _issuer.Issue(name, publication, _key.PrivateKey, TimeSpan.FromDays(1)).OrThrow();
+                return _issuer.Issue(name, publication, claim, _key.PrivateKey, TimeSpan.FromDays(1)).OrThrow();
             }
 
             public void SetTokenHash(string name, byte[] hash)

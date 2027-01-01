@@ -37,10 +37,10 @@ namespace Lucinda.Samples.KeyTransparency
             TransparencyClient clientOfBob = OpenLog(configuration);
             request = clientOfBob.CreateSearchRequest("alice").OrThrow();
             TransparencySearchResult found = clientOfBob.ProcessSearchResponse(request, Ask(log, request)).OrThrow();
-            Console.WriteLine($"Bob accepts the account of Alice: {bob.SetProvenDevices("alice", alice.GetDeviceList().OrThrow(), found.Value).IsSuccess}");
+            Console.WriteLine($"Bob accepts the account of Alice: {bob.SetProvenDevices("alice", alice.GetDeviceList().OrThrow(), alice.ClaimName("alice").OrThrow(), found.Value).IsSuccess}");
             using AccountMessaging stranger = CreateAccount();
             DeviceList wrongDevices = stranger.GetDeviceList().OrThrow();
-            Console.WriteLine($"Bob accepts the account of a stranger: {bob.SetProvenDevices("alice", wrongDevices, found.Value).IsSuccess}");
+            Console.WriteLine($"Bob accepts the account of a stranger: {bob.SetProvenDevices("alice", wrongDevices, stranger.ClaimName("alice").OrThrow(), found.Value).IsSuccess}");
             Console.WriteLine($"Her key is new, so Bob keeps an eye on it: {found.RequiresMonitoring}");
 
             SampleProvider.Title("A day later");

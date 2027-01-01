@@ -260,7 +260,8 @@ namespace Lucinda.Tests.Messaging
             empty.Decrypt(other.Encrypt([1]).Ok()).Fails(CryptoErrorCode.NoSession);
 
             byte[] state = empty.ExportState(StorageKey).Ok();
-            GroupSession.ImportState(state, new byte[32], Options()).Fails(CryptoErrorCode.AuthenticationFailed);
+            GroupSession.ImportState(state, [.. Enumerable.Repeat((byte)1, 32)], Options()).Fails(CryptoErrorCode.AuthenticationFailed);
+            GroupSession.ImportState(state, new byte[32], Options()).Fails(CryptoErrorCode.InvalidArgument);
             Assert.Throws<ArgumentException>(() => new GroupSession(string.Empty, "alice", Options()));
             empty.Dispose();
             Assert.Throws<ObjectDisposedException>(() => empty.Encrypt([1]));

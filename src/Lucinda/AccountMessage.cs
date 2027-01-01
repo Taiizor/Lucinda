@@ -32,15 +32,23 @@ namespace Lucinda
     /// <param name="SentTo">For a copy from another own device: the contact to whom the local user sent the message.</param>
     /// <param name="GroupId">The group whose sender key the message contained, or <c>null</c>.</param>
     /// <param name="DevicesChanged">
-    /// Whether the message brought a new device list of the sender. Call <see cref="AccountMessaging.UpdateGroup"/> for the common groups in this case.
+    /// Whether the devices of the sender have changed. Call <see cref="AccountMessaging.UpdateGroup"/> for the common groups in this case. When the sender is another own device, also upload
+    /// <see cref="AccountMessaging.GetDeviceList"/>. After a failure of the storage a change can be reported twice, but it is never left out.
     /// </param>
-    public sealed record AccountMessage(AccountDevice Sender, byte[] Data, string? SentTo, string? GroupId, bool DevicesChanged);
+    public sealed record AccountMessage(AccountDevice Sender, byte[] Data, string? SentTo, string? GroupId, bool DevicesChanged)
+    {
+        /// <summary>
+        /// Gets a value indicating whether the other own device sent the message to another account than the one that this device knows as <see cref="SentTo"/>. One of the
+        /// two devices has a wrong account, or an old one. Tell the user, who has to compare the safety number on both devices.
+        /// </summary>
+        public bool SentToAnotherAccount { get; init; }
+    }
 
     /// <summary>What is known about the sender of a message between accounts.</summary>
     /// <param name="Sender">The device, when the account is known.</param>
     /// <param name="CertifiedName">The name that a trusted server has certified in the message, or <c>null</c>.</param>
     /// <param name="Devices">
-    /// The device list in the message, or <c>null</c> when it has none. Pass it to <see cref="AccountMessaging.SetDevices"/> together with a name to
+    /// The device list in the message, or <c>null</c> when it has none. Pass it to <see cref="AccountMessaging.SetDevices(string?, DeviceList)"/> together with a name to
     /// accept an unknown account.
     /// </param>
     public sealed record AccountSender(AccountDevice? Sender, string? CertifiedName, DeviceList? Devices);

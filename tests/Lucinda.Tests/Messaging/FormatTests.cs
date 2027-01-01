@@ -212,7 +212,9 @@ namespace Lucinda.Tests.Messaging
 
             SenderCertificateIssuer issuer = new(suite, provider) { Clock = new TestClock().Read };
             using AsymmetricKeyPair key = issuer.GenerateKeyPair().Ok();
-            phone.SenderCertificate = issuer.Issue("alice", phone.GetDeviceList().Ok(), key.PrivateKey, TimeSpan.FromDays(1)).Ok();
+            NameClaim claim = phone.ClaimName("alice").Ok();
+            file.Add("account/claim", claim.ToBytes());
+            phone.SenderCertificate = issuer.Issue("alice", phone.GetDeviceList().Ok(), claim, key.PrivateKey, TimeSpan.FromDays(1)).Ok();
             file.Add("account/issuer", key.PublicKey);
             phone.InitializeSession("bob", 1, bob.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
             phone.InitializeSession(null, 2, laptop.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();

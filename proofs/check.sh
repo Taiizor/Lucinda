@@ -29,6 +29,8 @@ export -f check
 xargs -P "$(nproc)" -I{} bash -c 'check {}' <<'RUNS'
 devices -lib scenarios/devices.pvl -lib devices.pvl devices.pv
 group -lib scenarios/group.pvl group.pv
+accounts-bound -lib scenarios/bound.pvl accounts.pv
+accounts-unbound -lib scenarios/unbound.pvl accounts.pv
 handshake-recorded -lib scenarios/recorded.pvl -lib handshake.pvl handshake.pv
 handshake-lattice -lib scenarios/lattice.pvl -lib handshake.pvl handshake.pv
 handshake-stolen -lib scenarios/stolen.pvl -lib handshake.pvl handshake.pv

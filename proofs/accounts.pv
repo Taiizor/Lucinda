@@ -1,0 +1,78 @@
+(* Which accounts does a message belong to? The attacker is the server, and it also has accounts of its own. In the signed device lists of those it can write whatever it likes, and
+   also the identities of honest devices, because these are public. *)
+
+const deviceList: bitstring.
+
+(* Private keys of the devices. A session with a device is a key that only the two devices know, which handshake.pv shows. *)
+type device.
+fun digest(device): bitstring.
+fun session(device, bitstring): key [private].
+
+free confidential: bitstring [private].
+
+event IsHonest(bitstring).
+event Sent(bitstring, bitstring, bitstring).
+event Accepted(bitstring, bitstring, bitstring).
+
+(* Devices and accounts of honest users. *)
+table devices(device, bitstring).
+table accounts(bitstring).
+
+letfun signed(content: bitstring, ec: ecsk, pq: pqsk) = (content, ecsign((deviceList, content), ec), pqsign((deviceList, content), pq)).
+
+(* A device writes to a device in the list of some account, which can be one of the attacker. *)
+let Sender(me: device, account: bitstring) =
+    in(net, (ec: ecpk, pq: pqpk, recipient: bitstring, ecSigned: bitstring, pqSigned: bitstring));
+    if ecverify((deviceList, recipient), ecSigned, ec) = true then
+    if pqverify((deviceList, recipient), pqSigned, pq) = true then
+    let other = (ec, pq) in
+    new text: bitstring;
+    event Sent(account, other, text);
+    out(net, aenc(session(me, recipient), (binding(account, other), text), recipient));
+
+    (* Something that only honest accounts may read *)
+    get accounts(=other) in
+    event Sent(account, other, confidential);
+    out(net, aenc(session(me, recipient), (binding(account, other), confidential), recipient)).
+
+(* A device gets a message from an honest device, and a list in which this device is. Both can come from the attacker. *)
+let Recipient(me: device, account: bitstring) =
+    in(net, (ec: ecpk, pq: pqpk, sender: bitstring, ecSigned: bitstring, pqSigned: bitstring));
+    if ecverify((deviceList, sender), ecSigned, ec) = true then
+    if pqverify((deviceList, sender), pqSigned, pq) = true then
+    get devices(peer, =sender) in
+    in(net, message: bitstring);
+    let (bound: bitstring, text: bitstring) = adec(session(peer, digest(me)), message, digest(me)) in
+    if bound = binding((ec, pq), account) then
+    event Accepted((ec, pq), account, text).
+
+let User() =
+    new ec: ecsk;
+    new pq: pqsk;
+    new me: device;
+    let account = (ecpublic(ec), pqpublic(pq)) in
+    event IsHonest(account);
+    insert accounts(account);
+    insert devices(me, digest(me));
+    out(net, (ecpublic(ec), pqpublic(pq), signed(digest(me), ec, pq)));
+    (!Sender(me, account) | !Recipient(me, account)).
+
+(* When a message of an honest device is accepted, its account has sent it, and to this account. Otherwise somebody has taken it for a message of another account, or one
+   to another account for one to the own account. *)
+query sender: bitstring, recipient: bitstring, text: bitstring;
+    event(Accepted(sender, recipient, text)) ==> event(Sent(sender, recipient, text)).
+
+(* Do messages between honest accounts stay confidential, although the attacker can use the identities in its own lists? *)
+query attacker(confidential).
+
+(* Messages arrive. *)
+query sender: bitstring, recipient: bitstring, text: bitstring; event(Accepted(sender, recipient, text)).
+
+process
+    new spy: device;
+    out(net, spy);
+    (!User() |
+
+    (* The attacker has a device, with which it can have sessions with everybody. *)
+    !(in(net, peer: bitstring); out(net, session(spy, peer))) |
+    !(get devices(peer, name) in out(net, session(peer, digest(spy)))))

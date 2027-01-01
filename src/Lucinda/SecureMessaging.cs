@@ -172,6 +172,20 @@ namespace Lucinda
         }
 
         /// <summary>
+        /// Claims a name for the identity. Upload the result when the user registers. It shows that the identity really belongs to the user, see <see cref="NameClaim"/>.
+        /// </summary>
+        /// <param name="userId">The name under which others will find the user.</param>
+        /// <returns>The signed claim.</returns>
+        public CryptoResult<NameClaim> ClaimName(string userId)
+        {
+            return Read("Claiming the name", () =>
+            {
+                IdentityKeys identity = RequireIdentity();
+                return NameClaim.Create(_suite, userId, identity.Public.Digest, identity.SigningPrivate, _options.Clock());
+            });
+        }
+
+        /// <summary>
         /// Creates a pre-key bundle for one contact. Every call returns a new one-time pre-key, so call it once per contact.
         /// </summary>
         /// <returns>The bundle, which contains only public keys.</returns>
@@ -1144,8 +1158,23 @@ namespace Lucinda
             return !isCorrected && sentAt <= record.PeerSentAt;
         }
 
+        /// <summary>
+        /// Deletes signed pre-keys as soon as their time is over. An application can run for months, and with such a key a thief could open old first messages.
+        /// </summary>
+        private async ValueTask DropExpiredPreKeys()
+        {
+            long retention = (long)_options.SignedPreKeyRetention.TotalSeconds;
+            if (_preKeys.HasExpired(Now(), retention))
+            {
+                PreKeyStore next = _preKeys.Clone();
+                next.RemoveExpired(Now(), retention);
+                await CommitPreKeys(next).ConfigureAwait(false);
+            }
+        }
+
         private async ValueTask<byte[]> Send(string peerId, ContentKind kind, byte[] data)
         {
+            await DropExpiredPreKeys().ConfigureAwait(false);
             PeerRecord record = RequirePeer(peerId);
             Session session = RequireSession(record);
             long now = Now();
@@ -1193,6 +1222,15 @@ namespace Lucinda
         internal SealedStorage? Storage => _storage;
 
         internal PublicIdentity? LocalIdentity => _identity?.Public;
+
+        /// <summary>Gets the identity that is known for a peer.</summary>
+        internal byte[]? FindIdentity(string peerId)
+        {
+            lock (_lock)
+            {
+                return _peers.GetValueOrDefault(peerId)?.Identity;
+            }
+        }
 
         /// <summary>Encrypts a message between accounts. Without an asynchronous storage the task is complete.</summary>
         internal Task<CryptoResult<byte[]>> SendAccountContent(string peerId, byte[] data)
@@ -1267,21 +1305,22 @@ namespace Lucinda
         /// Gets the name of the peer and the content before the state changes. The function that it returns runs afterwards.
         /// </param>
         /// <param name="nameFor">Returns the name for the sender of a first message, when <paramref name="peerId"/> is <c>null</c>.</param>
-        private ValueTask<T> Receive<T>(
+        private async ValueTask<T> Receive<T>(
             string? peerId,
             byte[] message,
             Func<string, MessageContent, ValueTask<Func<T>>> handler,
             Func<SealedIdentity, MessageContent, ValueTask<string>>? nameFor = null)
         {
+            await DropExpiredPreKeys().ConfigureAwait(false);
             (HandshakeHeader? handshake, byte[] body) = Parse(message);
             (PeerRecord Record, Session Session)? known = FindSession(peerId, handshake, body);
             if (known != null)
             {
-                return ReceiveInSession(known.Value.Record, known.Value.Session, body, handler);
+                return await ReceiveInSession(known.Value.Record, known.Value.Session, body, handler).ConfigureAwait(false);
             }
 
             return handshake != null
-                ? ReceiveHandshake(peerId, handshake, body, handler, nameFor ?? ((initiator, _) => new ValueTask<string>(NameOf(initiator))))
+                ? await ReceiveHandshake(peerId, handshake, body, handler, nameFor ?? ((initiator, _) => new ValueTask<string>(NameOf(initiator)))).ConfigureAwait(false)
                 : throw NoSessionFor(peerId);
         }
 

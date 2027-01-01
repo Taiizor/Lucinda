@@ -6,11 +6,12 @@
 #if NET6_0_OR_GREATER
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace Lucinda.Internal
 {
     /// <summary>
-    /// Renames files so that the new name is on the disk afterwards. <see cref="File.Move(string, string, bool)"/> leaves it to the operating system when that
+    /// Renames and deletes files so that the change is on the disk afterwards. <see cref="File.Move(string, string, bool)"/> leaves it to the operating system when that
     /// happens. After a power failure the old file could be back, and the keys in it would be used again.
     /// </summary>
     internal static class DurableFile
@@ -38,6 +39,54 @@ namespace Lucinda.Internal
                 FlushDirectory(Path.GetDirectoryName(Path.GetFullPath(destination))!);
             }
         }
+
+        /// <summary>Creates a file that only the user of the process can read. On Windows, and with .NET 6, the directory decides who can.</summary>
+        public static FileStream CreatePrivate(string path)
+        {
+            FileStreamOptions options = new()
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                Options = FileOptions.Asynchronous,
+            };
+#if NET7_0_OR_GREATER
+            if (HasUnixRights())
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+#endif
+            return new FileStream(path, options);
+        }
+
+        /// <summary>Gives a file the same rights as another one.</summary>
+        public static void CopyRights(string source, string destination)
+        {
+#if NET7_0_OR_GREATER
+            if (HasUnixRights())
+            {
+                File.SetUnixFileMode(destination, File.GetUnixFileMode(source));
+            }
+#endif
+        }
+
+        /// <summary>Deletes a file, so that it does not come back after a power failure.</summary>
+        public static void Delete(string path)
+        {
+            File.Delete(path);
+            if (!OperatingSystem.IsWindows() && !OperatingSystem.IsBrowser())
+            {
+                FlushDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            }
+        }
+
+#if NET7_0_OR_GREATER
+        [UnsupportedOSPlatformGuard("windows")]
+        private static bool HasUnixRights()
+        {
+            return !OperatingSystem.IsWindows() && !OperatingSystem.IsBrowser();
+        }
+#endif
 
         /// <summary>Windows only takes paths of 260 and more characters with a prefix.</summary>
         private static string GetWindowsPath(string path)

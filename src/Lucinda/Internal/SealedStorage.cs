@@ -30,6 +30,9 @@ namespace Lucinda.Internal
         private readonly byte[] _owner = Utilities.SecureRandom.GenerateBytes(16);
         private readonly SortedSet<string> _names = new(StringComparer.Ordinal);
 
+        // Records that are not in the index any more, but could not be deleted.
+        private readonly HashSet<string> _leftovers = new(StringComparer.Ordinal);
+
         private SealedStorage(IAsyncSessionStorage storage, AuthenticatedCipher cipher, byte[] key)
         {
             _storage = storage;
@@ -97,6 +100,7 @@ namespace Lucinda.Internal
             // Another instance may have opened the storage in the meantime. Then the caller must not use the new state.
             await RequireOwnership().ConfigureAwait(false);
             Utilities.CryptoHelpers.SecureClear(data);
+            _leftovers.Remove(name);
             if (_names.Contains(name))
             {
                 return;
@@ -110,6 +114,8 @@ namespace Lucinda.Internal
             {
                 try
                 {
+                    // The new index may have been written in spite of the error. So the old one comes first, because a record that is in the index must exist.
+                    await WriteIndex(_names).ConfigureAwait(false);
                     await _storage.DeleteAsync(name).ConfigureAwait(false);
                 }
                 catch (Exception)
@@ -145,7 +151,14 @@ namespace Lucinda.Internal
                 await RequireOwnership().ConfigureAwait(false);
                 await WriteIndex(_names.Where(other => other != name)).ConfigureAwait(false);
                 _names.Remove(name);
+                _leftovers.Add(name);
+            }
+
+            if (_leftovers.Contains(name))
+            {
+                await RequireOwnership().ConfigureAwait(false);
                 await Access(() => _storage.DeleteAsync(name)).ConfigureAwait(false);
+                _leftovers.Remove(name);
             }
         }
 

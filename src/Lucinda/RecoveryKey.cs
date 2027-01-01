@@ -26,6 +26,7 @@ namespace Lucinda
         private const int TextLength = (Size + ChecksumSize) * 8 / 5;
         private const int GroupLength = 4;
         private readonly byte[] _key;
+        private bool _disposed;
 
         private RecoveryKey(byte[] key)
         {
@@ -42,12 +43,12 @@ namespace Lucinda
         /// <summary>Uses a key from elsewhere, for example from the key store of the operating system.</summary>
         /// <param name="key">The key, which has to be random or come from a slow password hash.</param>
         /// <returns>The key.</returns>
-        /// <exception cref="ArgumentException">The key does not have <see cref="Size"/> bytes.</exception>
+        /// <exception cref="ArgumentException">The key does not have <see cref="Size"/> bytes, or consists of zeros, like one that was wiped.</exception>
         public static RecoveryKey FromBytes(byte[] key)
         {
-            return key is { Length: Size }
+            return Guarded.IsKey(key, Size)
                 ? new RecoveryKey([.. key])
-                : throw new ArgumentException($"The key needs {Size} bytes.", nameof(key));
+                : throw new ArgumentException($"The key needs {Size} bytes, which cannot all be zero.", nameof(key));
         }
 
         /// <summary>Reads what <see cref="ToText"/> has returned. Case, spaces and hyphens do not matter, and O and I count as 0 and 1.</summary>
@@ -97,9 +98,10 @@ namespace Lucinda
 
         /// <summary>Gets the key as a text that the user can write down.</summary>
         /// <returns>14 groups of four characters with a checksum.</returns>
+        /// <exception cref="ObjectDisposedException">The key was wiped.</exception>
         public string ToText()
         {
-            byte[] data = [.. _key, .. GetChecksum(_key)];
+            byte[] data = [.. RequireKey(), .. GetChecksum(_key)];
             StringBuilder text = new(TextLength + (TextLength / GroupLength));
             for (int i = 0; i < TextLength; i++)
             {
@@ -118,15 +120,23 @@ namespace Lucinda
 
         /// <summary>Gets a copy of the key.</summary>
         /// <returns>The key.</returns>
+        /// <exception cref="ObjectDisposedException">The key was wiped.</exception>
         public byte[] ToBytes()
         {
-            return [.. _key];
+            return [.. RequireKey()];
         }
 
         /// <summary>Wipes the key from memory.</summary>
         public void Dispose()
         {
+            _disposed = true;
             CryptoHelpers.SecureClear(_key);
+        }
+
+        /// <summary>A wiped key consists of zeros. Everybody could open a backup that is protected with it.</summary>
+        private byte[] RequireKey()
+        {
+            return _disposed ? throw new ObjectDisposedException(nameof(RecoveryKey)) : _key;
         }
 
         private static byte[] GetChecksum(byte[] key)

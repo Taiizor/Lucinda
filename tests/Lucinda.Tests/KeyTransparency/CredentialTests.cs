@@ -325,10 +325,16 @@ namespace Lucinda.Tests.KeyTransparency
 
             byte[] proven = _network.Search(_bob, "alice").Value;
             Assert.Equal(65, proven.Length);
-            CryptoResult<bool> result = bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), proven);
+            CryptoResult<bool> result = bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), stranger.ClaimName("alice").Ok(), proven);
             AssertDishonest(result);
             Assert.Empty(bob.ListContacts());
-            Assert.True(bob.SetProvenDevices("alice", devices, proven).Ok());
+
+            // Mallory publishes the value of Alice under her own name. The log contains it, but Alice never claimed this name.
+            NameClaim claim = alice.ClaimName("alice").Ok();
+            Assert.Equal(CryptoErrorCode.AuthenticationFailed, bob.SetProvenDevices("mallory", devices, claim, proven).ErrorCode);
+            Assert.Equal(CryptoErrorCode.AuthenticationFailed, bob.SetProvenDevices("alice", devices, stranger.ClaimName("alice").Ok(), proven).ErrorCode);
+            Assert.Empty(bob.ListContacts());
+            Assert.True(bob.SetProvenDevices("alice", devices, claim, proven).Ok());
 
             // The value does not change with a new device, but with a new account.
             using AccountMessaging tablet = new(Options());
@@ -336,7 +342,7 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.Equal(2, alice.GetDeviceList().Ok().Devices.Count);
             Assert.Equal(proven, alice.GetDeviceList().Ok().GetTransparencyValue());
             Assert.NotEqual(proven, stranger.GetDeviceList().Ok().GetTransparencyValue());
-            Assert.Equal(CryptoErrorCode.IdentityChanged, bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), stranger.GetDeviceList().Ok().GetTransparencyValue()).ErrorCode);
+            Assert.Equal(CryptoErrorCode.IdentityChanged, bob.SetProvenDevices("alice", stranger.GetDeviceList().Ok(), stranger.ClaimName("alice").Ok(), stranger.GetDeviceList().Ok().GetTransparencyValue()).ErrorCode);
 
             static AccountMessaging CreateAccount()
             {
