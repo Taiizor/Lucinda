@@ -6,7 +6,8 @@
     -->
     <PropertyGroup>
         <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('osx'))">net11.0-android</TargetFrameworks>
-        <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('osx'))">net11.0-ios</TargetFrameworks>
+        <!-- .NET 11 needs a version of Xcode that the machines of GitHub do not have yet. -->
+        <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('osx'))">net10.0-ios26.0</TargetFrameworks>
         <Nullable>enable</Nullable>
         <OutputType>Exe</OutputType>
         <IsPackable>false</IsPackable>
@@ -18,14 +19,12 @@
         <ApplicationVersion>1</ApplicationVersion>
         <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
         <WycheproofDirectory Condition="'$(WycheproofDirectory)' == ''">..\Lucinda.Tests\Wycheproof\</WycheproofDirectory>
-        <!-- The tests are found with reflection. -->
-        <PublishTrimmed>false</PublishTrimmed>
-        <TrimMode>copy</TrimMode>
     </PropertyGroup>
 
     <PropertyGroup Condition="$(TargetFramework.EndsWith('-android'))">
         <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
         <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+        <!-- The tests are found with reflection, so nothing may be trimmed. -->
         <AndroidLinkMode>None</AndroidLinkMode>
         <AndroidPackageFormat>apk</AndroidPackageFormat>
         <AndroidManifest>Platforms\Android\AndroidManifest.xml</AndroidManifest>
@@ -33,7 +32,7 @@
         <NoWarn>$(NoWarn);CA1416;CA1422</NoWarn>
     </PropertyGroup>
 
-    <PropertyGroup Condition="$(TargetFramework.EndsWith('-ios'))">
+    <PropertyGroup Condition="$(TargetFramework.Contains('-ios'))">
         <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
         <RuntimeIdentifier>iossimulator-arm64</RuntimeIdentifier>
         <MtouchLink>None</MtouchLink>
@@ -50,7 +49,7 @@
         <Using Remove="UIKit" />
         <Compile Remove="Platforms\**" />
         <Compile Include="Platforms\Android\*.cs" Condition="$(TargetFramework.EndsWith('-android'))" />
-        <Compile Include="Platforms\iOS\*.cs" Condition="$(TargetFramework.EndsWith('-ios'))" />
+        <Compile Include="Platforms\iOS\*.cs" Condition="$(TargetFramework.Contains('-ios'))" />
         <Compile Include="..\Lucinda.Tests\**\*.cs" Exclude="..\Lucinda.Tests\bin\**;..\Lucinda.Tests\obj\**" LinkBase="Tests" />
         <Compile Include="..\Lucinda.Tests.Portable\PortableTestRunner.cs" />
         <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />

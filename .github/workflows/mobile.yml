@@ -25,8 +25,8 @@ jobs:
         timeout-minutes: 60
         env:
             # The version that the workload compiles against, and the one that runs the tests
-            PLATFORM: platforms;android-37.0
-            IMAGE: system-images;android-34;default;x86_64
+            SDK_PLATFORM: platforms;android-37.0
+            EMULATOR_IMAGE: system-images;android-34;default;x86_64
 
         steps:
             - uses: actions/checkout@v7
@@ -39,7 +39,7 @@ jobs:
               run: |
                   dotnet workload install android
                   dotnet restore tests/Lucinda.Tests.Mobile
-                  "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$PLATFORM" > /dev/null
+                  "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$SDK_PLATFORM" > /dev/null
                   dotnet build tests/Lucinda.Tests.Mobile --no-restore -f net11.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:RuntimeIdentifier=android-x64
                   find tests/Lucinda.Tests.Mobile/bin -name '*.apk'
 
@@ -49,8 +49,8 @@ jobs:
                   sudo udevadm control --reload-rules
                   sudo udevadm trigger --name-match=kvm
                   tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-                  "$tools/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null
-                  echo no | "$tools/avdmanager" create avd --name tests --package "$IMAGE"
+                  "$tools/sdkmanager" --install emulator platform-tools "$EMULATOR_IMAGE" > /dev/null
+                  echo no | "$tools/avdmanager" create avd --name tests --package "$EMULATOR_IMAGE"
                   echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
                   nohup "$ANDROID_HOME/emulator/emulator" -avd tests -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
                   timeout 600 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' ||
@@ -73,10 +73,10 @@ jobs:
 
             - name: Build
               run: |
+                  sudo xcode-select --switch /Applications/Xcode_26.0.1.app
                   xcodebuild -version
-                  ls -d /Applications/Xcode*.app
                   dotnet workload install ios
-                  dotnet build tests/Lucinda.Tests.Mobile -f net11.0-ios
+                  dotnet build tests/Lucinda.Tests.Mobile
 
             - name: Test
               run: tests/Lucinda.Tests.Mobile/run-ios.sh "$(find tests/Lucinda.Tests.Mobile/bin -name '*.app' -type d | head -n 1)"
