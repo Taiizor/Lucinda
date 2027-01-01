@@ -259,12 +259,11 @@ namespace Lucinda.Tests.Fuzzing
             byte[] signature = managedSignature.Sign(Vector(Vector(File["data/sender"], 1), 0), message);
             yield return new("p384-signature", [[.. signer, .. signature]], data =>
             {
-                if (data.Length >= 49)
-                {
-                    Compare(
-                        () => [nativeSignature.Verify(data[..49], message, data[49..]) ? (byte)1 : (byte)0],
-                        () => [managedSignature.Verify(data[..49], message, data[49..]) ? (byte)1 : (byte)0]);
-                }
+                // AFL++ does not accept a target that returns without doing anything, and short inputs belong to the test as well.
+                int length = Math.Min(signer.Length, data.Length);
+                Compare(
+                    () => [nativeSignature.Verify(data[..length], message, data[length..]) ? (byte)1 : (byte)0],
+                    () => [managedSignature.Verify(data[..length], message, data[length..]) ? (byte)1 : (byte)0]);
             });
 
             if (DotNetCryptoProvider.IsPostQuantumSupported)
