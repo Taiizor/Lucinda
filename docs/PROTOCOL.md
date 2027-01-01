@@ -57,7 +57,7 @@ pre-key signature data = vec(identity DH key) || i64(id) || vec(DH pre-key) || o
 The purposes are `signed-pre-key` and `one-time-pre-key`. The signed pre-key includes the KEM key that PQXDH calls the last-resort key. A one-time pre-key
 is a pair of a DH key and a KEM key. Signing one-time DH keys goes beyond PQXDH.
 
-An ID is the creation time in milliseconds, or one more than the previous ID. It therefore keeps growing when the identity moves to a new device.
+An ID is the creation time in whole seconds multiplied by 1000, or one more than the previous ID. It therefore keeps growing when the identity moves to a new device.
 
 A signed pre-key is replaced after 7 days and kept for 30 more days.
 
@@ -102,6 +102,19 @@ Bob trusts the first identity that uses a name. Another identity under the same 
 
 The handshake proves that both sides have the private keys of their identities. It does not prove which names they have: Mallory can hand out the public keys of Bob as her own, and
 then Alice takes Bob for Mallory. This is called identity misbinding, and PQXDH leaves it to the application as well. Name claims and the binding of accounts below prevent it.
+
+### Safety numbers
+
+Two users compare a number with 60 digits. Each half belongs to one of them, and the smaller one comes first as text:
+
+```
+h0   = H("Lucinda-2.0 safety number" || digest)
+hN   = H(hN-1 || digest), 5200 times
+half = for each of the first six groups of 5 bytes of the last hash: the number modulo 100000 with five digits
+```
+
+The digest is the one of the identity, or of the account when the users have several devices. The number contains no names: the safety number of Signal also depends on an identifier of each
+user. So it shows that the keys are right, but each user has to know with whom the comparison takes place.
 
 ### Name claims
 
