@@ -70,6 +70,12 @@ namespace Lucinda.Tests.Messaging
             device.SenderCertificate = Issuer.Issue(name, _lists[name], _claims[name], Key.PrivateKey, TimeSpan.FromDays(1)).Ok();
         }
 
+        /// <summary>Creates a certificate without any check, as a malicious server can.</summary>
+        public SenderCertificate Certify(string name, AccountMessaging device)
+        {
+            return Issuer.Issue(name, device.GetDeviceList().Ok(), device.ClaimName(name).Ok(), Key.PrivateKey, TimeSpan.FromDays(1)).Ok();
+        }
+
         public void Replace(string name, uint deviceId, AccountMessaging device)
         {
             _devices[(name, deviceId)] = device;

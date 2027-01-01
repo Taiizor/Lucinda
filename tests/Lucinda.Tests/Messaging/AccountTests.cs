@@ -384,6 +384,38 @@ namespace Lucinda.Tests.Messaging
             bob.Receive(message).Fails(CryptoErrorCode.UnknownSender);
         }
 
+        /// <summary>
+        /// The server is malicious, and certifies its own account as the one of Alice. An attack of this kind on the Android application of Signal was published in 2026
+        /// (https://www.usenix.org/conference/usenixsecurity26/presentation/truong).
+        /// </summary>
+        [Fact]
+        public void ForgedCertificate_DoesNotReplaceAKnownAccount()
+        {
+            using AccountNetwork network = new();
+            AccountMessaging alice = network.CreateAccount("alice");
+            AccountMessaging bob = network.CreateAccount("bob");
+            network.Introduce(bob, "alice");
+            network.Send(bob, "alice", "x");
+            string number = bob.GetSafetyNumber("alice").Ok();
+
+            using AccountMessaging server = network.CreateDevice();
+            server.CreateAccount().Ok();
+            server.SenderCertificate = network.Certify("alice", server);
+            server.SetDevices("bob", network.DevicesOf("bob")).Ok();
+            server.InitializeSession("bob", 1, network.BundleOf("bob", 1)).Ok();
+            byte[] message = server.Send("bob", "Meet me at the station"u8.ToArray()).Ok().Messages.Single().Message;
+            Assert.Null(bob.IdentifySender(message).Ok().Sender);
+            bob.Receive(message).Fails(CryptoErrorCode.IdentityChanged);
+            bob.Receive(message).Fails(CryptoErrorCode.IdentityChanged);
+
+            // The conversation with the real Alice goes on, and Bob can see that the other account is a different one.
+            Assert.Equal(number, bob.GetSafetyNumber("alice").Ok());
+            Assert.NotEqual(number, bob.GetPendingSafetyNumber("alice").Ok());
+            network.ReceiveOne(alice);
+            network.Send(alice, "bob", "y");
+            Assert.Equal(new AccountDevice("alice", 1), network.ReceiveOne(bob).Sender);
+        }
+
         [Fact]
         public void DeviceList_TravelsOnlyUntilItIsKnown()
         {

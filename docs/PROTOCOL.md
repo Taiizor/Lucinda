@@ -139,6 +139,10 @@ certificate = header || 05 || text(user) || identity digest || i64(end of validi
 The signature has the purpose `sender-certificate` and covers everything before it. Bob uses the name when the signature is from a server that he trusts, the
 digest is the one of `IK_A`, and the certificate is still valid. A name that Bob uses for the identity already goes first.
 
+A certificate is a hint for unknown senders, and not a proof against the server itself. When Bob knows another identity under the name, he refuses the message, whatever the certificate says. And nothing
+is accepted outside of an authenticated session, not even a notice about an error. When one of the two is missing, a server can write in the name of a contact, as in the
+[attack on the Android application of Signal](https://www.usenix.org/conference/usenixsecurity26/presentation/truong) from 2026.
+
 ## Triple Ratchet
 
 Two ratchets produce one key per message each:
