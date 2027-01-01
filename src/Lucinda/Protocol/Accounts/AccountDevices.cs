@@ -16,18 +16,21 @@ namespace Lucinda.Protocol.Accounts
     /// </summary>
     /// <remarks>
     /// The devices are the ones in all lists with the highest start, without those that any list names as removed. A list with a lower start is from before a backup was restored. It can only remove.
+    /// When there are more than an account can have, only the first ones count, until one of them is removed.
     /// </remarks>
     internal sealed class AccountDevices
     {
         /// <summary>The number of lists that are kept. Only more managers that change the list at the same time could need more, or somebody who wants to fill the storage of contacts.</summary>
         public const int MaxLists = 8;
 
-        private readonly HashSet<byte[]> _removed;
+        private readonly byte[][] _removed;
+        private readonly bool _hasTooMany;
 
-        private AccountDevices(DeviceList[] lists, DeviceEntry[] entries, HashSet<byte[]> removed)
+        private AccountDevices(DeviceList[] lists, DeviceEntry[] entries, byte[][] removed)
         {
             Lists = lists;
-            Entries = entries;
+            Entries = entries.Length > DeviceList.MaxDevices ? entries[..DeviceList.MaxDevices] : entries;
+            _hasTooMany = entries.Length > DeviceList.MaxDevices;
             _removed = removed;
             Id = GetId(lists);
         }
@@ -44,7 +47,7 @@ namespace Lucinda.Protocol.Accounts
         public byte[] Id { get; }
 
         /// <summary>Gets a value indicating whether a device with the key of the account should combine the lists into a new one.</summary>
-        public bool CanBeCombined => Lists.Count > 1 && Entries.Count <= DeviceList.MaxDevices;
+        public bool CanBeCombined => Lists.Count > 1 && !_hasTooMany;
 
         public static AccountDevices Create(IEnumerable<DeviceList> lists)
         {
@@ -59,7 +62,8 @@ namespace Lucinda.Protocol.Accounts
             HashSet<byte[]> allRemoved = new(ordered.SelectMany(list => list.Removed), RemovedIdComparer.Instance);
             HashSet<byte[]> current = new(
                 ordered.Where(list => list.Start == start).SelectMany(list => list.Entries).Select(entry => DeviceEntry.GetRemovedId(entry.IdentityDigest)), RemovedIdComparer.Instance);
-            HashSet<byte[]> removed = new(RemovedIdComparer.Instance);
+            HashSet<byte[]> knownRemoved = new(RemovedIdComparer.Instance);
+            List<byte[]> removed = [];
             HashSet<uint> known = [];
             List<DeviceEntry> entries = [];
             List<DeviceList> kept = [];
@@ -68,18 +72,18 @@ namespace Lucinda.Protocol.Accounts
                 // The numbers are compared, because nobody could address two devices with the same one.
                 bool isCurrent = list.Start == start;
                 DeviceEntry[] newEntries = isCurrent ? [.. list.Entries.Where(entry => !allRemoved.Contains(DeviceEntry.GetRemovedId(entry.IdentityDigest)) && !known.Contains(entry.DeviceId))] : [];
-                byte[][] newRemoved = [.. list.Removed.Where(id => !removed.Contains(id) && (isCurrent || current.Contains(id)))];
+                byte[][] newRemoved = [.. list.Removed.Where(id => !knownRemoved.Contains(id) && (isCurrent || current.Contains(id)))];
                 if (kept.Count == 0 || (newEntries.Length + newRemoved.Length > 0 && kept.Count < MaxLists))
                 {
                     kept.Add(list);
                     entries.AddRange(newEntries);
                     known.UnionWith(newEntries.Select(entry => entry.DeviceId));
-                    removed.UnionWith(newRemoved);
+                    removed.AddRange(newRemoved.Where(knownRemoved.Add));
                 }
             }
 
             // What only the left out lists say does not count, so that the result is the same after the next restart.
-            return kept.Count == MaxLists && ordered.Count > MaxLists ? Create(kept) : new AccountDevices([.. kept], [.. entries], removed);
+            return kept.Count == MaxLists && ordered.Count > MaxLists ? Create(kept) : new AccountDevices([.. kept], [.. entries], [.. removed]);
         }
 
         /// <summary>Returns this instance when the lists say nothing new.</summary>
@@ -101,9 +105,9 @@ namespace Lucinda.Protocol.Accounts
             byte[][] removed = [.. _removed, .. Entries.Except(entries).Select(entry => DeviceEntry.GetRemovedId(entry.IdentityDigest))];
             if (removed.Length > DeviceList.MaxRemoved)
             {
-                // A new start removes everything that the list does not contain, without naming it.
+                // A new start removes everything that the list does not contain, without naming it. But somebody else can start again without knowing of this, and with a device that was just removed.
                 startsAgain = true;
-                removed = [];
+                removed = removed[^DeviceList.MaxKeptRemoved..];
             }
 
             return Create([DeviceList.Sign(suite, accountKey, version, startsAgain ? version : Newest.Start, entries, removed), .. Lists]);
@@ -111,7 +115,7 @@ namespace Lucinda.Protocol.Accounts
 
         public bool WasRemoved(byte[] identityDigest)
         {
-            return _removed.Contains(DeviceEntry.GetRemovedId(identityDigest));
+            return _removed.Contains(DeviceEntry.GetRemovedId(identityDigest), RemovedIdComparer.Instance);
         }
 
         public bool Contains(byte[] identityDigest)

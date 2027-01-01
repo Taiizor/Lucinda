@@ -112,6 +112,16 @@ namespace Lucinda.Tests.Messaging
             Assert.True(lists[0].IsNewerThan(null));
         }
 
+        /// <summary>Repeated names must not use up the space of a list.</summary>
+        [Fact]
+        public void RemovedDevice_IsNamedOnce()
+        {
+            Contact contact = Create(Sign(100, 0, [1, 2], [29, 29])).WithDevices([Sign(200, 0, [1, 3], [28, 29])]);
+            byte[][] expected = [.. new[] { 28, 29, 3 }.Select(i => DeviceEntry.GetRemovedId(Entry(i).IdentityDigest))];
+            Assert.Equal(expected, contact.Account!.Sign(_suite, _key, 300, [Entry(1), Entry(2)]).Newest.Removed);
+            Assert.Equal(expected[1..2], Create(Sign(100, 0, [1, 2], [29, 29])).Account!.Sign(_suite, _key, 300, [Entry(1), Entry(2)]).Newest.Removed);
+        }
+
         /// <summary>A list can only name 256 removed devices. Then the account starts again, so that the first ones cannot come back.</summary>
         [Fact]
         public void ManyRemovals_LeadToANewStart()
@@ -123,7 +133,11 @@ namespace Lucinda.Tests.Messaging
             AccountDevices after = contact.Account!.Sign(_suite, _key, 200, [Entry(1), Entry(2), Entry(3)]);
             Assert.Single(after.Lists);
             Assert.Equal((200, 200), (after.Newest.Start, after.Newest.Version));
-            Assert.Empty(after.Newest.Removed);
+
+            // The last ones are still named, for the case that somebody else starts again as well.
+            Assert.Equal(
+                [.. Enumerable.Range(139, 127).Append(4).Select(i => DeviceEntry.GetRemovedId(Entry(i).IdentityDigest))],
+                after.Newest.Removed);
             contact = contact.WithDevices(after);
             Assert.Equal([1, 2, 3], Numbers(contact.Devices));
             Assert.Same(contact, contact.WithDevices([before, parallel, Sign(50, 0, [1, 2, 3, 4, 10], [])]));
@@ -131,7 +145,7 @@ namespace Lucinda.Tests.Messaging
             // Two managers do that at the same time, and agree at once.
             AccountDevices other = Create(before).Account!.Sign(_suite, _key, 210, [Entry(1), Entry(2), Entry(4)]);
             Assert.Equal(contact.WithDevices(other.Lists).Account!.Id, Create(other.Newest).WithDevices(after.Lists).Account!.Id);
-            Assert.False(contact.WithDevices(other.Lists).Account!.CanBeCombined);
+            Assert.Equal([1, 2], Numbers(contact.WithDevices(other.Lists).Devices));
         }
 
         [Fact]
@@ -154,10 +168,27 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal(Numbers(contact.Devices), Numbers(Restore(contact).Devices));
             Assert.Same(contact, contact.WithDevices(lists));
 
-            // Two lists can have more devices than one. Nobody combines them then, and everything else still works.
-            contact = Create(Sign(100, 0, [.. Enumerable.Range(1, 100)], [])).WithDevices([Sign(200, 0, [1, 101], [])]);
-            Assert.Equal(101, contact.Devices.Count);
-            Assert.False(contact.Account!.CanBeCombined);
+        }
+
+        /// <summary>Two lists can have more devices than one. Nobody combines them then, and only the first ones count for everybody, until one is removed.</summary>
+        [Fact]
+        public void NumberOfDevices_IsLimited()
+        {
+            DeviceList first = Sign(100, 0, [.. Enumerable.Range(1, 100)], []);
+            DeviceList second = Sign(200, 0, [1, 101, 102], []);
+            Contact contact = Create(first).WithDevices([second]);
+            Assert.Equal([.. Enumerable.Range(1, 98), 101, 102], Numbers(contact.Devices));
+            Assert.Equal(contact.Account!.Id, Create(second).WithDevices([first]).Account!.Id);
+            Assert.Equal(DeviceList.MaxDevices, Restore(contact).Devices.Count);
+            Assert.False(contact.Account.CanBeCombined);
+
+            // Two places become free, and nobody has forgotten who waits for them.
+            AccountDevices next = contact.Account.Sign(_suite, _key, 300, [.. contact.Devices.Except([Entry(50)])]);
+            Assert.Equal([.. Enumerable.Range(1, 99).Except([50]), 101, 102], Numbers(next.Entries));
+            Assert.False(next.CanBeCombined);
+            next = next.Sign(_suite, _key, 400, [.. next.Entries.Except([Entry(51)])]);
+            Assert.Equal([.. Enumerable.Range(1, 100).Except([50, 51]), 101, 102], Numbers(next.Entries));
+            Assert.True(next.CanBeCombined);
         }
 
         [Fact]

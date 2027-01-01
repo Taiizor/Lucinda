@@ -344,13 +344,104 @@ namespace Lucinda.Tests.Messaging
             using AccountNetwork network = new(Classical);
             AccountMessaging phone = network.CreateAccount("alice");
             phone.SetDevices(null, Sign(phone, 2, [phone], [.. Enumerable.Range(1, 99)])).Ok();
-            DeviceList other = Sign(phone, 1, [phone], [200]);
+            DeviceList other = Sign(phone, 1, [phone], [200, 201]);
             Assert.True(phone.SetDevices(null, other).Ok());
-            Assert.Equal(100, phone.GetDevicesWithoutSession(null).Ok().Count);
             Assert.False(phone.SetDevices(null, other).Ok());
+            Assert.Equal(99, phone.GetDevicesWithoutSession(null).Ok().Count);
             phone.AddDevice(network.CreateDevice().CreateLinkRequest().Ok()).Fails(CryptoErrorCode.InvalidArgument);
+
+            // Every place that becomes free goes to a device that waits for it.
             Assert.True(phone.RemoveDevice(Invented(5).DeviceId).Ok());
+            Assert.Equal(99, phone.GetDevicesWithoutSession(null).Ok().Count);
+            Assert.True(phone.RemoveDevice(Invented(6).DeviceId).Ok());
             Assert.Equal(100, phone.GetDeviceList().Ok().Devices.Count);
+            Assert.Equal(
+                Enumerable.Range(1, 99).Except([5, 6]).Concat([200, 201]).Select(i => Invented(i).DeviceId).Append(phone.DeviceId).ToHashSet(),
+                phone.GetDeviceList().Ok().Devices.ToHashSet());
+        }
+
+        /// <summary>A contact signs many lists with different devices. Nobody needs sessions with more devices than an account can have.</summary>
+        [Fact]
+        public void ContactWithManyLists_HasALimitedNumberOfDevices()
+        {
+            using AccountNetwork network = new(Classical);
+            AccountMessaging mallory = network.CreateAccount("mallory");
+            AccountMessaging bob = network.CreateAccount("bob");
+            for (int i = 1; i <= 12; i++)
+            {
+                bob.SetDevices("mallory", Sign(mallory, i, [mallory], [.. Enumerable.Range(i * 100, 99)])).Ok();
+            }
+
+            Assert.Equal(DeviceList.MaxDevices, bob.GetDevicesWithoutSession("mallory").Ok().Count);
+            Assert.Equal(DeviceList.MaxDevices, GetDevices(network, bob, "mallory").Length);
+        }
+
+        /// <summary>
+        /// The phone has removed so many devices that the account starts again, and the last one is a stolen laptop. The tablet does not know this, removes its own one later, and starts the account again as
+        /// well. Its list contains the laptop, and counts more.
+        /// </summary>
+        [Theory]
+        [InlineData(200, false)]
+        [InlineData(255, false)]
+        [InlineData(256, false)]
+        [InlineData(200, true)]
+        [InlineData(256, true)]
+        public void NewStarts_OfTwoDevices_DoNotBringARemovedOneBack(int removedBefore, bool isRestored)
+        {
+            using AccountNetwork network = new(Classical);
+            AccountMessaging phone = network.CreateAccount("alice");
+            AccountMessaging tablet = network.LinkDevice("alice", phone, canManageDevices: true);
+            AccountMessaging stolen = network.LinkDevice("alice", phone);
+            AccountMessaging[] watches = [network.LinkDevice("alice", phone), network.LinkDevice("alice", phone), network.LinkDevice("alice", phone)];
+            DeviceList full = Sign(phone, 1, [phone, tablet, stolen, .. watches], [], removedBefore);
+            AccountMessaging bob = network.CreateAccount("bob");
+            bob.SetDevices("alice", full).Ok();
+            phone.SetDevices(null, full).Ok();
+            tablet.SetDevices(null, full).Ok();
+            List<DeviceList> lists = [];
+            AccountMessaging manager = phone;
+            uint[] expected = [phone.DeviceId, tablet.DeviceId];
+            if (isRestored)
+            {
+                // The user has lost the phone, and does not keep the laptop.
+                using RecoveryKey key = RecoveryKey.Generate();
+                manager = network.CreateDevice();
+                manager.RestoreBackup(phone.CreateBackup(key).Ok(), key, full, [tablet.DeviceId, .. watches.Select(watch => watch.DeviceId)]).Ok();
+                expected = [tablet.DeviceId];
+                lists.Add(manager.GetDeviceList().Ok());
+            }
+            else
+            {
+                phone.RemoveDevice(stolen.DeviceId).Ok();
+                lists.Add(phone.GetDeviceList().Ok());
+                phone.RemoveDevice(watches[0].DeviceId).Ok();
+                lists.Add(phone.GetDeviceList().Ok());
+            }
+
+            Wait(manager);
+            tablet.RemoveDevice(watches[1].DeviceId).Ok();
+            tablet.RemoveDevice(watches[2].DeviceId).Ok();
+            lists.Add(tablet.GetDeviceList().Ok());
+            lists.ForEach(list => bob.SetDevices("alice", list).Ok());
+            tablet.SetDevices(null, manager.GetDeviceList().Ok()).Ok();
+            manager.SetDevices(null, tablet.GetDeviceList().Ok()).Ok();
+            if (isRestored && removedBefore == 256)
+            {
+                // The tablet has started the account again without the restored phone, which needs another link.
+                Assert.True(manager.IsRemoved);
+            }
+            else
+            {
+                tablet.SetDevices(null, manager.GetDeviceList().Ok()).Ok();
+                Assert.Equal(tablet.GetDeviceList().Ok().Id, manager.GetDeviceList().Ok().Id);
+            }
+
+            foreach (IEnumerable<uint> devices in new[] { tablet.GetDeviceList().Ok().Devices, bob.GetDevicesWithoutSession("alice").Ok().Select(device => device.DeviceId) })
+            {
+                Assert.DoesNotContain(stolen.DeviceId, devices);
+                Assert.All(expected, device => Assert.Contains(device, devices));
+                Assert.Equal(!isRestored, devices.Contains(phone.DeviceId));
+            }
         }
 
         private static DeviceEntry Invented(int number)

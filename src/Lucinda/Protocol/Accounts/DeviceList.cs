@@ -23,6 +23,9 @@ namespace Lucinda.Protocol.Accounts
 
         /// <summary>The number of removed devices that a list names. When there are more, the account starts again, see <see cref="Start"/>.</summary>
         internal const int MaxRemoved = 256;
+
+        /// <summary>The number of removed devices that the first list of a new start still names, if the account has removed too many.</summary>
+        internal const int MaxKeptRemoved = MaxRemoved / 2;
         internal const int IdSize = 16;
 
         private const byte DeviceListType = 6;

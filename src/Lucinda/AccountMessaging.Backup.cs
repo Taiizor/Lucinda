@@ -61,7 +61,8 @@ namespace Lucinda
         /// <remarks>
         /// When the lost device had the key of the account, and somebody can unlock it, that person can still take the account back. Then <see cref="CreateAccount"/> is the only safe way, and the
         /// contacts have to compare the safety number again. Contacts that the lost phone only knew from a device that is not kept are missing, see <see cref="RemoveDevice"/>. When another device has
-        /// added one without knowing of the restored account, the new one needs another link.
+        /// added one without knowing of the restored account, the new one needs another link. When <see cref="IsRemoved"/> becomes <c>true</c> afterwards, the account was restored before by a device
+        /// whose clock was ahead. Then restore the backup again with the newest list of the server.
         /// </remarks>
         /// <param name="backup">The backup.</param>
         /// <param name="recoveryKey">The key that protects the backup.</param>

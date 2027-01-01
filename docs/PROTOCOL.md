@@ -283,12 +283,17 @@ Several devices can have the account key and change the list without knowing of 
 that they know. The result only depends on the lists, and not on the order in which they arrive, or on what happened before:
 
 - A list is newer when its start is higher, or its version when the start is the same, or its hash when both are the same.
-- The devices are the ones in all lists with the highest start, without those that any list names as removed. So a removed device never comes back. To join the account again, it needs a new identity.
+- The devices are the ones in all lists with the highest start, without those that any list names as removed. So a removed device does not come back. To join the account again, it needs a new identity.
+  All lists together can have more than 100 devices. Then only the first 100 count, in the order of the lists, until one of them is removed.
 - Lists that say nothing that the newer ones do not say as well are forgotten. At most eight are kept.
 - A device with the account key that knows several lists signs a new one that says the same as all of them together. Then the others can be forgotten.
 - When an account is restored from a backup, its next list has a new start, which is its version. So earlier lists cannot add devices any more that the restoring device does not know. They can still
   remove some. A device that somebody has added at the same time, without knowing of the new start, needs another link.
-- A list can name 256 removed devices. When there are more, the next list has a new start as well, and names none.
+- A list can name 256 removed devices. When there are more, the next list has a new start as well, and only names the last 128. So two devices can do this without knowing of each other, and no removed
+  device comes back, as long as neither of them has missed more than 128 removals.
+
+**Limit:** a removal in a list from before a new start is forgotten when no newer list contains the device. An account can be restored twice from different old lists, and the user can keep a device the
+second time that was removed in between. Then those who have forgotten the removal accept the device, until somebody who still knows it writes to them.
 
 The ID of a device follows from its identity, because two devices that count IDs up independently would give out the same one twice.
 
@@ -368,6 +373,10 @@ The recovery key is written in Crockford's Base32 with a checksum: the first thr
 
 A backup contains no sessions, because an old session would use its keys again. The device that restores it uses the lists from the backup and from the server, and signs a list with a new start. This
 removes all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was removed since then, or one that was added after the backup.
+
+**Limit:** this needs a clock that is right. Somebody can restore the same backup a second time, while the server hides the first time and the clock is behind it. Then the lists from after the first time
+count more, so the device that was just restored does not belong to the account. And whoever only knows an early one of these lists still accepts a device that a later one has removed. The restored device
+reports that it was removed as soon as it gets one of these lists. Restoring the backup again with the newest one solves it.
 
 ## Encryption without sessions
 
