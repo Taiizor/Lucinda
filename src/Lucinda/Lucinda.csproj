@@ -151,6 +151,7 @@ Secure messaging and hybrid encryption need .NET 6.0 or later. ML-KEM and ML-DSA
         <InternalsVisibleTo Include="Lucinda.Tests" />
         <InternalsVisibleTo Include="Lucinda.Tests.Legacy" />
         <InternalsVisibleTo Include="Lucinda.Tests.Fuzz" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Mobile" />
         <InternalsVisibleTo Include="Lucinda.Tests.Portable" />
         <InternalsVisibleTo Include="Lucinda.Tests.Browser" />
         <InternalsVisibleTo Include="Lucinda.Benchmarks" />

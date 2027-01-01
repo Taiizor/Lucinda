@@ -46,6 +46,7 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Lucinda.Tests" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Mobile" />
         <InternalsVisibleTo Include="Lucinda.Tests.Portable" />
     </ItemGroup>
 

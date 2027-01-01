@@ -1,0 +1,74 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!--
+        Runs the tests of Lucinda.Tests on Android and iOS. It is not part of the solution, because it needs the workload android or ios. See run-android.sh and
+        run-ios.sh.
+    -->
+    <PropertyGroup>
+        <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('osx'))">net11.0-android</TargetFrameworks>
+        <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('osx'))">net11.0-ios</TargetFrameworks>
+        <Nullable>enable</Nullable>
+        <OutputType>Exe</OutputType>
+        <IsPackable>false</IsPackable>
+        <LangVersion>preview</LangVersion>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <RootNamespace>Lucinda.Tests</RootNamespace>
+        <ApplicationId>io.github.taiizor.lucinda.tests</ApplicationId>
+        <ApplicationTitle>Lucinda tests</ApplicationTitle>
+        <ApplicationVersion>1</ApplicationVersion>
+        <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+        <WycheproofDirectory Condition="'$(WycheproofDirectory)' == ''">..\Lucinda.Tests\Wycheproof\</WycheproofDirectory>
+        <!-- The tests are found with reflection. -->
+        <PublishTrimmed>false</PublishTrimmed>
+        <TrimMode>copy</TrimMode>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$(TargetFramework.EndsWith('-android'))">
+        <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
+        <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+        <AndroidLinkMode>None</AndroidLinkMode>
+        <AndroidPackageFormat>apk</AndroidPackageFormat>
+        <AndroidManifest>Platforms\Android\AndroidManifest.xml</AndroidManifest>
+        <!-- The implicit global usings of Android contain names that the tests use as well. -->
+        <NoWarn>$(NoWarn);CA1416;CA1422</NoWarn>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$(TargetFramework.EndsWith('-ios'))">
+        <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
+        <RuntimeIdentifier>iossimulator-arm64</RuntimeIdentifier>
+        <MtouchLink>None</MtouchLink>
+        <AppManifest>Platforms\iOS\Info.plist</AppManifest>
+        <NoWarn>$(NoWarn);CA1416;CA1422</NoWarn>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Using Remove="Android.App" />
+        <Using Remove="Android.Widget" />
+        <Using Remove="Android.OS.Bundle" />
+        <Using Remove="CoreGraphics" />
+        <Using Remove="Foundation" />
+        <Using Remove="UIKit" />
+        <Compile Remove="Platforms\**" />
+        <Compile Include="Platforms\Android\*.cs" Condition="$(TargetFramework.EndsWith('-android'))" />
+        <Compile Include="Platforms\iOS\*.cs" Condition="$(TargetFramework.EndsWith('-ios'))" />
+        <Compile Include="..\Lucinda.Tests\**\*.cs" Exclude="..\Lucinda.Tests\bin\**;..\Lucinda.Tests\obj\**" LinkBase="Tests" />
+        <Compile Include="..\Lucinda.Tests.Portable\PortableTestRunner.cs" />
+        <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
+        <PackageReference Include="xunit.v3.assert" Version="4.0.1" />
+        <PackageReference Include="xunit.v3.extensibility.core" Version="4.0.1" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <EmbeddedResource Include="..\Lucinda.Tests\Formats\*.txt" LogicalName="Formats/%(Filename)" />
+        <EmbeddedResource Include="$(WycheproofDirectory)*.json.gz" LogicalName="Wycheproof/%(Filename)" />
+        <EmbeddedResource Include="..\Lucinda.Tests\Fuzzing\Regressions\**" LogicalName="Regressions/%(RecursiveDir)%(Filename)%(Extension)" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\Lucinda\Lucinda.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Extensions.DependencyInjection\Lucinda.Extensions.DependencyInjection.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Storage.Sqlite\Lucinda.Storage.Sqlite.csproj" />
+    </ItemGroup>
+
+</Project>
