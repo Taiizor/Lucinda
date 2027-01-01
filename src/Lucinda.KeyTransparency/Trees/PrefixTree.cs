@@ -66,14 +66,14 @@ namespace Lucinda.KeyTransparency.Trees
                 case PrefixLeafNode existing:
                     if (existing.Leaf.VrfOutput.AsSpan().SequenceEqual(leaf.VrfOutput))
                     {
-                        throw new InvalidOperationException("The prefix tree already has this leaf.");
+                        throw TransparencyException.Invalid("The prefix tree already has this leaf.");
                     }
 
                     // The two leaves get parents until the first bit in which their keys differ.
                     PrefixParentNode split = GetBit(existing.Leaf.VrfOutput, depth) ? new PrefixParentNode(null, existing) : new PrefixParentNode(existing, null);
                     return Insert(split, leaf, depth);
                 default:
-                    throw new InvalidOperationException("This part of the prefix tree is unknown.");
+                    throw TransparencyException.Invalid("This part of the prefix tree is unknown.");
             }
         }
 
@@ -95,7 +95,7 @@ namespace Lucinda.KeyTransparency.Trees
                 case PrefixLeafNode leaf when leaf.Leaf.VrfOutput.AsSpan().SequenceEqual(key):
                     return null;
                 default:
-                    throw new InvalidOperationException("The prefix tree does not have this leaf.");
+                    throw TransparencyException.Invalid("The prefix tree does not have this leaf.");
             }
         }
 

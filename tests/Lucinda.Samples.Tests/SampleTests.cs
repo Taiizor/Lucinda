@@ -57,6 +57,18 @@ namespace Lucinda.Samples.Tests
                 "Bob sees the same safety number: True",
                 "Bob rejects the old phone: True",
             ],
+            ["Lucinda.Samples.KeyTransparency"] =
+            [
+                "The log contains version 0 of her key: True",
+                "Bob accepts the account of Alice: True",
+                "Bob accepts the account of a stranger: False",
+                "Her key is new, so Bob keeps an eye on it: True",
+                "Bob has to continue: False",
+                "Alice finds only her own key: True",
+                "The proof for the key of alice is valid: True, *",
+                "Alice finds only her own key: False",
+                "Somebody else has published version 1: True",
+            ],
             ["Lucinda.Samples.MultiDevice"] =
             [
                 "The code has 149 bytes",

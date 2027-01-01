@@ -320,6 +320,18 @@ output = vec(sealed key) || stream with the sealed key as associated data
 
 The sealed key is a message as above with type 35, the key as its plaintext, and the associated data of the caller.
 
+## Key transparency
+
+The package `Lucinda.KeyTransparency` follows [draft-ietf-keytrans-protocol-06](https://datatracker.ietf.org/doc/draft-ietf-keytrans-protocol/06/), and not a format of Lucinda. Its
+[README](../src/Lucinda.KeyTransparency/README.md) lists the choices that the draft leaves to the implementation. Two things connect it with the protocol above:
+
+- The label is the name of the user in UTF-8.
+- The value is the byte 1, and then the 64 bytes of the account digest, `H(text(label("account")) || vec(account key))`. Safety numbers are computed from the same hash, so that the
+  log and a safety number always speak of the same account.
+
+Nothing in the messages depends on the log. Its signatures and verifiable random functions are not post-quantum: somebody with a quantum computer could present another log to a user, but not
+read messages between accounts that know each other already.
+
 ## Security properties and limits
 
 | Property | Classical attacker | Quantum attacker |

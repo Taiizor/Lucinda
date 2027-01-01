@@ -225,6 +225,31 @@ namespace Lucinda.Tests.KeyTransparency
             AssertDishonest(_alice.ProcessUpdateResponse(request, Lucinda.KeyTransparency.Internal.WireWriter.Write(writer => updated.Write(writer, _alice.Configuration))));
         }
 
+        /// <summary>
+        /// The answer to a search for version 1 also has the commitment to version 2, which the proof does not need. Somebody between the client and the log can change it. The client must not
+        /// remember it, because it would otherwise take the honest log for dishonest later.
+        /// </summary>
+        [Fact]
+        public void CommitmentsThatAreNotProven_AreForgotten()
+        {
+            Wait(30);
+            _network.Update(_alice, "alice", "key 2");
+            _network.Update(_alice, "alice", "key 3");
+            TransparencyRequest request = Value(_bob.CreateSearchRequest("alice", 1));
+            SearchResponse answer = SearchResponse.Read(new(_network.Send(request)), _bob.Configuration, hasVersion: false);
+            Assert.Equal([0u, 1u, 3u, 2u], BinaryLadder.GetVersions(1));
+            Assert.Equal(Label.Versions[2].Commitment, answer.BinaryLadder[3].Commitment);
+            answer.BinaryLadder[3] = new BinaryLadderStep(answer.BinaryLadder[3].Proof, new byte[32]);
+            TransparencySearchResult result = Value(
+                _bob.ProcessSearchResponse(request, Lucinda.KeyTransparency.Internal.WireWriter.Write(writer => answer.Write(writer, _bob.Configuration))));
+            Assert.Equal(Bytes("key 2"), result.Value);
+            Assert.True(result.RequiresMonitoring);
+
+            Assert.Equal(Bytes("key 3"), _network.Search(_bob, "alice").Value);
+            Wait(30);
+            Assert.False(_network.Monitor(_bob, "alice"));
+        }
+
         /// <summary>Section 8.3: the versions of earlier entries cannot be greater.</summary>
         [Theory]
         [InlineData("earlier entry", "1 2")]
@@ -262,6 +287,14 @@ namespace Lucinda.Tests.KeyTransparency
                 if (day < 12)
                 {
                     other.UpdateDistinguished(_bob);
+                }
+
+                if (day is > 1 and < 5)
+                {
+                    // Both still know the entries from before the fork, and disagree about the newer ones.
+                    Assert.Contains(0ul, _alice.DistinguishedPositions);
+                    Assert.Contains(0ul, _bob.DistinguishedPositions);
+                    AssertDishonest(_alice.CompareDistinguishedHead(_bob.ExportDistinguishedHead()));
                 }
             }
 

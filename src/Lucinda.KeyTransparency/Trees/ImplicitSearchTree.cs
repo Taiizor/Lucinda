@@ -3,6 +3,7 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 
+using Lucinda.KeyTransparency.Internal;
 using System.Numerics;
 
 namespace Lucinda.KeyTransparency.Trees
@@ -53,6 +54,12 @@ namespace Lucinda.KeyTransparency.Trees
         /// <summary>Returns the path from the root to the parent of an entry. The draft calls the reverse of it the direct path.</summary>
         public static List<ulong> GetAncestors(ulong entry, ulong size)
         {
+            if (entry >= size)
+            {
+                // The loop would never end.
+                throw TransparencyException.Invalid("An entry is outside of the log.");
+            }
+
             List<ulong> ancestors = [];
             for (ulong current = Root(size); current != entry; current = entry < current ? Left(current) : Right(current, size))
             {

@@ -198,7 +198,7 @@ namespace Lucinda.KeyTransparency
 
             ulong position = _tree?.Size ?? 0;
             _tree = RetainedTree.Append(_tree, new LogEntry(update.Timestamp, PrefixTree.GetValue(prefixTree)));
-            _recent = _recent.Where(item => (distinguished == null || item.Value > distinguished) && !removed.Contains(item.Key)).ToDictionary(item => item.Key, item => item.Value);
+            _recent = _recent.Where(item => distinguished == null || item.Value > distinguished).ToDictionary(item => item.Key, item => item.Value);
             foreach (string key in added)
             {
                 _recent[key] = position;

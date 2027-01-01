@@ -27,7 +27,7 @@ namespace Lucinda.KeyTransparency.Protocol
         public virtual void Write(WireWriter writer)
         {
             writer.Vector([.. Map], 4, (item, entry) => item.UInt64(entry.Key).UInt32(entry.Value))
-                .Vector([.. Versions.OrderBy(item => item.Key)], 4, (item, entry) => item.UInt32(entry.Key).Raw(entry.Value.Key).Optional(entry.Value.Commitment));
+                .Vector([.. Versions.OrderBy(item => item.Key)], 4, (item, entry) => item.UInt32(entry.Key).Raw(entry.Value.Key).Optional(entry.Value.Commitment).Byte(entry.Value.IsProven ? (byte)1 : (byte)0));
         }
 
         /// <summary>Returns a copy that an operation can change before it is finished.</summary>
@@ -36,12 +36,15 @@ namespace Lucinda.KeyTransparency.Protocol
             return new LabelState { Map = new SortedDictionary<ulong, uint>(Map), Versions = new Dictionary<uint, VersionData>(Versions) };
         }
 
-        /// <summary>Adds what an answer says about a version. A version cannot get another value later.</summary>
+        /// <summary>
+        /// Adds what an answer says about a version. A version cannot get another value later. What is not proven can be wrong without any fault of the log, and is replaced.
+        /// </summary>
         public void Learn(uint version, VersionData data)
         {
-            if (Versions.TryGetValue(version, out VersionData? known) && known.Commitment != null)
+            VersionData? known = Versions.GetValueOrDefault(version);
+            if (known?.IsProven == true)
             {
-                if (data.Commitment != null && !known.Commitment.AsSpan().SequenceEqual(data.Commitment))
+                if (data.IsProven && !known.Commitment.AsSpan().SequenceEqual(data.Commitment))
                 {
                     throw TransparencyException.Invalid("The log shows another value for a version of the label than before.");
                 }
@@ -49,7 +52,19 @@ namespace Lucinda.KeyTransparency.Protocol
                 return;
             }
 
-            Versions[version] = data;
+            if (known?.Commitment == null || data.Commitment != null)
+            {
+                Versions[version] = data;
+            }
+        }
+
+        /// <summary>Notes which versions an answer has proven.</summary>
+        public void Prove(IEnumerable<uint> versions)
+        {
+            foreach (uint version in versions)
+            {
+                Versions[version] = Versions[version] with { IsProven = true };
+            }
         }
 
         /// <summary>
@@ -91,8 +106,13 @@ namespace Lucinda.KeyTransparency.Protocol
                 Map[position] = version;
             }
 
-            foreach ((uint version, VersionData data) in reader.Vector(4, 37, item => (item.UInt32(), new VersionData(item.Raw(32), item.Optional(32)))))
+            foreach ((uint version, VersionData data) in reader.Vector(4, 38, item => (item.UInt32(), new VersionData(item.Raw(32), item.Optional(32), item.Byte() != 0))))
             {
+                if (data.IsProven && data.Commitment == null)
+                {
+                    throw TransparencyException.Malformed("The state of a label is invalid.");
+                }
+
                 Versions[version] = data;
             }
         }

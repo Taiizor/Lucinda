@@ -105,7 +105,13 @@ namespace Lucinda.Internal
         /// <summary>Builds the domain separation label of a key derivation.</summary>
         public string Label(string purpose)
         {
-            return $"Lucinda-2.0/{Name}/SHA-512/{purpose}";
+            return Label(Name, purpose);
+        }
+
+        /// <summary>Builds the same label without a provider.</summary>
+        public static string Label(CipherSuite suite, string purpose)
+        {
+            return Label(GetName(suite), purpose);
         }
 
         /// <summary>Computes a Diffie-Hellman shared secret and rejects the all-zero output of low-order points.</summary>
@@ -146,6 +152,11 @@ namespace Lucinda.Internal
             return version == FormatVersion
                 ? (CipherSuite)reader.UInt16()
                 : throw new ProtocolException(CryptoErrorCode.InvalidFormat, $"Unsupported format version: {version}.");
+        }
+
+        private static string Label(string name, string purpose)
+        {
+            return $"Lucinda-2.0/{name}/SHA-512/{purpose}";
         }
 
         private static string GetName(CipherSuite suite)

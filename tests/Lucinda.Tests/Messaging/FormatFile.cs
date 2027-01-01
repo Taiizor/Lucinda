@@ -24,8 +24,13 @@ namespace Lucinda.Tests.Messaging
 
         public static FormatFile Load(CipherSuite suite)
         {
-            using Stream stream = typeof(FormatFile).Assembly.GetManifestResourceStream($"Formats/{Version}-{suite}")
-                ?? throw new InvalidOperationException($"There is no file for {suite}.");
+            return Load($"{Version}-{suite}");
+        }
+
+        public static FormatFile Load(string name)
+        {
+            using Stream stream = typeof(FormatFile).Assembly.GetManifestResourceStream($"Formats/{name}")
+                ?? throw new InvalidOperationException($"There is no file with the name {name}.");
             using StreamReader reader = new(stream, Encoding.UTF8);
             return Parse(reader.ReadToEnd());
         }

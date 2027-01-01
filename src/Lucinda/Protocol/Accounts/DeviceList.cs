@@ -69,6 +69,17 @@ namespace Lucinda.Protocol.Accounts
                 : Guarded.Run("Reading the device list", () => Read(data));
         }
 
+        /// <summary>
+        /// Gets a hash that identifies the account. It stays the same when devices are added or removed, and two accounts never have the same. A public directory can contain it, so that
+        /// users recognize the account without comparing safety numbers.
+        /// </summary>
+        /// <returns>64 bytes, which are not secret.</returns>
+        public byte[] GetAccountFingerprint()
+        {
+            using WireWriter writer = new();
+            return Kdf.Hash(writer.Text(SuiteContext.Label(Suite, "account")).Vector(AccountKey).ToArray());
+        }
+
         internal static DeviceList Read(byte[] data)
         {
             WireReader reader = new(data);
@@ -149,8 +160,7 @@ namespace Lucinda.Protocol.Accounts
         /// <summary>Returns the value that identifies the account. Safety numbers are computed from it.</summary>
         internal byte[] GetAccountDigest(SuiteContext suite)
         {
-            using WireWriter writer = new();
-            return Kdf.Hash(writer.Text(suite.Label("account")).Vector(AccountKey).ToArray());
+            return suite.Id == Suite ? GetAccountFingerprint() : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The account uses another cipher suite.");
         }
 
         internal uint? FindDevice(byte[] deviceDigest)

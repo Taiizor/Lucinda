@@ -228,6 +228,84 @@ namespace Lucinda.KeyTransparency
             });
         }
 
+        /// <summary>
+        /// Creates a credential with the newest version of a label. Its owner sends it to others, who then do not have to ask the log. Create a new one when the label changes, and regularly
+        /// otherwise: it is only valid as long as its recipients know the entry of the log that it refers to.
+        /// </summary>
+        /// <param name="label">The label. The application has to decide first whether the user may see it.</param>
+        /// <param name="position">
+        /// A distinguished entry that all recipients know, or <c>null</c> for the newest one. With an older one, those who have not been online for some time can verify the credential as well.
+        /// </param>
+        /// <returns>The <c>Credential</c> structure of the draft, for <see cref="TransparencyClient.VerifyCredential"/>.</returns>
+        public CryptoResult<byte[]> CreateCredential(string label, ulong? position = null)
+        {
+            return Run(() =>
+            {
+                LabelData data = GetLabel(Operation.Required(label));
+                uint version = data.GreatestVersion!.Value;
+                StoredVersion stored = data.Versions[(int)version];
+                CombinedTreeProver tree = CreateProver((ulong?)null, data);
+                ulong known = position ?? tree.GetRightmostDistinguished() ?? throw InvalidRequest("The log does not have an entry yet that all users know.");
+                if (known >= _log.Size || !tree.IsDistinguished(known) || tree.IsExpired(known))
+                {
+                    throw InvalidRequest("The position must be a distinguished entry that has not expired.");
+                }
+
+                Credential credential = new(
+                    label, version, stored.Opening, stored.Value!, data.GetSteps(BinaryLadder.GetVersions(version), item => item != version), known, null, null, null);
+                if (stored.Position <= known)
+                {
+                    tree.VerifyGreatest(known, version);
+                    credential = credential with { Distinguished = tree.ToProof(null).PrefixProofs[0] };
+                }
+                else
+                {
+                    tree = CreateProver(known + 1, data);
+                    tree.SearchGreatest(version);
+                    credential = credential with { Head = GetTreeHead(), Search = tree.ToProof(null) };
+                }
+
+                return WireWriter.Write(writer => credential.Write(writer, Configuration));
+            });
+        }
+
+        /// <summary>Proves that the version of a credential is now in an entry of the log that all users know.</summary>
+        /// <param name="credential">A credential from <see cref="CreateCredential"/> that is not confirmed yet.</param>
+        /// <returns>The <c>CredentialUpdate</c> structure of the draft, or an error when there is no such entry yet, or when the credential does not need one.</returns>
+        public CryptoResult<byte[]> CreateCredentialUpdate(byte[] credential)
+        {
+            return Run(() =>
+            {
+                WireReader reader = new(Operation.Required(credential));
+                Credential content = Credential.Read(reader, Configuration);
+                reader.End();
+                LabelData data = GetLabel(content.Label);
+                ulong size = content.Head?.Size ?? throw InvalidRequest("The credential is confirmed already.");
+                if (size is 0 || size > _log.Size || content.Position >= size - 1 || content.Version >= data.Versions.Count || data.GetGreatestVersion(size - 1) != content.Version)
+                {
+                    throw InvalidRequest("The credential does not belong to this log.");
+                }
+
+                CombinedTreeProver search = CreateProver(content.Position + 1, data, size);
+                ulong terminal = search.SearchGreatest(content.Version);
+                CombinedTreeProver tree = CreateProver((ulong?)null, data);
+                if (tree.IsDistinguished(terminal))
+                {
+                    throw InvalidRequest("The credential needs no confirmation, because all users know its entry.");
+                }
+
+                ulong next = ImplicitSearchTree.GetAncestors(terminal, _log.Size).Where(entry => entry > terminal && tree.IsDistinguished(entry)).Cast<ulong?>().Min()
+                    ?? throw InvalidRequest("The log does not have an entry yet that can confirm the credential.");
+                tree = CreateProver(size, data, next + 1);
+                if (Configuration.Mode == TransparencyDeploymentMode.ContactMonitoring)
+                {
+                    tree.Monitor(new Dictionary<ulong, uint> { [terminal] = content.Version }, isOwner: false, start: null);
+                }
+
+                return WireWriter.Write(tree.ToProof(null).Write);
+            });
+        }
+
         /// <summary>Returns what a <see cref="TransparencyAuditor"/> needs to check an entry. This contains neither labels nor values.</summary>
         /// <param name="position">The number of the entry, which is less than <see cref="Size"/>.</param>
         /// <returns>The <c>AuditorUpdate</c> structure of the draft.</returns>
@@ -324,7 +402,7 @@ namespace Lucinda.KeyTransparency
 
         private SearchResponse AnswerSearch(TransparencyRequest request)
         {
-            LabelData label = GetLabel(request);
+            LabelData label = GetLabel(request.Label);
             uint version = request.Version ?? label.GreatestVersion!.Value;
             StoredVersion? stored = version < label.Versions.Count ? label.Versions[(int)version] : null;
             if (stored?.Value == null)
@@ -346,7 +424,7 @@ namespace Lucinda.KeyTransparency
 
         private ProofResponse AnswerMonitor(TransparencyRequest request)
         {
-            CombinedTreeProver tree = CreateProver(request, GetLabel(request));
+            CombinedTreeProver tree = CreateProver(request, GetLabel(request.Label));
             tree.Monitor(ReadMap(request), isOwner: false, start: null);
             return CreateResponse(request, tree);
         }
@@ -452,7 +530,13 @@ namespace Lucinda.KeyTransparency
 
         private CombinedTreeProver CreateProver(TransparencyRequest request, LabelData? label)
         {
-            CombinedTreeProver tree = new(Configuration, _log, request.Last, version => label!.GetKey(version), (entry, version) => label!.GetGreatestVersion(entry) >= version);
+            return CreateProver(request.Last, label);
+        }
+
+        private CombinedTreeProver CreateProver(ulong? previousSize, LabelData? label, ulong? size = null)
+        {
+            CombinedTreeProver tree = new(
+                Configuration, _log, previousSize, version => label!.GetKey(version), (entry, version) => label!.GetGreatestVersion(entry) >= version, size);
             tree.UpdateView();
             return tree;
         }
@@ -470,20 +554,25 @@ namespace Lucinda.KeyTransparency
                 return new FullTreeHead(null, null);
             }
 
+            return new FullTreeHead(
+                GetTreeHead(),
+                Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing ? _auditorHead ?? throw InvalidRequest("The auditor has not signed the log yet.") : null);
+        }
+
+        private TreeHead GetTreeHead()
+        {
             if (_head?.Size != _log.Size)
             {
                 byte[] root = LogTree.ComputeRoot(_log.Size, _log.Tree.GetFullSubtreeValues(_log.Size));
                 _head = new TreeHead(_log.Size, Configuration.Algorithms.Signature.Sign(_signaturePrivateKey, TreeHead.GetSignedData(Configuration, _log.Size, root)));
             }
 
-            return new FullTreeHead(
-                _head,
-                Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing ? _auditorHead ?? throw InvalidRequest("The auditor has not signed the log yet.") : null);
+            return _head;
         }
 
-        private LabelData GetLabel(TransparencyRequest request)
+        private LabelData GetLabel(string label)
         {
-            return _labels.TryGetValue(request.Label, out LabelData? label) && label.Versions.Count > 0 ? label : throw InvalidRequest("The label does not exist.");
+            return _labels.TryGetValue(label, out LabelData? data) && data.Versions.Count > 0 ? data : throw InvalidRequest("The label does not exist.");
         }
 
         internal LabelData GetOrCreateLabel(string label)

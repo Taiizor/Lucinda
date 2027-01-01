@@ -10,6 +10,7 @@
   <Folder Name="/samples/">
     <Project Path="samples/Lucinda.Samples.Browser/Lucinda.Samples.Browser.csproj" />
     <Project Path="samples/Lucinda.Samples.FilesAndBackup/Lucinda.Samples.FilesAndBackup.csproj" />
+    <Project Path="samples/Lucinda.Samples.KeyTransparency/Lucinda.Samples.KeyTransparency.csproj" />
     <Project Path="samples/Lucinda.Samples.MultiDevice/Lucinda.Samples.MultiDevice.csproj" />
     <Project Path="samples/Lucinda.Samples.SealedSender/Lucinda.Samples.SealedSender.csproj" />
     <Project Path="samples/Lucinda.Samples.SecureMessaging/Lucinda.Samples.SecureMessaging.csproj" />

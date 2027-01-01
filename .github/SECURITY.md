@@ -27,6 +27,29 @@ Security updates are provided for all supported target frameworks:
 | .NET Framework | 4.8.1 | :white_check_mark: Supported |
 | .NET Framework | 4.8 | :white_check_mark: Supported |
 
+## Threat Model
+
+This is what Lucinda protects against, when an application uses `SecureMessaging` or `AccountMessaging` with a hybrid cipher suite. [The protocol document](../docs/PROTOCOL.md) explains why, and [the proofs](../proofs) say
+which parts are proven formally. A report about anything in the second column is a vulnerability.
+
+| Who | Must not be able to | Can |
+|-----|---------------------|-----|
+| Somebody on the network | Read or change messages, or see in them who sent them | See addresses, times and approximate sizes, and block messages |
+| The server that delivers messages | The same. It also cannot add a device to an account, or replace the keys of a device | See the recipient. Hold messages back. Give a **wrong account at the first contact**, unless users compare safety numbers or use `Lucinda.KeyTransparency`. Hide for some time that a device was removed |
+| A contact, or a member of a group | Read other conversations, write in the name of others, or read a group after the key was replaced | Keep and forward what they have received. Prove to nobody else who has written a message in a conversation between two |
+| Somebody who has copied a device once | Read messages whose keys were deleted before, and follow a conversation after both sides have written again | Read what the device had stored, and write in its name until the contacts notice or the device is removed |
+| Somebody who has recorded everything and gets a quantum computer later | Read conversations, groups, files and backups | Read data of `ClassicalP384`, and of the classical building blocks |
+| Somebody with a quantum computer during the first message | Read it, or pretend to be the recipient | Pretend to be the sender, as in PQXDH |
+| Somebody who has an encrypted backup | Open it without the recovery key | Guess a weak password |
+
+Lucinda cannot protect against:
+
+- malware on a device, or somebody who uses the unlocked application;
+- an application that ignores errors, logs keys, or restores an old copy of the session storage;
+- a web server that delivers changed code to a browser;
+- somebody who measures the running time of BouncyCastle or of .NET code very precisely, where the operating system does not do the work;
+- a flood of messages or sessions. The server has to limit them.
+
 ## Reporting a Vulnerability
 
 We take security vulnerabilities in Lucinda seriously. If you discover a security issue, please report it responsibly.
@@ -65,9 +88,13 @@ When reporting a vulnerability, please include:
 
 ## Affected Component
 - [ ] Conversations (SecureMessaging)
+- [ ] Accounts, devices and backups (AccountMessaging)
 - [ ] Groups (GroupSession)
 - [ ] Encryption without sessions (EndToEndEncryption)
+- [ ] Files and streams (StreamEncryption)
 - [ ] Lucinda.BouncyCastle
+- [ ] Lucinda.KeyTransparency
+- [ ] Lucinda.Storage.Sqlite or Lucinda.Storage.Browser
 - [ ] Symmetric Encryption (AES-GCM/AES-CBC)
 - [ ] Asymmetric Encryption (RSA)
 - [ ] Hybrid Encryption (RSA+AES)
@@ -159,6 +186,7 @@ Lucinda follows these specifications. [The protocol document](../docs/PROTOCOL.m
 - **NIST SP 800-132**: PBKDF2
 - **RFC 5869**: HKDF
 - **RFC 7748** and **RFC 8032**: X25519 and Ed25519
+- **RFC 9381** and **draft-ietf-keytrans-protocol-06**: verifiable random functions and key transparency, in `Lucinda.KeyTransparency`
 
 Following a standard is not the same as a certification. Lucinda is not a FIPS 140 validated module, and it has not been audited independently.
 

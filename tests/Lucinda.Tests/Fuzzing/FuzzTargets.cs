@@ -22,7 +22,7 @@ namespace Lucinda.Tests.Fuzzing
     /// Everything that reads data from strangers, from a server or from a storage. The keys and states come from the files in Formats, so that the same input always
     /// does the same.
     /// </summary>
-    internal static class FuzzTargets
+    internal static partial class FuzzTargets
     {
         private static readonly FormatFile File = FormatFile.Load(CipherSuite.P384MLKem1024);
         private static readonly ICryptoProvider Provider = TestSetup.DefaultProvider;
@@ -39,6 +39,7 @@ namespace Lucinda.Tests.Fuzzing
                 .. Keys(),
                 .. Structures(),
                 .. Providers(),
+                .. Transparency(),
             ];
         }
 

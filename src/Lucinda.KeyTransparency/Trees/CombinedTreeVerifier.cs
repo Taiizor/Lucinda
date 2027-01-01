@@ -10,8 +10,9 @@ namespace Lucinda.KeyTransparency.Trees
 {
     /// <summary>What a user knows about a version of a label.</summary>
     /// <param name="Key">The output of the verifiable random function, which is the key in the prefix tree.</param>
-    /// <param name="Commitment">The commitment to the value, if the version is known to exist.</param>
-    internal sealed record VersionData(byte[] Key, byte[]? Commitment);
+    /// <param name="Commitment">The commitment to the value, if the log says that the version exists.</param>
+    /// <param name="IsProven">Whether the log has proven that it contains the commitment. An answer can also have commitments that its proof does not need.</param>
+    internal sealed record VersionData(byte[] Key, byte[]? Commitment, bool IsProven = false);
 
     /// <summary>Runs the algorithms with a proof. Nothing is proven before <see cref="Finish"/> has returned, and the signature of its root was verified.</summary>
     internal sealed class CombinedTreeVerifier : CombinedTree
@@ -20,6 +21,7 @@ namespace Lucinda.KeyTransparency.Trees
         private readonly CombinedTreeProof _proof;
         private readonly IReadOnlyDictionary<uint, VersionData> _versions;
         private readonly SortedDictionary<ulong, Entry> _entries = [];
+        private readonly HashSet<uint> _provenVersions = [];
         private int _usedTimestamps;
         private int _usedProofs;
 
@@ -67,7 +69,7 @@ namespace Lucinda.KeyTransparency.Trees
                 auditorSize,
                 _ => usedElements < _proof.Inclusion.Length ? _proof.Inclusion[usedElements++] : throw Incomplete());
             return _usedTimestamps == _proof.Timestamps.Length && HasNoMoreProofs && usedRoots == _proof.PrefixRoots.Length && usedElements == _proof.Inclusion.Length
-                ? new VerifiedTree(tree, _entries.ToDictionary(item => item.Key, item => item.Value.ToLogEntry()))
+                ? new VerifiedTree(tree, _entries.ToDictionary(item => item.Key, item => item.Value.ToLogEntry()), _provenVersions)
                 : throw TransparencyException.Invalid("The proof contains more than it should.");
         }
 
@@ -136,6 +138,11 @@ namespace Lucinda.KeyTransparency.Trees
                 }
 
                 bool isIncluded = proof.Results[_keys.Count].Type == PrefixSearchResultType.Inclusion;
+                if (isIncluded)
+                {
+                    tree._provenVersions.Add(version);
+                }
+
                 _keys.Add(data.Key);
                 _commitments.Add(data.Commitment);
                 return isIncluded;
@@ -156,8 +163,11 @@ namespace Lucinda.KeyTransparency.Trees
     }
 
     /// <summary>The log tree after a proof was evaluated.</summary>
-    internal sealed class VerifiedTree(LogTreeProof proof, IReadOnlyDictionary<ulong, LogEntry> entries)
+    internal sealed class VerifiedTree(LogTreeProof proof, IReadOnlyDictionary<ulong, LogEntry> entries, IReadOnlyCollection<uint> provenVersions)
     {
+        /// <summary>Gets the versions of the label whose commitments the log contains.</summary>
+        public IReadOnlyCollection<uint> ProvenVersions { get; } = provenVersions;
+
         /// <summary>Gets the entries whose content is known.</summary>
         public IReadOnlyDictionary<ulong, LogEntry> Entries { get; } = entries;
 

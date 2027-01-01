@@ -15,6 +15,7 @@ output="$(cd "$output" && pwd)"
 dotnet publish "$project" -c Release -o "$output/program" -v quiet
 sharpfuzz "$output/program/Lucinda.dll"
 sharpfuzz "$output/program/Lucinda.BouncyCastle.dll"
+sharpfuzz "$output/program/Lucinda.KeyTransparency.dll"
 targets="$(dotnet "$output/program/Lucinda.Tests.Fuzz.dll" seeds "$output/seeds")"
 [ $# -eq 0 ] || targets="$*"
 

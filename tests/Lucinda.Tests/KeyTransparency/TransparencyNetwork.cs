@@ -46,6 +46,9 @@ namespace Lucinda.Tests.KeyTransparency
             RestartLog();
         }
 
+        /// <summary>Gets the newest signature of the auditor.</summary>
+        public byte[]? AuditorHead => _auditorHead;
+
         /// <summary>Gets the private key of the auditor or of the service operator.</summary>
         public byte[] ThirdPartyKey { get; }
 

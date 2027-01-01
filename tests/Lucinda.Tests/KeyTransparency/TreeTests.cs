@@ -28,6 +28,8 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.Equal([7, 3, 5], ImplicitSearchTree.GetAncestors(4, 14));
             Assert.Equal([0], ImplicitSearchTree.GetFrontier(1));
             Assert.Equal(62, ImplicitSearchTree.GetFrontier(ImplicitSearchTree.MaximumSize - 1).Count);
+            Assert.Throws<TransparencyException>(() => ImplicitSearchTree.GetAncestors(14, 14));
+            Assert.Throws<TransparencyException>(() => ImplicitSearchTree.GetFrontier(0));
         }
 
         [Fact]

@@ -85,7 +85,9 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyNetwork network = new(new TransparencyLogOptions { ReasonableMonitoringWindow = TimeSpan.Zero });
             TransparencyClient alice = network.CreateClient();
             network.Own(alice, "alice");
-            network.Update(alice, "alice", "key 1");
+
+            // All entries are distinguished, so that monitoring and not the update proves the version.
+            Assert.False(network.Update(alice, "alice", "key 1").IsProven);
             Assert.True(network.MonitorOwned(alice, "alice"));
             Value(network.Log.Publish([new("alice", Bytes("wrong key"))]));
             Assert.False(network.MonitorOwned(alice, "alice"));
@@ -102,7 +104,7 @@ namespace Lucinda.Tests.KeyTransparency
             Value(network.Log.Refresh());
             TransparencyClient alice = network.CreateClient();
             network.Own(alice, "alice");
-            network.Update(alice, "alice", "key 1");
+            Assert.True(network.Update(alice, "alice", "key 1").IsProven);
             Assert.Equal([(2ul, 0u)], GetEntries());
             Assert.True(network.MonitorOwned(alice, "alice"));
             Assert.Equal([(2ul, 0u)], GetEntries());

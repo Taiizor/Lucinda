@@ -104,6 +104,10 @@ static void Compare(SecureMessaging alice, string numberThatBobReadsAloud)
 When a known peer shows up with another identity, calls fail with `CryptoErrorCode.IdentityChanged` until the application calls
 `AcceptNewIdentity`.
 
+Few people compare numbers. With key transparency the applications do it: the keys of all users are in a public log, Bob gets a proof that he sees the same key as
+everybody else, and Alice notices when somebody publishes a key in her name. The package `Lucinda.KeyTransparency` implements the draft of the IETF for it.
+It is a preview, and somebody has to run the log: its [README](https://github.com/Taiizor/Lucinda/blob/develop/src/Lucinda.KeyTransparency/README.md) says what it needs, and what it cannot do.
+
 ### Hiding the sender
 
 No message shows who sent it, so a server can deliver it without knowing. The recipient finds the sender by trying the keys of the sessions. For the first
