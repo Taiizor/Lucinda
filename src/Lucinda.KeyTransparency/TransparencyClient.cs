@@ -1,0 +1,682 @@
+// <copyright file="TransparencyClient.cs" company="Lucinda">
+// Copyright (c) Lucinda. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+
+using Lucinda.Abstractions;
+using Lucinda.KeyTransparency.Cryptography;
+using Lucinda.KeyTransparency.Internal;
+using Lucinda.KeyTransparency.Protocol;
+using Lucinda.KeyTransparency.Trees;
+
+namespace Lucinda.KeyTransparency
+{
+    /// <summary>
+    /// Verifies the answers of a log. An error means that the answer must not be used. <see cref="CryptoErrorCode.InvalidFormat"/> means that it is not an answer of a log at all, and
+    /// <see cref="CryptoErrorCode.AuthenticationFailed"/> that it proves something else than it claims: the log, or somebody between, could be dishonest.
+    /// </summary>
+    /// <remarks>
+    /// The protection depends on what the client remembers. Store <see cref="Export"/> after every answer, and restore it with <see cref="Import"/>: a client that starts anew accepts
+    /// every log that has the right signature. All members are thread-safe.
+    /// </remarks>
+    public sealed class TransparencyClient
+    {
+        /// <summary>The number of distinguished entries that count as recent, section 10.1. This is the maximum that the draft recommends.</summary>
+        internal const int RecentEntries = 10;
+
+        private const byte StateVersion = 1;
+        private static readonly IReadOnlyDictionary<uint, VersionData> NoVersions = new Dictionary<uint, VersionData>();
+
+        private readonly object _lock = new();
+        private readonly Func<DateTimeOffset> _clock;
+        private readonly SortedDictionary<string, LabelState> _contacts = new(StringComparer.Ordinal);
+        private readonly SortedDictionary<string, OwnerState> _owned = new(StringComparer.Ordinal);
+        private RetainedTree? _tree;
+        private TreeHead? _head;
+        private AuditorTreeHead? _auditorHead;
+        private List<RetainedTree> _distinguished = [];
+
+        /// <summary>Initializes a new instance of the <see cref="TransparencyClient"/> class that has never seen the log.</summary>
+        /// <param name="configuration">The configuration of the log.</param>
+        /// <param name="clock">Returns the current time, or <c>null</c> for the clock of the computer.</param>
+        public TransparencyClient(TransparencyConfiguration configuration, Func<DateTimeOffset>? clock = null)
+        {
+            ArgumentNullException.ThrowIfNull(configuration);
+            Configuration = configuration;
+            _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        }
+
+        /// <summary>Gets the configuration of the log.</summary>
+        public TransparencyConfiguration Configuration { get; }
+
+        /// <summary>Gets the labels that the application has to monitor with <see cref="CreateMonitorRequest"/>, about as often as <see cref="TransparencyConfiguration.ReasonableMonitoringWindow"/> says.</summary>
+        public IReadOnlyList<string> MonitoredLabels => Locked<IReadOnlyList<string>>(() => [.. _contacts.Keys]);
+
+        /// <summary>Gets the labels that the user owns. The application has to monitor them with <see cref="CreateOwnerMonitorRequest"/>.</summary>
+        public IReadOnlyList<string> OwnedLabels => Locked<IReadOnlyList<string>>(() => [.. _owned.Keys]);
+
+        /// <summary>Gets the positions of the recent distinguished entries from <see cref="ProcessDistinguishedResponse"/>, from the oldest to the newest.</summary>
+        public IReadOnlyList<ulong> DistinguishedPositions => Locked<IReadOnlyList<ulong>>(() => [.. _distinguished.Select(tree => tree.Size - 1)]);
+
+        /// <summary>Restores a client.</summary>
+        /// <param name="configuration">The configuration of the log.</param>
+        /// <param name="state">The data from <see cref="Export"/>.</param>
+        /// <param name="clock">Returns the current time, or <c>null</c> for the clock of the computer.</param>
+        public static CryptoResult<TransparencyClient> Import(TransparencyConfiguration configuration, byte[] state, Func<DateTimeOffset>? clock = null)
+        {
+            return Operation.Run(() =>
+            {
+                TransparencyClient client = new(Operation.Required(configuration), clock);
+                WireReader reader = new(Operation.Required(state));
+                client.Read(reader);
+                reader.End();
+                return client;
+            });
+        }
+
+        /// <summary>
+        /// Returns everything that the client remembers. It contains no keys, but reveals whom the user has searched, and a change could hide an attack. Store it encrypted.
+        /// </summary>
+        public byte[] Export()
+        {
+            return Locked(() =>
+            {
+                WireWriter writer = new WireWriter().Byte(StateVersion).Raw(SuiteAlgorithms.Hash(Configuration.Encoded));
+                writer.Byte(_tree == null ? (byte)0 : (byte)1);
+                _tree?.Write(writer);
+                _head?.Write(writer);
+                writer.Byte(_auditorHead == null ? (byte)0 : (byte)1);
+                _auditorHead?.Write(writer);
+                return writer
+                    .Vector(_distinguished, 1, (item, tree) => tree.Write(item))
+                    .Vector(_contacts, 4, (item, contact) => contact.Value.Write(item.Opaque(LabelValue.Encode(contact.Key), 1)))
+                    .Vector(_owned, 4, (item, owned) => owned.Value.Write(item.Opaque(LabelValue.Encode(owned.Key), 1)))
+                    .ToArray();
+            });
+        }
+
+        /// <summary>Creates a request for the value of a label.</summary>
+        /// <param name="label">The label, for example a user name.</param>
+        /// <param name="version">The version, or <c>null</c> for the newest one.</param>
+        public CryptoResult<TransparencyRequest> CreateSearchRequest(string label, uint? version = null)
+        {
+            return Run(() => new TransparencyRequest(TransparencyRequestType.Search, _tree?.Size, TransparencyRequest.CheckLabel(label)) { Version = version });
+        }
+
+        /// <summary>Verifies the answer to a search.</summary>
+        /// <param name="request">The request from <see cref="CreateSearchRequest"/>.</param>
+        /// <param name="response">The answer of the log.</param>
+        public CryptoResult<TransparencySearchResult> ProcessSearchResponse(TransparencyRequest request, byte[] response)
+        {
+            return Run(() =>
+            {
+                SearchResponse answer = Read(request, TransparencyRequestType.Search, response, reader => SearchResponse.Read(reader, Configuration, request.Version == null));
+                string label = request.Label;
+                uint version = answer.Version ?? request.Version!.Value;
+                answer.Value.Verify(Configuration, label, version);
+
+                List<uint> ladder = BinaryLadder.GetVersions(version);
+                if (answer.BinaryLadder.Length != ladder.Count)
+                {
+                    throw TransparencyException.Invalid("The answer does not have the expected versions.");
+                }
+
+                Dictionary<uint, VersionData> versions = [];
+                foreach ((uint item, BinaryLadderStep step) in ladder.Zip(answer.BinaryLadder))
+                {
+                    if (item == version && step.Commitment != null)
+                    {
+                        throw TransparencyException.Invalid("The answer has an unexpected commitment.");
+                    }
+
+                    versions.Add(item, GetVersionData(label, item, step, item == version ? answer.Value.Commit(Configuration, answer.Opening, label, version) : null));
+                }
+
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, versions);
+                ulong terminal = request.Version == null ? tree.SearchGreatest(version) : tree.SearchFixed(version);
+                ulong? distinguished = tree.GetRightmostDistinguished();
+                VerifiedTree verified = Finish(tree, answer.Head);
+
+                // The owner of the label checks distinguished entries. Until there is one after the entry, the user has to make sure that the version does not disappear.
+                bool requiresMonitoring = Configuration.Mode == TransparencyDeploymentMode.ContactMonitoring && (distinguished == null || terminal > distinguished);
+                _contacts.TryGetValue(label, out LabelState? contact);
+                LabelState state = contact?.Clone() ?? new LabelState();
+                foreach ((uint item, VersionData data) in versions)
+                {
+                    state.Learn(item, data);
+                }
+
+                if (requiresMonitoring && !state.Map.ContainsValue(version))
+                {
+                    state.Watch(terminal, version, tree.Size);
+                }
+
+                Commit(tree, verified, answer.Head);
+                SetContact(label, state);
+                return new TransparencySearchResult(label, version, answer.Value.Value, requiresMonitoring);
+            });
+        }
+
+        /// <summary>Creates a request that checks whether the log still contains what a search has found.</summary>
+        /// <param name="label">One of the <see cref="MonitoredLabels"/>.</param>
+        public CryptoResult<TransparencyRequest> CreateMonitorRequest(string label)
+        {
+            return Run(() => new TransparencyRequest(TransparencyRequestType.Monitor, _tree?.Size, TransparencyRequest.CheckLabel(label))
+            {
+                Entries = ToEntries(GetContact(label)),
+            });
+        }
+
+        /// <summary>Verifies the answer to a request that monitors a label.</summary>
+        /// <param name="request">The request from <see cref="CreateMonitorRequest"/>.</param>
+        /// <param name="response">The answer of the log.</param>
+        /// <returns>Whether the label has to be monitored further.</returns>
+        public CryptoResult<bool> ProcessMonitorResponse(TransparencyRequest request, byte[] response)
+        {
+            return Run(() =>
+            {
+                ProofResponse answer = Read(request, TransparencyRequestType.Monitor, response, reader => ProofResponse.Read(reader, Configuration));
+                LabelState state = GetContact(request.Label).Clone();
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
+                List<MonitoredVersion> monitored = tree.Monitor(state.Map, isOwner: false, start: null);
+                VerifiedTree verified = Finish(tree, answer.Head);
+
+                state.Map.Clear();
+                foreach (MonitoredVersion item in monitored)
+                {
+                    state.Map.Add(item.Position, item.Version);
+                }
+
+                Commit(tree, verified, answer.Head);
+                SetContact(request.Label, state);
+                return state.Map.Count > 0;
+            });
+        }
+
+        /// <summary>Creates a request with which a user becomes the owner of a label.</summary>
+        /// <param name="label">The label.</param>
+        /// <param name="start">
+        /// One of the <see cref="DistinguishedPositions"/>. The user does not learn what has happened to the label before. Use <c>null</c> for a new label: the user is then the owner since
+        /// the beginning of the log.
+        /// </param>
+        public CryptoResult<TransparencyRequest> CreateOwnerInitRequest(string label, ulong? start = null)
+        {
+            return Run(() => _owned.ContainsKey(TransparencyRequest.CheckLabel(label))
+                ? throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The user owns this label already.")
+                : new TransparencyRequest(TransparencyRequestType.OwnerInit, _tree?.Size, label) { Start = start });
+        }
+
+        /// <summary>Verifies the answer to a request of a new owner.</summary>
+        /// <param name="request">The request from <see cref="CreateOwnerInitRequest"/>.</param>
+        /// <param name="response">The answer of the log.</param>
+        /// <returns>The newest version that the label had at the start, or -1 when it had none. <see cref="CreateUpdateRequest"/> tells which versions exist since then.</returns>
+        public CryptoResult<long> ProcessOwnerInitResponse(TransparencyRequest request, byte[] response)
+        {
+            return Run(() =>
+            {
+                OwnerInitResponse answer = Read(request, TransparencyRequestType.OwnerInit, response, reader => OwnerInitResponse.Read(reader, Configuration));
+                uint[] greatest = answer.GreatestVersions;
+                if (greatest.Zip(greatest.Skip(1)).Any(pair => pair.First < pair.Second))
+                {
+                    throw TransparencyException.Invalid("An earlier entry of the log has a newer version.");
+                }
+
+                uint[] ladder = [.. greatest.Distinct().SelectMany(BinaryLadder.GetVersions).Append(0u).Distinct().OrderBy(item => item)];
+                if (answer.BinaryLadder.Length != ladder.Length)
+                {
+                    throw TransparencyException.Invalid("The answer does not have the expected versions.");
+                }
+
+                OwnerState state = new() { Verified = request.Start };
+                foreach ((uint version, BinaryLadderStep step) in ladder.Zip(answer.BinaryLadder))
+                {
+                    state.Learn(version, GetVersionData(request.Label, version, step));
+                }
+
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
+                List<ulong> entries = request.Start is ulong start ? tree.GetOwnerEntries(start) : [];
+                if (greatest.Length > entries.Count)
+                {
+                    throw TransparencyException.Invalid("The answer has versions for entries that it does not prove.");
+                }
+
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    tree.VerifyGreatest(entries[i], i < greatest.Length ? greatest[i] : null);
+                }
+
+                VerifiedTree verified = Finish(tree, answer.Head);
+                if (greatest.Length > 0)
+                {
+                    state.History.Add((request.Start!.Value, greatest[0]));
+                }
+
+                Commit(tree, verified, answer.Head);
+                state.Prune();
+                _owned[request.Label] = state;
+                return greatest.Length > 0 ? greatest[0] : -1L;
+            });
+        }
+
+        /// <summary>
+        /// Creates a request that changes the value of an own label, or that asks for changes of others.
+        /// </summary>
+        /// <param name="label">The label.</param>
+        /// <param name="values">The new values, usually one. Without any, the log tells the versions that the client does not know, and refuses the request when there are none.</param>
+        public CryptoResult<TransparencyRequest> CreateUpdateRequest(string label, params byte[][] values)
+        {
+            return Run(() => Operation.Required(values).Length > byte.MaxValue || Array.Exists(values, value => value == null)
+                ? throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The values are invalid.")
+                : new TransparencyRequest(TransparencyRequestType.Update, _tree?.Size, TransparencyRequest.CheckLabel(label))
+                {
+                    GreatestVersion = GetOwned(label).GreatestVersion,
+                    Values = values,
+                });
+        }
+
+        /// <summary>Verifies that the log has stored new versions of an own label.</summary>
+        /// <param name="request">The request from <see cref="CreateUpdateRequest"/>.</param>
+        /// <param name="response">The answer of the log.</param>
+        public CryptoResult<TransparencyUpdateResult> ProcessUpdateResponse(TransparencyRequest request, byte[] response)
+        {
+            return Run(() =>
+            {
+                UpdateResponse answer = Read(request, TransparencyRequestType.Update, response, reader => UpdateResponse.Read(reader, Configuration));
+                string label = request.Label;
+                OwnerState state = GetOwned(label).Clone();
+                uint? previous = state.GreatestVersion;
+                if (previous != request.GreatestVersion)
+                {
+                    throw OutdatedRequest();
+                }
+
+                if (answer.Position <= state.Verified || (state.History.Count > 0 && answer.Position <= state.History[^1].Position))
+                {
+                    throw TransparencyException.Invalid("The log claims that a new version is older than the versions that the owner has checked.");
+                }
+
+                bool isOwnUpdate = answer.Values.Length == 0;
+                byte[][] values = isOwnUpdate ? request.Values : answer.Values;
+                ulong first = previous + 1UL ?? 0;
+                ulong count = (ulong)answer.SkippedVersions + (ulong)values.Length;
+                if (values.Length == 0 || answer.Info.Length != values.Length || count > byte.MaxValue || first + count - 1 > uint.MaxValue)
+                {
+                    throw TransparencyException.Invalid("The answer does not have the expected versions.");
+                }
+
+                uint greatest = (uint)(first + count - 1);
+                List<TransparencyVersion> versions = [];
+                Dictionary<uint, byte[]> commitments = [];
+                for (uint i = 0; i < count; i++)
+                {
+                    uint version = (uint)first + i;
+                    if (i < answer.SkippedVersions)
+                    {
+                        commitments.Add(version, new byte[SuiteAlgorithms.HashSize]);
+                        continue;
+                    }
+
+                    (byte[] opening, byte[] signature) = answer.Info[i - answer.SkippedVersions];
+                    LabelValue value = new(values[i - answer.SkippedVersions], signature);
+                    value.Verify(Configuration, label, version);
+                    commitments.Add(version, value.Commit(Configuration, opening, label, version));
+                    versions.Add(new TransparencyVersion(version, value.Value));
+                }
+
+                uint[] ladder = GetUpdateLadder(previous, (uint)first, greatest);
+                if (answer.BinaryLadder.Length != ladder.Length)
+                {
+                    throw TransparencyException.Invalid("The answer does not have the expected versions.");
+                }
+
+                foreach ((uint version, BinaryLadderStep step) in ladder.Zip(answer.BinaryLadder))
+                {
+                    if (step.Commitment != null && (previous == null || version > previous))
+                    {
+                        throw TransparencyException.Invalid("The answer has an unexpected commitment.");
+                    }
+
+                    state.Learn(version, GetVersionData(label, version, step));
+                }
+
+                // The keys of some new versions are known since the previous version, because its proofs show that they did not exist.
+                foreach ((uint version, byte[] commitment) in commitments.Where(item => state.Versions.ContainsKey(item.Key)))
+                {
+                    state.Learn(version, state.Versions[version] with { Commitment = commitment });
+                }
+
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
+                if (answer.Position >= tree.Size)
+                {
+                    throw TransparencyException.Invalid("The position does not exist.");
+                }
+
+                tree.VerifyUpdate(answer.Position, previous, previous == null ? null : state.History[^1].Position, (uint)count, state.GetGreatestVersion);
+                bool isDistinguished = tree.IsDistinguished(answer.Position);
+                VerifiedTree verified = Finish(tree, answer.Head);
+
+                state.History.Add((answer.Position, greatest));
+                if (!isDistinguished)
+                {
+                    state.Watch(answer.Position, greatest, tree.Size);
+                }
+
+                Commit(tree, verified, answer.Head);
+                state.Prune();
+                _owned[label] = state;
+                return new TransparencyUpdateResult(isOwnUpdate, versions);
+            });
+        }
+
+        /// <summary>Creates a request that checks whether the log contains an own label correctly.</summary>
+        /// <param name="label">One of the <see cref="OwnedLabels"/>.</param>
+        public CryptoResult<TransparencyRequest> CreateOwnerMonitorRequest(string label)
+        {
+            return Run(() =>
+            {
+                OwnerState state = GetOwned(TransparencyRequest.CheckLabel(label));
+                return new TransparencyRequest(TransparencyRequestType.OwnerMonitor, _tree?.Size, label)
+                {
+                    Entries = ToEntries(state),
+                    Start = state.Verified,
+                    GreatestVersion = state.GreatestVersion,
+                };
+            });
+        }
+
+        /// <summary>Verifies the answer to a request that monitors an own label.</summary>
+        /// <param name="request">The request from <see cref="CreateOwnerMonitorRequest"/>.</param>
+        /// <param name="response">The answer of the log.</param>
+        /// <returns>
+        /// Whether the whole log is checked. Otherwise call <see cref="CreateUpdateRequest"/> without values to learn about new versions, and then monitor the label again. When this makes no
+        /// progress, the log hides something.
+        /// </returns>
+        public CryptoResult<bool> ProcessOwnerMonitorResponse(TransparencyRequest request, byte[] response)
+        {
+            return Run(() =>
+            {
+                ProofResponse answer = Read(request, TransparencyRequestType.OwnerMonitor, response, reader => ProofResponse.Read(reader, Configuration));
+                OwnerState state = GetOwned(request.Label).Clone();
+                if (!ToEntries(state).SequenceEqual(request.Entries) || state.Verified != request.Start || state.GreatestVersion != request.GreatestVersion)
+                {
+                    throw OutdatedRequest();
+                }
+
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
+                List<MonitoredVersion> monitored = tree.Monitor(state.Map, isOwner: true, state.Verified);
+                ulong? verifiedEntry = state.Verified;
+                bool isComplete = tree.MonitorOwned(state.Verified, state.GetGreatestVersion, _ => tree.HasNoMoreProofs, entry => verifiedEntry = entry);
+                VerifiedTree verified = Finish(tree, answer.Head);
+
+                if (verifiedEntry is ulong position && verifiedEntry != state.Verified)
+                {
+                    state.Verify(position);
+                }
+
+                state.Map.Clear();
+                foreach (MonitoredVersion item in monitored.Where(item => item.Skipped == null || item.Skipped > state.Verified || state.Verified == null))
+                {
+                    state.Map.Add(item.Position, item.Version);
+                }
+
+                Commit(tree, verified, answer.Head);
+                state.Prune();
+                _owned[request.Label] = state;
+                return isComplete;
+            });
+        }
+
+        /// <summary>Forgets that the user owns a label, for example when the account was deleted.</summary>
+        /// <param name="label">The label.</param>
+        /// <returns>Whether the user has owned the label.</returns>
+        public bool RemoveOwnedLabel(string label)
+        {
+            return Locked(() => _owned.Remove(label));
+        }
+
+        /// <summary>Creates a request for the recent distinguished entries of the log, which are the same for all users.</summary>
+        public CryptoResult<TransparencyRequest> CreateDistinguishedRequest()
+        {
+            return Run(() => new TransparencyRequest(TransparencyRequestType.Distinguished, _tree?.Size) { Start = _distinguished.Count == 0 ? null : _distinguished[^1].Size - 1 });
+        }
+
+        /// <summary>Verifies the recent distinguished entries of the log.</summary>
+        /// <param name="request">The request from <see cref="CreateDistinguishedRequest"/>.</param>
+        /// <param name="response">The answer of the log.</param>
+        /// <returns>The number of new entries.</returns>
+        public CryptoResult<int> ProcessDistinguishedResponse(TransparencyRequest request, byte[] response)
+        {
+            return Run(() =>
+            {
+                ProofResponse answer = Read(request, TransparencyRequestType.Distinguished, response, reader => ProofResponse.Read(reader, Configuration));
+                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, NoVersions);
+                List<ulong> entries = tree.GetRecentDistinguished(request.Start, RecentEntries);
+                VerifiedTree verified = Finish(tree, answer.Head);
+                entries.Reverse();
+                List<RetainedTree> distinguished = [.. _distinguished.Where(item => item.Size - 1 <= request.Start), .. entries.Select(entry => verified.Retain(entry + 1))];
+                Commit(tree, verified, answer.Head);
+                _distinguished = [.. distinguished.Skip(distinguished.Count - RecentEntries)];
+                return entries.Count;
+            });
+        }
+
+        /// <summary>
+        /// Returns the roots of the log at the recent distinguished entries, which are the same for all users. When two users compare them in a way that the log cannot influence, they notice
+        /// whether it shows them different histories.
+        /// </summary>
+        /// <returns>The <c>DistinguishedHead</c> structure of the draft. It contains nothing about the user.</returns>
+        public byte[] ExportDistinguishedHead()
+        {
+            return Locked(() => new WireWriter().Vector(_distinguished, 1, (item, tree) => item.Raw(tree.Root)).ToArray());
+        }
+
+        /// <summary>Compares the history of the log with what another user has seen, section 10.2.</summary>
+        /// <param name="other">The data from <see cref="ExportDistinguishedHead"/> of the other user.</param>
+        /// <returns>
+        /// The number of entries that both know. An error with <see cref="CryptoErrorCode.AuthenticationFailed"/> means that they have none in common: either one of the two has not called
+        /// <see cref="CreateDistinguishedRequest"/> for a long time, or the log shows them different histories.
+        /// </returns>
+        public CryptoResult<int> CompareDistinguishedHead(byte[] other)
+        {
+            return Run(() =>
+            {
+                WireReader reader = new(Operation.Required(other));
+                byte[][] theirs = reader.Vector(1, SuiteAlgorithms.HashSize, item => item.Raw(SuiteAlgorithms.HashSize));
+                reader.End();
+                byte[][] own = [.. _distinguished.Select(tree => tree.Root)];
+                for (int shift = 1 - own.Length; shift < theirs.Length; shift++)
+                {
+                    int start = Math.Max(0, -shift);
+                    int count = Math.Min(own.Length, theirs.Length - shift) - start;
+                    if (count > 0 && Enumerable.Range(start, count).All(index => own[index].AsSpan().SequenceEqual(theirs[index + shift])))
+                    {
+                        return count;
+                    }
+                }
+
+                throw TransparencyException.Invalid("The two users do not know a common history of the log.");
+            });
+        }
+
+        /// <summary>Returns the versions whose keys the log tells the owner together with new versions, section 9.1.</summary>
+        internal static uint[] GetUpdateLadder(uint? previous, uint first, uint greatest)
+        {
+            HashSet<uint> known = previous is uint version ? [.. BinaryLadder.GetVersions(version)] : [0];
+            IEnumerable<uint> versions = BinaryLadder.GetVersions(greatest);
+            if (greatest > first)
+            {
+                versions = versions.Concat(Enumerable.Range(0, (int)(greatest - first + 1)).Select(item => first + (uint)item));
+            }
+
+            return [.. versions.Distinct().Where(item => !known.Contains(item)).OrderBy(item => item)];
+        }
+
+        private static TransparencyException OutdatedRequest()
+        {
+            return new TransparencyException(CryptoErrorCode.InvalidArgument, "The client has processed another answer since it has created the request. Create a new request.");
+        }
+
+        private static (ulong Position, uint Version)[] ToEntries(LabelState state)
+        {
+            return [.. state.Map.Select(item => (item.Key, item.Value))];
+        }
+
+        private T Locked<T>(Func<T> action)
+        {
+            lock (_lock)
+            {
+                return action();
+            }
+        }
+
+        private CryptoResult<T> Run<T>(Func<T> action)
+        {
+            return Locked(() => Operation.Run(action));
+        }
+
+        private LabelState GetContact(string label)
+        {
+            return _contacts.TryGetValue(label, out LabelState? state) ? state : throw new TransparencyException(CryptoErrorCode.InvalidArgument, "This label does not need to be monitored.");
+        }
+
+        private OwnerState GetOwned(string label)
+        {
+            return _owned.TryGetValue(label, out OwnerState? state) ? state : throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The user does not own this label.");
+        }
+
+        private void SetContact(string label, LabelState state)
+        {
+            if (state.Map.Count == 0)
+            {
+                _contacts.Remove(label);
+                return;
+            }
+
+            state.Prune();
+            _contacts[label] = state;
+        }
+
+        private T Read<T>(TransparencyRequest request, TransparencyRequestType type, byte[] response, Func<WireReader, T> read)
+        {
+            if (Operation.Required(request).Type != type)
+            {
+                throw new TransparencyException(CryptoErrorCode.InvalidArgument, "The request has another type.");
+            }
+
+            if (request.Last != _tree?.Size)
+            {
+                throw OutdatedRequest();
+            }
+
+            WireReader reader = new(Operation.Required(response));
+            T answer = read(reader);
+            reader.End();
+            return answer;
+        }
+
+        /// <summary>Verifies the key of a version, which the log has computed.</summary>
+        private VersionData GetVersionData(string label, uint version, BinaryLadderStep step, byte[]? commitment = null)
+        {
+            return new VersionData(
+                Configuration.Algorithms.VerifyOutput(Configuration.VrfPublicKey, LabelValue.GetVrfInput(label, version), step.Proof), commitment ?? step.Commitment);
+        }
+
+        /// <summary>Sections 4.2 and 11.4, except for the signatures</summary>
+        private CombinedTreeVerifier Begin(FullTreeHead head, CombinedTreeProof proof, IReadOnlyDictionary<uint, VersionData> versions)
+        {
+            ulong size = head.Head?.Size ?? _tree?.Size ?? throw TransparencyException.Malformed("The answer has no tree head.");
+            if (size is 0 or > ImplicitSearchTree.MaximumSize)
+            {
+                throw TransparencyException.Malformed("The size of the log is invalid.");
+            }
+
+            if (head.Head != null && size <= _tree?.Size)
+            {
+                throw TransparencyException.Invalid("The log has become smaller.");
+            }
+
+            CombinedTreeVerifier tree = new(Configuration, size, _tree, proof, versions);
+            tree.UpdateView();
+            decimal now = _clock().ToUnixTimeMilliseconds();
+            if (tree.LastTimestamp > now + TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAhead) ||
+                tree.LastTimestamp < now - TransparencyConfiguration.ToMilliseconds(Configuration.MaximumBehind))
+            {
+                throw new TransparencyException(CryptoErrorCode.General, "The newest entry of the log is too old or in the future. Either the log hides new entries, or one of the clocks is wrong.");
+            }
+
+            return tree;
+        }
+
+        private VerifiedTree Finish(CombinedTreeVerifier tree, FullTreeHead head)
+        {
+            AuditorTreeHead? auditor = head.AuditorHead;
+            if (auditor != null)
+            {
+                // Section 11.3
+                if (_auditorHead != null && _auditorHead.Size < Configuration.AuditorStartPosition)
+                {
+                    throw TransparencyException.Invalid("The auditor has started after the entries that the user knows.");
+                }
+
+                if (auditor.Size == 0 || auditor.Size > tree.Size || auditor.Timestamp > tree.LastTimestamp ||
+                    tree.LastTimestamp - auditor.Timestamp > TransparencyConfiguration.ToMilliseconds(Configuration.MaximumAuditorLag))
+                {
+                    throw TransparencyException.Invalid("The auditor has not checked the log recently.");
+                }
+            }
+
+            VerifiedTree verified = tree.Finish(auditor?.Size);
+            LogSignature signature = Configuration.Algorithms.Signature;
+            if (head.Head != null &&
+                !signature.Verify(Configuration.SignaturePublicKey, TreeHead.GetSignedData(Configuration, tree.Size, verified.GetRoot(tree.Size)), head.Head.Signature))
+            {
+                throw TransparencyException.Invalid("The signature of the log is invalid.");
+            }
+
+            if (auditor != null && !signature.Verify(
+                Configuration.AuditorPublicKey, AuditorTreeHead.GetSignedData(Configuration, auditor.Timestamp, auditor.Size, verified.GetRoot(auditor.Size)), auditor.Signature))
+            {
+                throw TransparencyException.Invalid("The signature of the auditor is invalid.");
+            }
+
+            return verified;
+        }
+
+        /// <summary>Accepts the new state of the log. This must not happen before everything is verified.</summary>
+        private void Commit(CombinedTreeVerifier tree, VerifiedTree verified, FullTreeHead head)
+        {
+            if (head.Head != null)
+            {
+                _tree = verified.Retain(tree.Size);
+                _head = head.Head;
+                _auditorHead = head.AuditorHead ?? _auditorHead;
+            }
+        }
+
+        private void Read(WireReader reader)
+        {
+            if (reader.Byte() != StateVersion || !reader.Raw(SuiteAlgorithms.HashSize).AsSpan().SequenceEqual(SuiteAlgorithms.Hash(Configuration.Encoded)))
+            {
+                throw TransparencyException.Malformed("The state belongs to another log, or to another version of this package.");
+            }
+
+            if (reader.Byte() != 0)
+            {
+                _tree = RetainedTree.Read(reader);
+                _head = TreeHead.Read(reader);
+            }
+
+            _auditorHead = reader.Byte() != 0 ? AuditorTreeHead.Read(reader) : null;
+            _distinguished = [.. reader.Vector(1, 48, RetainedTree.Read)];
+            foreach ((string label, LabelState state) in reader.Vector(4, 9, item => (TransparencyRequest.ReadLabel(item), LabelState.Read(item))))
+            {
+                _contacts[label] = state;
+            }
+
+            foreach ((string label, OwnerState state) in reader.Vector(4, 14, item => (TransparencyRequest.ReadLabel(item), OwnerState.Read(item))))
+            {
+                _owned[label] = state;
+            }
+        }
+    }
+}

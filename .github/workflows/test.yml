@@ -139,7 +139,7 @@ jobs:
             - name: Pack
               run: |
                   dotnet build src/Lucinda -c Release
-                  for package in BouncyCastle Extensions.DependencyInjection Storage.Browser Storage.Sqlite; do
+                  for package in BouncyCastle Extensions.DependencyInjection KeyTransparency Storage.Browser Storage.Sqlite; do
                       dotnet pack "src/Lucinda.$package" -c Release -o packages
                   done
                   cp src/Lucinda/bin/Release/*.nupkg src/Lucinda/bin/Release/*.snupkg packages/

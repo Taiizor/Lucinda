@@ -1,0 +1,168 @@
+// <copyright file="LabelState.cs" company="Lucinda">
+// Copyright (c) Lucinda. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+
+using Lucinda.KeyTransparency.Internal;
+using Lucinda.KeyTransparency.Trees;
+
+namespace Lucinda.KeyTransparency.Protocol
+{
+    /// <summary>What a user remembers about a label, so that the log cannot withdraw a version.</summary>
+    internal class LabelState
+    {
+        /// <summary>Gets the monitoring map of section 8.2: a position, and a version that exists there.</summary>
+        public SortedDictionary<ulong, uint> Map { get; private init; } = [];
+
+        /// <summary>Gets the versions that the proofs of the log can look up.</summary>
+        public Dictionary<uint, VersionData> Versions { get; private init; } = [];
+
+        public static LabelState Read(WireReader reader)
+        {
+            LabelState state = new();
+            state.ReadContent(reader);
+            return state;
+        }
+
+        public virtual void Write(WireWriter writer)
+        {
+            writer.Vector([.. Map], 4, (item, entry) => item.UInt64(entry.Key).UInt32(entry.Value))
+                .Vector([.. Versions.OrderBy(item => item.Key)], 4, (item, entry) => item.UInt32(entry.Key).Raw(entry.Value.Key).Optional(entry.Value.Commitment));
+        }
+
+        /// <summary>Returns a copy that an operation can change before it is finished.</summary>
+        public LabelState Clone()
+        {
+            return new LabelState { Map = new SortedDictionary<ulong, uint>(Map), Versions = new Dictionary<uint, VersionData>(Versions) };
+        }
+
+        /// <summary>Adds what an answer says about a version. A version cannot get another value later.</summary>
+        public void Learn(uint version, VersionData data)
+        {
+            if (Versions.TryGetValue(version, out VersionData? known) && known.Commitment != null)
+            {
+                if (data.Commitment != null && !known.Commitment.AsSpan().SequenceEqual(data.Commitment))
+                {
+                    throw TransparencyException.Invalid("The log shows another value for a version of the label than before.");
+                }
+
+                return;
+            }
+
+            Versions[version] = data;
+        }
+
+        /// <summary>
+        /// Begins to monitor a version. Entries above the position that have an older version are not needed anymore, because the new version includes them: section 9.1 says so for owners.
+        /// After searches the same is necessary, because the algorithm of section 8.2 would otherwise reject an honest log.
+        /// </summary>
+        public void Watch(ulong position, uint version, ulong size)
+        {
+            foreach (ulong entry in ImplicitSearchTree.GetAncestors(position, size).Append(position).Where(entry => entry >= position))
+            {
+                if (Map.TryGetValue(entry, out uint other) && other <= version)
+                {
+                    Map.Remove(entry);
+                }
+            }
+
+            Map.TryAdd(position, version);
+        }
+
+        /// <summary>Forgets the versions that no proof can look up anymore.</summary>
+        public virtual void Prune()
+        {
+            Prune(Map.Values);
+        }
+
+        protected void Prune(IEnumerable<uint> targets)
+        {
+            HashSet<uint> needed = [.. targets.Distinct().SelectMany(BinaryLadder.GetVersions), 0];
+            foreach (uint version in Versions.Keys.Where(version => !needed.Contains(version)).ToArray())
+            {
+                Versions.Remove(version);
+            }
+        }
+
+        protected void ReadContent(WireReader reader)
+        {
+            foreach ((ulong position, uint version) in reader.Vector(4, 12, item => (item.UInt64(), item.UInt32())))
+            {
+                Map[position] = version;
+            }
+
+            foreach ((uint version, VersionData data) in reader.Vector(4, 37, item => (item.UInt32(), new VersionData(item.Raw(32), item.Optional(32)))))
+            {
+                Versions[version] = data;
+            }
+        }
+    }
+
+    /// <summary>What the owner of a label remembers.</summary>
+    internal sealed class OwnerState : LabelState
+    {
+        /// <summary>Gets or sets the distinguished entry up to which the owner knows the log, or <c>null</c> when the label is owned since the beginning.</summary>
+        public ulong? Verified { get; set; }
+
+        /// <summary>Gets the entries that have added versions, and the greatest version since then. The first one can be <see cref="Verified"/> instead of the actual entry.</summary>
+        public List<(ulong Position, uint Version)> History { get; private init; } = [];
+
+        public uint? GreatestVersion => History.Count == 0 ? null : History[^1].Version;
+
+        public static new OwnerState Read(WireReader reader)
+        {
+            OwnerState state = new();
+            state.ReadContent(reader);
+            state.Verified = reader.Optional(item => item.UInt64());
+            state.History.AddRange(reader.Vector(4, 12, item => (item.UInt64(), item.UInt32())));
+            return state;
+        }
+
+        public override void Write(WireWriter writer)
+        {
+            base.Write(writer);
+            writer.Optional(Verified, (item, position) => item.UInt64(position))
+                .Vector(History, 4, (item, entry) => item.UInt64(entry.Position).UInt32(entry.Version));
+        }
+
+        public new OwnerState Clone()
+        {
+            OwnerState state = new() { Verified = Verified, History = [.. History] };
+            foreach ((ulong position, uint version) in Map)
+            {
+                state.Map.Add(position, version);
+            }
+
+            foreach ((uint version, VersionData data) in Versions)
+            {
+                state.Versions.Add(version, data);
+            }
+
+            return state;
+        }
+
+        /// <summary>Returns the version that the label had in an entry after <see cref="Verified"/>.</summary>
+        public uint? GetGreatestVersion(ulong position)
+        {
+            int index = History.FindLastIndex(entry => entry.Position <= position);
+            return index < 0 ? null : History[index].Version;
+        }
+
+        /// <summary>Notes that the owner has checked the distinguished entries up to this one.</summary>
+        public void Verify(ulong position)
+        {
+            Verified = position;
+            uint? version = GetGreatestVersion(position);
+            History.RemoveAll(entry => entry.Position <= position);
+            if (version is uint greatest)
+            {
+                History.Insert(0, (position, greatest));
+            }
+        }
+
+        public override void Prune()
+        {
+            Prune(Map.Values.Concat(History.Select(entry => entry.Version)));
+        }
+    }
+}

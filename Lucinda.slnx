@@ -33,6 +33,7 @@
   <Folder Name="/src/">
     <Project Path="src/Lucinda.BouncyCastle/Lucinda.BouncyCastle.csproj" />
     <Project Path="src/Lucinda.Extensions.DependencyInjection/Lucinda.Extensions.DependencyInjection.csproj" />
+    <Project Path="src/Lucinda.KeyTransparency/Lucinda.KeyTransparency.csproj" />
     <Project Path="src/Lucinda.Storage.Browser/Lucinda.Storage.Browser.csproj" />
     <Project Path="src/Lucinda.Storage.Sqlite/Lucinda.Storage.Sqlite.csproj" />
     <Project Path="src/Lucinda/Lucinda.csproj" />
