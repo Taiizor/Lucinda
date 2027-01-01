@@ -20,7 +20,7 @@ namespace Lucinda.Tests.Messaging
         [MemberData(nameof(TestSetup.Suites), MemberType = typeof(TestSetup))]
         public void Message_ReachesAllDevicesOfBothUsers(CipherSuite suite, string provider)
         {
-            using Network network = new(suite, provider);
+            using AccountNetwork network = new(suite, provider);
             AccountMessaging phone = network.CreateAccount("alice");
             AccountMessaging laptop = network.LinkDevice("alice", phone);
             AccountMessaging bobPhone = network.CreateAccount("bob");
@@ -56,7 +56,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void SafetyNumber_BelongsToTheAccount()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             network.Introduce(alice, "bob");
@@ -81,7 +81,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void Server_CannotInsertADevice()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             using SecureMessaging spy = new(new SecureMessagingOptions { CryptoProvider = TestSetup.DefaultProvider });
@@ -106,7 +106,7 @@ namespace Lucinda.Tests.Messaging
                 Assert.True(parsed.IsFailure || alice.SetDevices("bob", parsed.Value).IsFailure, $"Byte {position} is not signed.");
             }
 
-            using Network other = new();
+            using AccountNetwork other = new();
             other.CreateAccount("bob");
             alice.SetDevices("bob", other.DevicesOf("bob")).Fails(CryptoErrorCode.IdentityChanged);
             alice.SetDevices(null, other.DevicesOf("bob")).Fails(CryptoErrorCode.IdentityChanged);
@@ -118,7 +118,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void RemovedDevice_IsLockedOutEvenWhenTheServerHidesIt()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             AccountMessaging stolen = network.LinkDevice("bob", bob);
@@ -160,7 +160,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void RemovedDevice_NoticesItWhenItGetsTheList()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging phone = network.CreateAccount("alice");
             AccountMessaging laptop = network.LinkDevice("alice", phone);
             phone.RemoveDevice(2).Ok();
@@ -179,7 +179,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void Link_NeedsTheScreenOfTheNewDevice()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging mallory = network.CreateAccount("mallory");
             using AccountMessaging device = network.CreateDevice();
@@ -207,7 +207,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void SecondManager_CanAddDevicesToo()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging phone = network.CreateAccount("alice");
             AccountMessaging laptop = network.LinkDevice("alice", phone, canManageDevices: true);
             Assert.True(laptop.CanManageDevices);
@@ -227,7 +227,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void UnknownAccount_IsNamedByACertificateOrByTheUser()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             alice.SenderCertificate = null;
@@ -255,7 +255,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void NewAccount_NeedsAnotherComparison()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             string oldAddress = network.CreateAccount("bob").LocalAddress;
             network.Introduce(alice, "bob");
@@ -281,7 +281,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void CopiedMessage_FixesTheAccountOfTheContact()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging phone = network.CreateAccount("alice");
             AccountMessaging laptop = network.LinkDevice("alice", phone);
             network.CreateAccount("bob");
@@ -289,7 +289,7 @@ namespace Lucinda.Tests.Messaging
             network.Send(phone, "bob", "Hi");
             Assert.Equal("bob", network.ReceiveOne(laptop).SentTo);
             laptop.Send("bob", [1]).Fails(CryptoErrorCode.NoSession);
-            using Network malicious = new();
+            using AccountNetwork malicious = new();
             malicious.CreateAccount("bob");
             laptop.SetDevices("bob", malicious.DevicesOf("bob")).Fails(CryptoErrorCode.IdentityChanged);
             network.Introduce(laptop, "bob");
@@ -300,7 +300,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public async Task Contact_CannotPretendToBeAnOwnDevice()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             network.Introduce(alice, "bob");
@@ -323,7 +323,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public async Task Device_CannotChangeTheListWithoutTheAccountKey()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             AccountMessaging stolen = network.LinkDevice("bob", bob);
@@ -351,7 +351,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public async Task RemovedDevice_CannotSendTheListThatRemovesIt()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             AccountMessaging laptop = network.LinkDevice("bob", bob);
@@ -372,7 +372,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void Certificate_OfAnotherAccountIsIgnored()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging mallory = network.CreateAccount("mallory");
             AccountMessaging bob = network.CreateAccount("bob");
@@ -386,7 +386,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void DeviceList_TravelsOnlyUntilItIsKnown()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             network.Introduce(alice, "bob");
@@ -411,7 +411,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void Group_FollowsTheDevicesOfItsMembers()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob");
             AccountMessaging bobLaptop = network.LinkDevice("bob", bob);
@@ -460,7 +460,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void Everything_SurvivesARestart()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             TestStorage storage = new();
             AccountMessaging alice = network.CreateAccount("alice@example.com", storage);
             AccountMessaging bob = network.CreateAccount("bob@example.com");
@@ -489,7 +489,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void FailingStorage_ChangesNothing()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             TestStorage storage = new();
             AccountMessaging alice = network.CreateAccount("alice");
             AccountMessaging bob = network.CreateAccount("bob", storage);
@@ -516,7 +516,7 @@ namespace Lucinda.Tests.Messaging
         [Fact]
         public void WrongUse_FailsWithAClearError()
         {
-            using Network network = new();
+            using AccountNetwork network = new();
             using AccountMessaging device = network.CreateDevice();
             Assert.False(device.HasAccount);
             Assert.Equal(0u, device.DeviceId);
@@ -539,139 +539,6 @@ namespace Lucinda.Tests.Messaging
             plain.CreateIdentity().Ok();
             plain.InitializeSession("alice", network.BundleOf("alice", 1)).Ok();
             alice.Receive(plain.SendMessage("alice", "x").Ok()).Fails(CryptoErrorCode.UnexpectedContent);
-        }
-
-        /// <summary>The server: it has the lists and pre-keys of all accounts, and a mailbox for each device.</summary>
-        private sealed class Network(CipherSuite suite = CipherSuite.P384MLKem1024, string? provider = null) : IDisposable
-        {
-            private readonly ICryptoProvider _provider = provider == null ? TestSetup.DefaultProvider : TestSetup.Provider(provider);
-            private readonly Dictionary<string, DeviceList> _lists = [];
-            private readonly Dictionary<(string, uint), AccountMessaging> _devices = [];
-            private readonly Dictionary<(string, uint), Queue<byte[]>> _mailboxes = [];
-            private SenderCertificateIssuer? _issuer;
-            private AsymmetricKeyPair? _key;
-
-            private SenderCertificateIssuer Issuer => _issuer ??= new SenderCertificateIssuer(suite, _provider);
-
-            private AsymmetricKeyPair Key => _key ??= Issuer.GenerateKeyPair().Ok();
-
-            public AccountMessaging CreateDevice(TestStorage? storage = null)
-            {
-                return new AccountMessaging(new SecureMessagingOptions
-                {
-                    Suite = suite,
-                    CryptoProvider = _provider,
-                    SessionStorage = storage,
-                    StorageKey = storage == null ? null : MessagingUser.StorageKey,
-                    SenderCertificateKeys = [Key.PublicKey],
-                });
-            }
-
-            public AccountMessaging CreateAccount(string name, TestStorage? storage = null)
-            {
-                AccountMessaging device = CreateDevice(storage);
-                device.CreateAccount().Ok();
-                Upload(name, device);
-                return device;
-            }
-
-            public AccountMessaging LinkDevice(string name, AccountMessaging manager, bool canManageDevices = false)
-            {
-                AccountMessaging device = CreateDevice();
-                device.CompleteLink(manager.AddDevice(device.CreateLinkRequest().Ok(), canManageDevices).Ok()).Ok();
-                Upload(name, manager);
-                Upload(name, device);
-                return device;
-            }
-
-            public void Upload(string name, AccountMessaging device)
-            {
-                _lists[name] = DeviceList.FromBytes(device.GetDeviceList().Ok().ToBytes()).Ok();
-                Replace(name, device.DeviceId, device);
-                _mailboxes.TryAdd((name, device.DeviceId), []);
-                device.SenderCertificate = Issuer.Issue(name, _lists[name], Key.PrivateKey, TimeSpan.FromDays(1)).Ok();
-            }
-
-            public void Replace(string name, uint deviceId, AccountMessaging device)
-            {
-                _devices[(name, deviceId)] = device;
-            }
-
-            public DeviceList DevicesOf(string name)
-            {
-                return _lists[name];
-            }
-
-            public PreKeyBundle BundleOf(string name, uint deviceId)
-            {
-                return _devices[(name, deviceId)].CreatePreKeyPublication(1).Ok().TakeBundle();
-            }
-
-            public void Introduce(AccountMessaging device, string contact, bool withSessions = true)
-            {
-                device.SetDevices(contact, _lists[contact]).Ok();
-                if (withSessions)
-                {
-                    Connect(device, contact);
-                    Connect(device, null);
-                }
-            }
-
-            public void Connect(AccountMessaging device, string? contact)
-            {
-                foreach (AccountDevice missing in device.GetDevicesWithoutSession(contact).Ok())
-                {
-                    device.InitializeSession(contact, missing.DeviceId, BundleOf(contact ?? NameOf(device), missing.DeviceId)).Ok();
-                }
-            }
-
-            /// <summary>Sends to all devices, and returns the size of the largest message for the contact.</summary>
-            public int Send(AccountMessaging device, string contact, string text)
-            {
-                device.SetDevices(contact, _lists[contact]);
-                device.SetDevices(null, _lists[NameOf(device)]);
-                Connect(device, contact);
-                Connect(device, null);
-                AccountSendResult result = device.Send(contact, Encoding.UTF8.GetBytes(text)).Ok();
-                Assert.Empty(result.DevicesWithoutSession);
-                Post(result, device);
-                return result.Messages.Where(message => message.Recipient.Contact == contact).Max(message => message.Message.Length);
-            }
-
-            public void Post(AccountSendResult result, AccountMessaging sender)
-            {
-                foreach (DeviceMessage message in result.Messages)
-                {
-                    _mailboxes[(message.Recipient.Contact ?? NameOf(sender), message.Recipient.DeviceId)].Enqueue(message.Message);
-                }
-            }
-
-            public AccountMessage ReceiveOne(AccountMessaging device, Func<string, GroupSession?>? findGroup = null)
-            {
-                return device.Receive(_mailboxes[(NameOf(device), device.DeviceId)].Dequeue(), findGroup).Ok();
-            }
-
-            public GroupSession CreateGroup(AccountMessaging device)
-            {
-                GroupSession group = new("club", device.LocalAddress, new GroupSessionOptions { Suite = suite, CryptoProvider = _provider });
-                group.Initialize().Ok();
-                return group;
-            }
-
-            public void Dispose()
-            {
-                foreach (AccountMessaging device in _devices.Values)
-                {
-                    device.Dispose();
-                }
-
-                _key?.Dispose();
-            }
-
-            private string NameOf(AccountMessaging device)
-            {
-                return _devices.First(pair => ReferenceEquals(pair.Value, device)).Key.Item1;
-            }
         }
     }
 }

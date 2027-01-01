@@ -19,7 +19,7 @@ namespace Lucinda.Tests
     /// </summary>
     public class ParserTests
     {
-        private const int Rounds = 800;
+        private const int Rounds = 1000;
 
         [Fact]
         public void DamagedInput_NeverThrowsOrAllocatesMuch()
@@ -55,6 +55,11 @@ namespace Lucinda.Tests
             byte[] list = phone.GetDeviceList().Ok().ToBytes();
             phone.InitializeSession(null, laptop.DeviceId, laptop.CreatePreKeyPublication(1).Ok().TakeBundle()).Ok();
             byte[] copy = phone.Send(null, [1]).Ok().Messages[0].Message;
+            using RecoveryKey recoveryKey = RecoveryKey.Generate();
+            byte[] backup = phone.CreateBackup(recoveryKey, [1]).Ok();
+            StreamEncryption streams = new(TestSetup.DefaultProvider);
+            byte[] stream = Run((input, output) => streams.EncryptAsync(input, output, recoveryKey.ToBytes()), [1, 2, 3]).Output;
+            byte[] sealedStream = Run((input, output) => e2ee.EncryptStreamAsync(input, output, keys.PublicKey), [1, 2, 3]).Output;
             SenderCertificateIssuer issuer = new(provider: TestSetup.DefaultProvider);
             using AsymmetricKeyPair server = issuer.GenerateKeyPair().Ok();
             byte[] certificate = issuer.Issue("alice", phone.GetDeviceList().Ok(), server.PrivateKey, TimeSpan.FromDays(1)).Ok().ToBytes();
@@ -81,6 +86,9 @@ namespace Lucinda.Tests
                 (certificate, data => SenderCertificate.FromBytes(data).IsSuccess),
                 (copy, data => laptop.Receive(data).IsSuccess),
                 (copy, data => laptop.IdentifySender(data).IsSuccess),
+                (backup, data => newDevice.RestoreBackup(data, recoveryKey, null).IsSuccess),
+                (stream, data => Run((input, output) => streams.DecryptAsync(input, output, recoveryKey.ToBytes()), data).Success),
+                (sealedStream, data => Run((input, output) => e2ee.DecryptStreamAsync(input, output, keys.PrivateKey), data).Success),
             ];
 
             Random random = new(1);
@@ -113,6 +121,15 @@ namespace Lucinda.Tests
                     Assert.True(allocated < 50_000_000, $"{allocated} bytes were allocated for {data.Length} bytes of input.");
                 }
             }
+        }
+
+        /// <summary>Runs an operation with streams in memory, which complete at once.</summary>
+        private static (bool Success, byte[] Output) Run(Func<Stream, Stream, Task<CryptoResult<long>>> action, byte[] data)
+        {
+            using MemoryStream output = new();
+            Task<CryptoResult<long>> task = action(new MemoryStream(data), output);
+            Assert.True(task.IsCompleted);
+            return (task.Result.IsSuccess, output.ToArray());
         }
     }
 }

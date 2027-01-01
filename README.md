@@ -159,6 +159,32 @@ static void Send(AccountMessaging phone, Action<AccountDevice, byte[]> transport
 The server stores the device lists and the pre-keys. It cannot add a device, and it cannot hide that one was removed, because the lists also travel in the messages.
 The [sample](samples/Lucinda.Samples.MultiDevice) shows everything together, including a stolen laptop.
 
+### Backups
+
+The key of the account, the contacts and the results of comparing safety numbers fit into an encrypted backup. The server may store it. A lost phone is replaced like this:
+
+```csharp
+using Lucinda;
+using Lucinda.Protocol.Accounts;
+
+static byte[] Backup(AccountMessaging phone, byte[] groups)
+{
+    // The user writes the text down, or keeps it in a password manager. Typing errors are noticed.
+    using RecoveryKey key = RecoveryKey.Generate();
+    Console.WriteLine(key.ToText());
+    return phone.CreateBackup(key, groups).Value;
+}
+
+static byte[] Restore(AccountMessaging newPhone, byte[] backup, string typed, DeviceList fromServer, uint[] devicesThatTheUserStillHas)
+{
+    using RecoveryKey key = RecoveryKey.Parse(typed).Value;
+    return newPhone.RestoreBackup(backup, key, fromServer, devicesThatTheUserStillHas).Value.ApplicationData;
+}
+```
+
+The restored phone is a new device of the account, and the safety numbers stay the same. All devices that the user does not confirm are removed. Sessions and messages are not part of
+the backup: an old session would use its keys again.
+
 ### Keeping sessions
 
 ```csharp
@@ -318,7 +344,28 @@ byte[] signed = e2ee.EncryptAndSign(data, bob.PublicKey, alice.PrivateKey).Value
 byte[] verified = e2ee.DecryptAndVerify(signed, bob.PrivateKey, alice.PublicKey).Value;
 ```
 
-There is no forward secrecy here: whoever gets the private key can read all messages. Use `SecureMessaging` for conversations.
+Files of any size are encrypted in chunks, with the same small amount of memory. To send one in a conversation, upload the encrypted file and send its key in a message:
+
+```csharp
+using Lucinda;
+
+static async Task<byte[]> EncryptAsync(string path, string encryptedPath)
+{
+    byte[] key = StreamEncryption.GenerateKey();
+    await new StreamEncryption().EncryptFileAsync(path, encryptedPath, key);
+    return key;
+}
+
+static async Task<bool> DecryptAsync(string encryptedPath, string path, byte[] key)
+{
+    // The file only appears when it is authentic and complete.
+    return (await new StreamEncryption().DecryptFileAsync(encryptedPath, path, key)).IsSuccess;
+}
+```
+
+`EncryptStreamAsync` and `DecryptStreamAsync` of `EndToEndEncryption` do the same for a recipient with a public key. The [sample](samples/Lucinda.Samples.FilesAndBackup) sends a video and restores a backup.
+
+There is no forward secrecy with `EndToEndEncryption`: whoever gets the private key can read all messages. Use `SecureMessaging` for conversations.
 
 ## Cipher suites
 

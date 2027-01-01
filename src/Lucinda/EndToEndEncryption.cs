@@ -40,6 +40,8 @@ namespace Lucinda
         private const byte SigningPrivateKey = 19;
         private const byte EncryptedMessage = 32;
         private const byte SignedMessage = 33;
+        private const byte StreamKeyMessage = 35;
+        private const int MaxStreamKeySize = 8192;
         private const string DetachedPurpose = "detached-signature";
         private const string SignedMessagePurpose = "signed-encrypted-message";
         private readonly SuiteContext _suite;
@@ -260,6 +262,79 @@ namespace Lucinda
         }
 
         /// <summary>
+        /// Encrypts a file or other data of any size for a recipient, in the chunks of <see cref="StreamEncryption"/>. The recipient learns nothing about the sender.
+        /// </summary>
+        /// <param name="input">The data.</param>
+        /// <param name="output">Receives the encrypted data.</param>
+        /// <param name="recipientPublicKey">The public key from <see cref="GenerateKeyPair"/>.</param>
+        /// <param name="associatedData">Data that is not encrypted, but has to be the same for decryption.</param>
+        /// <param name="cancellationToken">Cancels the operation.</param>
+        /// <returns>The number of bytes that were read from <paramref name="input"/>.</returns>
+        /// <exception cref="OperationCanceledException">The operation was cancelled.</exception>
+        public Task<CryptoResult<long>> EncryptStreamAsync(
+            Stream input,
+            Stream output,
+            byte[] recipientPublicKey,
+            byte[]? associatedData = null,
+            CancellationToken cancellationToken = default)
+        {
+            return Guarded.RunAsync(
+                "Encrypting",
+                async () =>
+                {
+                    Required(input, nameof(input));
+                    Required(output, nameof(output));
+                    byte[] key = StreamEncryption.GenerateKey();
+                    byte[] sealedKey = Seal(StreamKeyMessage, key, Required(recipientPublicKey, nameof(recipientPublicKey)), associatedData ?? []);
+                    byte[] prefix = SerializeVector(sealedKey);
+                    await output.WriteAsync(prefix, cancellationToken).ConfigureAwait(false);
+                    long size = await new StreamEncryption(_suite.Cipher).Encrypt(input, output, key, sealedKey, cancellationToken).ConfigureAwait(false);
+                    CryptoHelpers.SecureClear(key);
+                    return size;
+                },
+                cancellationToken).AsTask();
+        }
+
+        /// <summary>
+        /// Decrypts data from <see cref="EncryptStreamAsync"/>. Discard the output after a failure: what was written until then is authentic, but the rest is missing.
+        /// </summary>
+        /// <param name="input">The encrypted data. It has to end where the encrypted data ends.</param>
+        /// <param name="output">Receives the data.</param>
+        /// <param name="recipientPrivateKey">The private key from <see cref="GenerateKeyPair"/>.</param>
+        /// <param name="associatedData">The associated data that was used for encryption.</param>
+        /// <param name="cancellationToken">Cancels the operation.</param>
+        /// <returns>The number of bytes that were written to <paramref name="output"/>.</returns>
+        /// <exception cref="OperationCanceledException">The operation was cancelled.</exception>
+        public Task<CryptoResult<long>> DecryptStreamAsync(
+            Stream input,
+            Stream output,
+            byte[] recipientPrivateKey,
+            byte[]? associatedData = null,
+            CancellationToken cancellationToken = default)
+        {
+            return Guarded.RunAsync(
+                "Decrypting",
+                async () =>
+                {
+                    Required(input, nameof(input));
+                    Required(output, nameof(output));
+                    Required(recipientPrivateKey, nameof(recipientPrivateKey));
+                    uint length = new WireReader(await StreamEncryption.ReadChunk(input, 4, cancellationToken).ConfigureAwait(false)).UInt32();
+                    if (length > MaxStreamKeySize)
+                    {
+                        throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The data is not an encrypted stream for a recipient.");
+                    }
+
+                    byte[] sealedKey = await StreamEncryption.ReadChunk(input, (int)length, cancellationToken).ConfigureAwait(false);
+                    byte[] key = Open(StreamKeyMessage, sealedKey, recipientPrivateKey, associatedData ?? [], out _);
+                    long size = await new StreamEncryption(_suite.Cipher).Decrypt(input, output, key, sealedKey, cancellationToken).ConfigureAwait(false);
+                    CryptoHelpers.SecureClear(key);
+                    return size;
+                },
+                cancellationToken).AsTask();
+        }
+
+        /// <summary>
         /// Derives a 32-byte key from a password with PBKDF2-HMAC-SHA-256 and 600,000 iterations.
         /// </summary>
         /// <param name="password">The password.</param>
@@ -275,6 +350,12 @@ namespace Lucinda
             where T : class
         {
             return value ?? throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"The argument '{name}' is required.");
+        }
+
+        private static byte[] SerializeVector(byte[] value)
+        {
+            using WireWriter writer = new();
+            return writer.Vector(value).ToArray();
         }
 
         private static byte[] BindToSigner(byte[] signingPublicKey, byte[] data)

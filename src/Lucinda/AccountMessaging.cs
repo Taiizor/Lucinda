@@ -1068,14 +1068,17 @@ namespace Lucinda
             return true;
         }
 
-        /// <summary>Deletes the sessions with devices that are gone. Their numbers are never used again.</summary>
+        /// <summary>
+        /// Deletes the sessions with devices that are gone. Their numbers are not used again, unless a user restores an old backup with an old list. So the identity
+        /// counts, and not only the number.
+        /// </summary>
         private async ValueTask ForgetRemovedDevices(Contact before, Contact? after)
         {
-            foreach (uint deviceId in before.Devices?.Devices ?? [])
+            foreach (DeviceEntry device in before.Devices?.Entries ?? [])
             {
-                if (after?.Devices?.FindIdentity(deviceId) == null)
+                if (!CryptoHelpers.ConstantTimeEquals(after?.Devices?.FindIdentity(device.DeviceId), device.IdentityDigest))
                 {
-                    Unwrap(await _messaging.ForgetPeerAsync(DeviceAddress.Create(before.AccountDigest, deviceId).ToString()).ConfigureAwait(false));
+                    Unwrap(await _messaging.ForgetPeerAsync(DeviceAddress.Create(before.AccountDigest, device.DeviceId).ToString()).ConfigureAwait(false));
                 }
             }
         }

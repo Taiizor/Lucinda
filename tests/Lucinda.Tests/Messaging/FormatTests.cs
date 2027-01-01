@@ -3,6 +3,7 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 
+#pragma warning disable xUnit1051 // These tests also run without the runner that has a cancellation token.
 using Lucinda.Abstractions;
 using Lucinda.Protocol.Accounts;
 using Lucinda.Protocol.Handshake;
@@ -21,6 +22,7 @@ namespace Lucinda.Tests.Messaging
     public class FormatTests
     {
         private const string Version = "2.0";
+        private const string Password = "correct horse battery staple";
         private static readonly byte[] Data = [1, 2, 3, 4];
 
         [Theory]
@@ -53,7 +55,15 @@ namespace Lucinda.Tests.Messaging
 
         [Theory]
         [MemberData(nameof(TestSetup.Suites), MemberType = typeof(TestSetup))]
-        public void NewFile_WorksToo(CipherSuite suite, string provider)
+        public async Task StreamsAndBackups_StayReadable(CipherSuite suite, string provider)
+        {
+            await CheckStreams(FormatFile.Load(suite), suite, TestSetup.Provider(provider));
+            CheckBackups(FormatFile.Load(suite), suite, TestSetup.Provider(provider));
+        }
+
+        [Theory]
+        [MemberData(nameof(TestSetup.Suites), MemberType = typeof(TestSetup))]
+        public async Task NewFile_WorksToo(CipherSuite suite, string provider)
         {
             ICryptoProvider cryptoProvider = TestSetup.Provider(provider);
             FormatFile file = new();
@@ -61,6 +71,8 @@ namespace Lucinda.Tests.Messaging
             WriteGroup(file, suite, cryptoProvider);
             WriteAccounts(file, suite, cryptoProvider);
             WriteData(file, suite, cryptoProvider);
+            await WriteStreams(file, suite, cryptoProvider);
+            WriteBackups(file, suite, cryptoProvider);
             if (Environment.GetEnvironmentVariable("LUCINDA_FORMATS") is { Length: > 0 } directory)
             {
                 File.WriteAllText(Path.Combine(directory, $"{Version}-{suite}.txt"), file.ToString());
@@ -71,6 +83,8 @@ namespace Lucinda.Tests.Messaging
             CheckGroup(file, suite, cryptoProvider);
             CheckAccounts(file, suite, cryptoProvider);
             CheckData(file, suite, cryptoProvider);
+            await CheckStreams(file, suite, cryptoProvider);
+            CheckBackups(file, suite, cryptoProvider);
         }
 
         /// <summary>Alice has written her first message, and later the two are in the middle of a key exchange.</summary>
@@ -265,6 +279,66 @@ namespace Lucinda.Tests.Messaging
             Assert.Equal([8], encryption.DecryptAndVerify(encrypted, file["data/recipient"], file["data/sender-public"]).Ok());
         }
 
+        private static async Task WriteStreams(FormatFile file, CipherSuite suite, ICryptoProvider provider)
+        {
+            byte[] key = StreamEncryption.GenerateKey();
+            using MemoryStream symmetric = new();
+            (await new StreamEncryption(provider).EncryptAsync(new MemoryStream(new byte[70_000]), symmetric, key, [7])).Ok();
+            file.Add("stream/key", key);
+            file.Add("stream/symmetric", symmetric.ToArray());
+
+            EndToEndEncryption encryption = OpenEncryption(suite, provider);
+            using AsymmetricKeyPair recipient = encryption.GenerateKeyPair().Ok();
+            using MemoryStream sealedStream = new();
+            (await encryption.EncryptStreamAsync(new MemoryStream(Data), sealedStream, recipient.PublicKey, [7])).Ok();
+            file.Add("stream/recipient", recipient.PrivateKey);
+            file.Add("stream/for-recipient", sealedStream.ToArray());
+        }
+
+        private static async Task CheckStreams(FormatFile file, CipherSuite suite, ICryptoProvider provider)
+        {
+            using MemoryStream output = new();
+            (await new StreamEncryption(provider).DecryptAsync(new MemoryStream(file["stream/symmetric"]), output, file["stream/key"], [7])).Ok();
+            Assert.Equal(new byte[70_000], output.ToArray());
+            using MemoryStream forRecipient = new();
+            (await OpenEncryption(suite, provider).DecryptStreamAsync(new MemoryStream(file["stream/for-recipient"]), forRecipient, file["stream/recipient"], [7])).Ok();
+            Assert.Equal(Data, forRecipient.ToArray());
+        }
+
+        private static void WriteBackups(FormatFile file, CipherSuite suite, ICryptoProvider provider)
+        {
+            using AccountMessaging alice = OpenAccount(new TestStorage(), suite, provider);
+            using AccountMessaging bob = OpenAccount(new TestStorage(), suite, provider);
+            alice.CreateAccount().Ok();
+            bob.CreateAccount().Ok();
+            alice.SetDevices("bob", bob.GetDeviceList().Ok()).Ok();
+            alice.VerifySafetyNumber("bob", alice.GetSafetyNumber("bob").Ok()).Ok();
+            using RecoveryKey key = RecoveryKey.Generate();
+            file.Add("backup/key", Encoding.UTF8.GetBytes(key.ToText()));
+            file.Add("backup/data", alice.CreateBackup(key, Data).Ok());
+            file.Add("backup/safety-number", Encoding.UTF8.GetBytes(alice.GetSafetyNumber("bob").Ok()));
+
+            // One file with a password is enough. It takes half a minute in a browser.
+            if (suite == CipherSuite.ClassicalP384 && Environment.GetEnvironmentVariable("LUCINDA_FORMATS") is { Length: > 0 })
+            {
+                file.Add("backup/with-password", alice.CreateBackup(Password, Data).Ok());
+            }
+        }
+
+        private static void CheckBackups(FormatFile file, CipherSuite suite, ICryptoProvider provider)
+        {
+            using RecoveryKey key = RecoveryKey.Parse(Encoding.UTF8.GetString(file["backup/key"])).Ok();
+            using AccountMessaging alice = OpenAccount(new TestStorage(), suite, provider);
+            Assert.Equal(Data, alice.RestoreBackup(file["backup/data"], key, null).Ok().ApplicationData);
+            Assert.True(alice.IsVerified("bob"));
+            Assert.Equal(Encoding.UTF8.GetString(file["backup/safety-number"]), alice.GetSafetyNumber("bob").Ok());
+            if (file.Contains("backup/with-password"))
+            {
+                using AccountMessaging other = OpenAccount(new TestStorage(), suite, provider);
+                other.RestoreBackup(file["backup/with-password"], Password, null).Ok();
+            }
+        }
+
         private static SecureMessagingOptions Options(TestStorage storage, CipherSuite suite, ICryptoProvider provider)
         {
             return new SecureMessagingOptions
@@ -300,6 +374,11 @@ namespace Lucinda.Tests.Messaging
             private readonly SortedDictionary<string, byte[]> _values = new(StringComparer.Ordinal);
 
             public byte[] this[string name] => [.. _values[name]];
+
+            public bool Contains(string name)
+            {
+                return _values.ContainsKey(name);
+            }
 
             public static FormatFile Load(CipherSuite suite)
             {

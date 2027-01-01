@@ -6,6 +6,10 @@
 using Lucinda.Abstractions;
 using System;
 using System.Text;
+using System.Threading;
+#if NET6_0_OR_GREATER
+using System.Threading.Tasks;
+#endif
 
 namespace Lucinda.Internal
 {
@@ -57,13 +61,14 @@ namespace Lucinda.Internal
         }
 
 #if NET6_0_OR_GREATER
-        public static async ValueTask<CryptoResult<T>> RunAsync<T>(string operation, Func<ValueTask<T>> action)
+        /// <summary>Runs an operation. When the caller has cancelled it, the exception for that is passed on.</summary>
+        public static async ValueTask<CryptoResult<T>> RunAsync<T>(string operation, Func<ValueTask<T>> action, CancellationToken cancellationToken = default)
         {
             try
             {
                 return CryptoResult<T>.Success(await action().ConfigureAwait(false));
             }
-            catch (Exception ex) when (ex is not ObjectDisposedException)
+            catch (Exception ex) when (ex is not ObjectDisposedException && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
             {
                 return Describe<T>(operation, ex);
             }

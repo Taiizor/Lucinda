@@ -274,6 +274,21 @@ response = header || 08 || Enc(HKDF(secret, empty, label("device-link-key"), 32)
 
 The secret never goes through the server. It proves to the new device that the response comes from the device that has read the code, so nobody can add it to a wrong account.
 
+### Backups
+
+```
+backup  = header || 09 || protection || Enc(HKDF(secret, empty, label("backup-key"), 32), label("backup"), content, everything before)
+protection = 01                                              the secret is a random recovery key with 32 bytes
+           | 02 || vec(salt) || u32(iterations)              the secret is PBKDF2-HMAC-SHA-256 of the password, with at least 600,000 iterations
+content = i64(time in milliseconds) || vec(device list) || vec(private account key) || u32(number) || vec(contact) for each || vec(data of the application)
+```
+
+The recovery key is written in Crockford's Base32 with a checksum: the first three bytes of `H(text("Lucinda-2.0/recovery-key") || key)` follow the key.
+
+A backup contains no sessions, because an old session would use its keys again. The device that restores it signs a new device list, in which it has a number of its own. It uses the newer one of
+the lists from the backup and from the server, and removes all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was
+removed since then. Such a list can lead to a device number that another device had before. Contacts therefore delete a session when the identity behind the number has changed.
+
 ## Encryption without sessions
 
 ```
@@ -284,6 +299,26 @@ output = sealed || Enc(key, label("sealed-message"), plaintext, vec(sealed) || v
 
 With type 33 the plaintext is `signature || data`. The signature with the purpose `signed-encrypted-message` covers
 `vec(signing key) || vec(recipient key) || vec(associated data) || vec(data)`.
+
+### Files and streams
+
+Data of any size is encrypted in chunks of 65536 bytes, of which the last one is shorter or equal. This is the STREAM construction
+([Hoang, Reyhanitabar, Rogaway, Vizár 2015](https://eprint.iacr.org/2015/189)) with the encryption from above instead of an AEAD with nonces.
+
+```
+stream header = 02 || 0000 || u8(34) || salt (32, random)
+stream key    = HKDF(key, salt, "Lucinda-2.0/stream-key", 32)
+chunk i       = Enc(stream key, "Lucinda-2.0/stream", plaintext i, H(vec(stream header) || vec(associated data)) || i64(i) || u8(1 for the last chunk, otherwise 0))
+stream        = stream header || chunk 0 || chunk 1 || ...
+```
+
+No algorithm of a suite is used, so the suite is `0000`. Empty data has one empty chunk. For a recipient the key is random and goes first:
+
+```
+output = vec(sealed key) || stream with the sealed key as associated data
+```
+
+The sealed key is a message as above with type 35, the key as its plaintext, and the associated data of the caller.
 
 ## Security properties and limits
 

@@ -126,6 +126,18 @@ namespace Lucinda.Protocol.Accounts
             return Sign(suite, accountKey, Math.Max(now, Version + 1), NextDeviceId, [.. Entries.Where(entry => entry.DeviceId != deviceId)]);
         }
 
+        /// <summary>Creates the next version with a new device and only some of the others.</summary>
+        internal DeviceList Replace(SuiteContext suite, AsymmetricKeyPair accountKey, HashSet<uint> keptDevices, byte[] deviceDigest, long now)
+        {
+            if (!keptDevices.IsSubsetOf(Devices))
+            {
+                throw new ProtocolException(CryptoErrorCode.UnknownDevice, "A device that should be kept does not belong to the account.");
+            }
+
+            DeviceEntry[] kept = [.. Entries.Where(entry => keptDevices.Contains(entry.DeviceId) && !CryptoHelpers.ConstantTimeEquals(entry.IdentityDigest, deviceDigest))];
+            return Sign(suite, accountKey, Math.Max(now, Version + 1), checked(NextDeviceId + 1), [.. kept, new DeviceEntry(NextDeviceId, deviceDigest)]).Verify(suite);
+        }
+
         /// <summary>Fails when the list was not signed with the key of the account.</summary>
         internal DeviceList Verify(SuiteContext suite)
         {

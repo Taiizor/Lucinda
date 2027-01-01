@@ -38,6 +38,8 @@ Sessions of version 1 end. All users need version 2.0, a new identity and new se
 | Sessions were lost with the process | `SessionStorage` and `StorageKey` |
 | No check of the identity | `GetSafetyNumber`, `VerifySafetyNumber`, `AcceptNewIdentity` |
 | One device per user | `AccountMessaging` for users with several devices |
+| Files had to fit into memory | `StreamEncryption`, and `EncryptStreamAsync` for a recipient |
+| A lost device was a lost account | `AccountMessaging.CreateBackup` and `RestoreBackup` |
 | The transport had to know the sender | `ReceiveSealed` finds the sender, `SenderCertificate` names a new one |
 
 ## Options

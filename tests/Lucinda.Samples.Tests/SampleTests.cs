@@ -43,6 +43,20 @@ namespace Lucinda.Samples.Tests
                 "P384MLKem1024, *",
                 "Same number on both sides: True",
             ],
+            ["Lucinda.Samples.FilesAndBackup"] =
+            [
+                "The server stores 5004964 bytes for 5000000",
+                "Bob has the same video: True",
+                "Error: Decrypting failed: The data was changed or is incomplete.",
+                "Bob's copy is untouched: True",
+                "Alice writes down 14 groups of 4 characters",
+                "Typing error: Reading the recovery key failed: The recovery key is incomplete or contains a typing error.",
+                "Groups: book club: bob",
+                "Bob is still verified: True",
+                "Bob reads: This is my new phone",
+                "Bob sees the same safety number: True",
+                "Bob rejects the old phone: True",
+            ],
             ["Lucinda.Samples.MultiDevice"] =
             [
                 "The code has 149 bytes",
