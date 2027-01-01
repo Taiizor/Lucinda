@@ -133,8 +133,8 @@ under the name, so Mallory cannot upload the public keys of Bob under hers. Cont
 A server can state that an identity belongs to a user. The certificate only travels inside the sealed identity.
 
 ```
-certificate = header || 05 || text(user) || identity digest || i64(version of the device list, or 0) || i64(end of validity in seconds)
-              || vec(signature)
+certificate = header || 05 || text(user) || identity digest || i64(start of the device list, or 0) || i64(version of the device list, or 0)
+              || i64(end of validity in seconds) || vec(signature)
 ```
 
 The signature has the purpose `sender-certificate` and covers everything before it. Bob uses the name when the signature is from a server that he trusts, the
@@ -270,25 +270,25 @@ Every device has an identity as described above, and every two devices have a se
 
 ```
 account digest = H(text(label("account")) || vec(account key))
-device list    = header || 06 || vec(account key) || i64(version) || i64(version of the first list after a restored backup, or of the first one)
+device list    = header || 06 || vec(account key) || i64(version) || i64(start)
                  || u16(number of devices) || identity digest for each
                  || u16(number of removed devices) || first 32 bytes of the identity digest for each || vec(signature)
 device ID      = u32 in the first 4 bytes of the identity digest, or 1 when it is 0
 ```
 
-The signature has the purpose `device-list` and covers everything before it. The version is the time of the change in milliseconds, or one more than the highest version that the device knows.
-Contacts compare safety numbers of accounts instead of devices.
+The signature has the purpose `device-list` and covers everything before it. The version is the time of the change in milliseconds, or one more than the version of the newest list that the device
+knows. The start is the version of the first list of the account. Contacts compare safety numbers of accounts instead of devices.
 
-Several devices can have the account key and change the list without knowing of each other, and a server can hide lists. So there can be two valid lists. These rules lead everybody to the same
-devices, in whatever order the lists arrive:
+Several devices can have the account key and change the list without knowing of each other, and a server can hide lists. So there can be several valid lists. Everybody computes the devices from all lists
+that they know. The result only depends on the lists, and not on the order in which they arrive, or on what happened before:
 
-- The devices are the ones in the list with the highest version. When two lists have the same version, the one with the higher hash counts.
-- A device that any valid list names as removed does not count, even when the other list is newer. It never comes back. To join the account again, it needs a new identity. A list names the last 256
-  removed devices.
-- A device that the newest list lacks, but that no list names as removed, was added in another list. It does not count for now, but the sessions with it are kept.
-- A device with the account key that knows such a second list signs a new one: with the devices of both, without the ones that either names as removed. It also does that when it is missing in the
-  newest list itself, as long as no list names it as removed.
-- When an account was restored from a backup, devices that are only in lists from before that are removed as well.
+- A list is newer when its start is higher, or its version when the start is the same, or its hash when both are the same.
+- The devices are the ones in all lists with the highest start, without those that any list names as removed. So a removed device never comes back. To join the account again, it needs a new identity.
+- Lists that say nothing that the newer ones do not say as well are forgotten. At most eight are kept.
+- A device with the account key that knows several lists signs a new one that says the same as all of them together. Then the others can be forgotten.
+- When an account is restored from a backup, its next list has a new start, which is its version. So earlier lists cannot add devices any more that the restoring device does not know. They can still
+  remove some. A device that somebody has added at the same time, without knowing of the new start, needs another link.
+- A list can name 256 removed devices. When there are more, the next list has a new start as well, and names none.
 
 The ID of a device follows from its identity, because two devices that count IDs up independently would give out the same one twice.
 
@@ -298,8 +298,10 @@ The ID of a device follows from its identity, because two devices that count IDs
 Devices send each other messages with the kind of content `03`:
 
 ```
-content data = binding || list ID of the recipient || opt(device list of the sender) || opt(device list of the recipient)
+content data = binding || state ID of the recipient || lists of the sender || lists of the recipient
                || u8(type) || [recipient of a copy] || vec(data)
+lists        = u8(0 to 8) || vec(device list) for each
+state ID     = first 16 bytes of H(list ID of the newest list || list ID of the next one || ...)
 list ID      = first 16 bytes of H(device list without its signature)
 binding      = first 32 bytes of H(text(label("account-binding")) || account digest of the sender || account digest of the recipient)
 recipient of a copy = 00, or 01 || text(name) || account digest || u8(verified)        (only with type 02)
@@ -312,16 +314,15 @@ which known account has sent it.
 
 The type is `01` for data, `02` for a copy to another device of the sender, and `03` for a sender key.
 
-The list ID tells the recipient which of its device lists is the newest one that the sender knows. The device list of the sender is part of every message to a device until this device has shown with
-the list ID that it has it. So a contact learns that a device was removed from the first message of any other device, even when the server does not tell. And when the sender knows that the recipient has
-an old list of its own account, it sends the newest one back, once for each message of the recipient. When it knows two lists of an account, every device of this account gets the second one once. So the
-server cannot hide from a device what has changed in its own account either, as long as it delivers messages between the device and a contact who knows it. The list of a message counts even when the rest
-is refused, because it is signed.
+The state ID tells the recipient which of its device lists the sender knows. The lists of the sender are part of every message to a device until this device has shown with the state ID that it knows the
+same. So a contact learns that a device was removed from the first message of any other device, even when the server does not tell. And when the lists in a message show that the sender knows something
+else about its own account, the answer contains the lists that the recipient of the message knows. This repeats until both know the same. So the server cannot hide from a device what has changed in its
+own account either, as long as it delivers messages between the device and a contact who knows it. The lists in a message count even when the rest is refused, because they are signed.
 
-A recipient rejects messages from devices that do not count according to these rules. It deletes its sessions with removed ones.
+A recipient rejects messages from devices that do not belong to the account according to these rules, and deletes its sessions with them.
 
-A copy tells whether the user has compared the safety number on the sending device. The recipient takes that over, but only until the sending device is removed from the account. A thief could have used
-it before the user removed it. For the same reason a device forgets the name of a contact that it only knows from a copy of a removed device. It keeps the session, and the user or the server has to
+A copy tells whether the user has compared the safety number on the sending device. The recipient takes that over, but only as long as the sending device belongs to the account. A thief could have used
+it before the user removed it. For the same reason a device forgets the name of a contact that it only knows from a copy of such a device. It keeps the session, and the user or the server has to
 confirm the name again.
 
 A bundle is only used when its identity is the one in the signed list. A server can therefore replace neither devices nor bundles, except for the account key at the first contact, which
@@ -332,9 +333,9 @@ account helps then, and the contacts have to compare the safety number again. De
 
 Sender keys belong to devices. The participant ID is `<first 16 bytes of the account digest in hexadecimal>-<device ID>`.
 
-A server can certify an account instead of an identity. Then the digest in the certificate is the one of the account, and the certificate contains the version of the device list that the server knew. A
-recipient who does not know the account refuses an older list: a removed device could otherwise introduce itself to new people with the last list that contains it, and with a certificate that it got
-from a message of another device.
+A server can certify an account instead of an identity. Then the digest in the certificate is the one of the account, and the certificate contains the start and the version of the device list that the
+server knew. A recipient who does not know the account does not accept an older list, and has to get the one of the server: a removed device could otherwise introduce itself to new people with the last
+list that contains it, and with a certificate that it got from a message of another device.
 
 ### Adding a device
 
@@ -344,11 +345,10 @@ The new device shows a QR code with its identity and a random secret, and anothe
 request  = header || 07 || IK || H(signing key) || secret (32)
 response = header || 08 || Enc(HKDF(secret, empty, label("device-link-key"), 32), label("device-link"),
                                vec(own account) || opt(private account key) || u32(number) || vec(contact) for each, identity digest)
-contact  = header || text(name) || account digest || opt(newest device list) || opt(other device list) || u8(verified)
+contact  = header || text(name) || account digest || lists || u8(verified)
            || opt(identity digest of the own device that reported the comparison) || opt(identity digest of the own device that reported the account)
            || opt(device list of another account with the name) || u8(1 when the devices have changed, and the application may not know it)
-           || u32(number) || (u32(device ID) || opt(ID of the own list that it has) || opt(ID of the list that it has sent) || u8(1 when it needs a list)) for each
-           || u32(number) || first 32 bytes of the identity digest of a removed device for each
+           || u32(number) || (u32(device ID) || state ID that it knows || u8(1 when it needs lists)) for each
 ```
 
 The own account has the same form as a contact, with an empty name.
@@ -366,9 +366,8 @@ content = i64(time in milliseconds) || vec(own account) || opt(private account k
 
 The recovery key is written in Crockford's Base32 with a checksum: the first three bytes of `H(text("Lucinda-2.0/recovery-key") || key)` follow the key.
 
-A backup contains no sessions, because an old session would use its keys again. The device that restores it signs a new device list. It combines the lists from the backup and from the server, and removes
-all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was removed since then. The new list also says that the account starts again with its
-version. So nobody accepts devices any more that were added after the backup, and that the restoring device does not know.
+A backup contains no sessions, because an old session would use its keys again. The device that restores it uses the lists from the backup and from the server, and signs a list with a new start. This
+removes all devices that the user does not confirm. So a server that gives an old list cannot bring back a device that was removed since then, or one that was added after the backup.
 
 ## Encryption without sessions
 

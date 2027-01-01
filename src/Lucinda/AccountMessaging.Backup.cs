@@ -60,7 +60,8 @@ namespace Lucinda
         /// </summary>
         /// <remarks>
         /// When the lost device had the key of the account, and somebody can unlock it, that person can still take the account back. Then <see cref="CreateAccount"/> is the only safe way, and the
-        /// contacts have to compare the safety number again.
+        /// contacts have to compare the safety number again. Contacts that the lost phone only knew from a device that is not kept are missing, see <see cref="RemoveDevice"/>. When another device has
+        /// added one without knowing of the restored account, the new one needs another link.
         /// </remarks>
         /// <param name="backup">The backup.</param>
         /// <param name="recoveryKey">The key that protects the backup.</param>
@@ -213,37 +214,46 @@ namespace Lucinda
             if (latestDevices != null)
             {
                 account = CryptoHelpers.ConstantTimeEquals(latestDevices.Verify(_suite).GetAccountDigest(_suite), account.AccountDigest)
-                    ? account.WithDevices(latestDevices)
+                    ? account.WithDevices([latestDevices])
                     : throw new ProtocolException(CryptoErrorCode.IdentityChanged, "The device list belongs to another account.");
             }
 
             uint[] wanted = [.. keptDevices ?? []];
-            DeviceEntry[] known = [.. account.CombinedDevices];
-            DeviceEntry[] kept = [.. known.Where(entry => wanted.Contains(entry.DeviceId))];
+            DeviceEntry[] kept = [.. account.Devices.Where(entry => wanted.Contains(entry.DeviceId))];
             if (wanted.Except(kept.Select(entry => entry.DeviceId)).Any())
             {
                 throw new ProtocolException(CryptoErrorCode.UnknownDevice, "A device that should be kept does not belong to the account.");
             }
 
             OwnAccount own = new(0, account, privateKey ?? throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The backup does not contain the key of the account."));
+            if (account.Account!.WasRemoved(identity.Digest))
+            {
+                throw new ProtocolException(CryptoErrorCode.InvalidArgument, "This device was removed from the account before. It needs an empty storage.");
+            }
+
             using (AsymmetricKeyPair accountKey = own.GetKeyPair())
             {
                 // Devices that only the server knows do not come back either, because the account starts again with this version.
-                long version = Math.Max(Now(), own.List.Version + 1);
-                IEnumerable<byte[]> removed = known.Where(entry => !kept.Contains(entry)).Select(entry => DeviceEntry.GetRemovedId(entry.IdentityDigest));
-                DeviceList list = DeviceList.Sign(_suite, accountKey, version, version, [.. kept, new DeviceEntry(identity.Digest)], account.Removed.Concat(removed)).Verify(_suite);
-                account = account.WithDevices(list) with { HasNewDevices = false };
+                AccountDevices devices = account.Account.Sign(_suite, accountKey, Now(), [.. kept, new DeviceEntry(identity.Digest)], startsAgain: true);
+                devices.Newest.Verify(_suite);
+                account = account.WithDevices(devices) with { HasNewDevices = false };
             }
 
-            uint deviceId = account.FindDevice(identity.Digest)
-                ?? throw new ProtocolException(CryptoErrorCode.InvalidArgument, "This device was removed from the account before. It needs an empty storage.");
             foreach (Contact contact in contacts)
             {
                 await CommitContact(contact).ConfigureAwait(false);
             }
 
-            await CommitOwn(own with { DeviceId = deviceId, Account = account }).ConfigureAwait(false);
-            await Clean(account).ConfigureAwait(false);
+            await CommitOwn(own with { DeviceId = DeviceEntry.GetDeviceId(identity.Digest), Account = account }).ConfigureAwait(false);
+            try
+            {
+                await Clean(account).ConfigureAwait(false);
+            }
+            catch (ProtocolException)
+            {
+                // The account is restored, and the application needs the result. What is left is done at the next start.
+            }
+
             return new RestoredBackup(createdAt, applicationData);
         }
     }

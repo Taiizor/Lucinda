@@ -105,9 +105,8 @@ namespace Lucinda
         }
 
         /// <summary>
-        /// Gets a value indicating whether the latest device list does not contain this device. It cannot send or receive any more. To use the account again, it needs an empty storage and a new
-        /// link. There is one exception: when two other devices have changed the list at the same time, one of the lists can lack a device that nobody has removed. Therefore check the list on the
-        /// server with <see cref="SetDevices(string?, DeviceList)"/> once more before the application deletes anything.
+        /// Gets a value indicating whether this device does not belong to its account any more: another one has removed it, or the account was restored from a backup without it. It cannot send or receive
+        /// any more. To use the account again, it needs an empty storage and a new link.
         /// </summary>
         public bool IsRemoved
         {
@@ -207,12 +206,13 @@ namespace Lucinda
         }
 
         /// <summary>
-        /// Adds a device to the account. Upload <see cref="GetDeviceList"/> afterwards. When the result gets lost, the method can be called again.
+        /// Adds a device to the account. Upload <see cref="GetDeviceList"/> afterwards, and call <see cref="UpdateGroup"/> for all groups, so that the new device gets their messages. When the result
+        /// gets lost, the method can be called again.
         /// </summary>
         /// <param name="linkRequest">The request, which has to come directly from the screen of the new device.</param>
         /// <param name="canManageDevices">
-        /// Whether the new device gets the key of the account as well. Then two devices can change the list. When they do it at the same time, there are two lists, until one of the devices gets
-        /// the other list from the server or with a message and combines both. Whoever steals and unlocks a device with this key can do everything that the user can, also after
+        /// Whether the new device gets the key of the account as well. Then two devices can change the list. When they do it at the same time, there are two lists, and both changes count. As soon as
+        /// one of the devices gets the other list, from the server or with a message, it combines them. Whoever steals and unlocks a device with this key can do everything that the user can, also after
         /// <see cref="RemoveDevice"/>. So only choose it for devices that are protected as well as the first one.
         /// </param>
         /// <returns>The encrypted response for the new device. It may travel through the server.</returns>
@@ -423,8 +423,9 @@ namespace Lucinda
         /// Returns the group session for a group identifier, or <c>null</c> when there is none. It is needed when group members send their sender keys.
         /// </param>
         /// <returns>
-        /// The message, or a failure. <see cref="CryptoErrorCode.UnknownSender"/> means that the account is unknown and has no certificate: use
-        /// <see cref="IdentifySender"/> and <see cref="SetDevices(string?, DeviceList)"/>, and receive the message again.
+        /// The message, or a failure. <see cref="CryptoErrorCode.UnknownSender"/> means that the account is unknown, and that its certificate is missing or newer than the device list in the message:
+        /// use <see cref="IdentifySender"/>, pass the list of the server to <see cref="SetDevices(string?, DeviceList)"/>, and receive the message again. After
+        /// <see cref="CryptoErrorCode.UnknownDevice"/>, get the lists of the contact and of the own account from the server and try it again as well: the device could be new.
         /// </returns>
         public CryptoResult<AccountMessage> Receive(byte[] message, Func<string, GroupSession?>? findGroup = null)
         {
@@ -461,20 +462,20 @@ namespace Lucinda
             return Read("Identifying the sender", () => Unwrap(_messaging.PeekAccountContent(Required(message, nameof(message)), (address, initiator, data) =>
             {
                 AccountContent content = AccountContent.Read(data);
-                DeviceList? devices = content.DeviceList?.Verify(_suite);
+                DeviceList[] lists = [.. content.SenderLists.Select(list => list.Verify(_suite))];
                 if (address != null)
                 {
                     (Contact? known, Contact sender, uint senderId) = UpdateSender(address, content, _nameless.GetValueOrDefault(DeviceAddress.Parse(address)?.Account ?? string.Empty));
                     return known == null
-                        ? new AccountSender(null, null, sender.List)
-                        : new AccountSender(new AccountDevice(sender.Name.Length == 0 ? null : sender.Name, senderId), null, devices);
+                        ? new AccountSender(null, null, sender.Account!.Newest)
+                        : new AccountSender(new AccountDevice(sender.Name.Length == 0 ? null : sender.Name, senderId), null, lists.FirstOrDefault());
                 }
 
-                (Contact? account, uint deviceId) = FindSender(initiator!, content, ref devices);
-                return new AccountSender(
-                    account == null ? null : new AccountDevice(account.Name.Length == 0 ? null : account.Name, deviceId),
-                    devices == null ? null : CertifiedName(initiator!, devices),
-                    devices);
+                (Contact? account, AccountDevices devices, uint deviceId) = FindSender(initiator!, content);
+                (string? certifiedName, bool isOutdated) = ReadCertificate(initiator!, devices);
+                return account == null
+                    ? new AccountSender(null, certifiedName, isOutdated ? null : devices.Newest)
+                    : new AccountSender(new AccountDevice(account.Name.Length == 0 ? null : account.Name, deviceId), certifiedName, lists.FirstOrDefault());
             })));
         }
 
@@ -487,16 +488,37 @@ namespace Lucinda
         /// </summary>
         /// <param name="group">The group session, whose local participant ID has to be <see cref="LocalAddress"/>.</param>
         /// <param name="contacts">The names of the contacts in the group, without the local user.</param>
-        /// <returns><c>true</c> when the members have changed.</returns>
+        /// <returns>
+        /// <c>true</c> when the members have changed, or a failure when a contact is unknown, or its devices are. Devices that were removed from a known account leave the group in this case as well.
+        /// </returns>
         public CryptoResult<bool> UpdateGroup(GroupSession group, IEnumerable<string> contacts)
         {
             return Read("Updating the group", () =>
             {
                 RequireOwnGroup(group);
-                HashSet<string> wanted = [.. Required(contacts, nameof(contacts)).Append(null).SelectMany(OtherDevices).Select(device => device.Address)];
-                string[] removed = [.. group.GetParticipants().Where(participant => !wanted.Contains(participant))];
+                HashSet<string> wanted = [];
+                ProtocolException? unknown = null;
+                foreach (string? contact in Required(contacts, nameof(contacts)).Append(null).ToArray())
+                {
+                    try
+                    {
+                        wanted.UnionWith(OtherDevices(contact).Select(device => device.Address));
+                    }
+                    catch (ProtocolException ex) when (contact != null)
+                    {
+                        unknown ??= ex;
+                    }
+                }
+
+                // A participant that nobody knows could belong to the unknown contact.
+                string[] removed = [.. group.GetParticipants().Where(participant => !wanted.Contains(participant) && (unknown == null || FindAccount(DeviceAddress.Parse(participant)?.Account ?? string.Empty) != null))];
                 string[] added = [.. wanted.Where(participant => !group.HasParticipant(participant))];
                 Array.ForEach(removed, participant => group.RemoveParticipant(participant));
+                if (unknown != null)
+                {
+                    throw unknown;
+                }
+
                 Array.ForEach(added, participant => Unwrap(group.AddParticipant(participant)));
                 return removed.Length + added.Length > 0;
             });
@@ -561,7 +583,7 @@ namespace Lucinda
             using AsymmetricKeyPair key = _suite.Signer.GenerateKeyPair();
             await CommitOwn(new OwnAccount(
                 DeviceEntry.GetDeviceId(identity.Digest),
-                Contact.Create(_suite, string.Empty, DeviceList.Create(_suite, key, identity, Now())),
+                Contact.Create(_suite, string.Empty, [DeviceList.Create(_suite, key, identity, Now())]),
                 [.. key.PrivateKey])).ConfigureAwait(false);
             return true;
         }
@@ -594,16 +616,15 @@ namespace Lucinda
             byte[] secret = reader.Raw(LinkSecretSize);
             reader.End();
 
-            if (own.Account.WasRemoved(identity.Digest))
+            if (own.Account.Account!.WasRemoved(identity.Digest))
             {
                 throw new ProtocolException(CryptoErrorCode.InvalidArgument, "The device was removed from the account before. It needs an empty storage and a new link request.");
             }
 
             if (own.Account.FindDevice(identity.Digest) == null)
             {
-                // A change that came with a message, and that the application does not know yet, stays marked.
-                Contact account = SignDevices(own, [.. own.Account.CombinedDevices, new DeviceEntry(identity.Digest)]);
-                own = own with { Account = account with { HasNewDevices = HasNews(own.Account) } };
+                // The change stays marked, so the application hears of it once more, and does not forget the groups.
+                own = own with { Account = SignDevices(own, [.. own.Account.Devices, new DeviceEntry(identity.Digest)]) };
                 await CommitOwn(own).ConfigureAwait(false);
                 await Clean(own.Account).ConfigureAwait(false);
             }
@@ -666,7 +687,7 @@ namespace Lucinda
                 contacts[i] = ReadContact(reader);
             }
 
-            return account.Name.Length == 0 && account.List != null
+            return account.Name.Length == 0 && account.Account != null
                 ? (account, privateKey, contacts)
                 : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The account has no device list.");
         }
@@ -674,7 +695,7 @@ namespace Lucinda
         private Contact ReadContact(WireReader reader)
         {
             Contact contact = Contact.Deserialize(_suite, reader.Vector());
-            return contact.List == null || CryptoHelpers.ConstantTimeEquals(contact.List.Verify(_suite).GetAccountDigest(_suite), contact.AccountDigest)
+            return contact.Account == null || contact.Account.Lists.All(list => CryptoHelpers.ConstantTimeEquals(list.Verify(_suite).GetAccountDigest(_suite), contact.AccountDigest))
                 ? contact
                 : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The device list of a contact belongs to another account.");
         }
@@ -689,13 +710,10 @@ namespace Lucinda
         }
 
         /// <summary>Signs the next version of the own device list. It also contains what other devices with the key of the account have changed.</summary>
-        private Contact SignDevices(OwnAccount own, DeviceEntry[] devices, params byte[][] removed)
+        private Contact SignDevices(OwnAccount own, IReadOnlyCollection<DeviceEntry> devices)
         {
-            DeviceList list = own.List;
-            long start = Math.Max(list.Start, own.Account.Other?.Start ?? 0);
-            long version = Math.Max(Now(), list.Version + 1);
             using AsymmetricKeyPair key = own.GetKeyPair();
-            return own.Account.WithDevices(DeviceList.Sign(_suite, key, version, start, devices, own.Account.Removed.Concat(removed)));
+            return own.Account.WithDevices(own.Account.Account!.Sign(_suite, key, Now(), devices));
         }
 
         private async ValueTask<bool> RemoveDeviceCore(uint deviceId)
@@ -706,11 +724,9 @@ namespace Lucinda
                 throw new ProtocolException(CryptoErrorCode.InvalidArgument, "A device cannot remove itself.");
             }
 
-            DeviceEntry[] devices = [.. own.Account.CombinedDevices];
-            DeviceEntry? removed = devices.FirstOrDefault(entry => entry.DeviceId == deviceId);
-            if (removed != null)
+            if (own.Account.FindIdentity(deviceId) != null)
             {
-                Contact next = SignDevices(own, [.. devices.Where(entry => entry != removed)], DeviceEntry.GetRemovedId(removed.IdentityDigest));
+                Contact next = SignDevices(own, [.. own.Account.Devices.Where(entry => entry.DeviceId != deviceId)]);
                 await CommitOwn(own with { Account = next }).ConfigureAwait(false);
             }
             else if (!own.Account.HasNewDevices)
@@ -731,17 +747,17 @@ namespace Lucinda
 
         private async ValueTask<bool> SetDevicesCore(string? contact, DeviceList devices)
         {
-            // A device that the list of another one lacks is not necessarily removed. So it has to accept the next list.
+            // A device that does not belong to the account any more can still find out what has happened.
             OwnAccount own = contact == null ? _own ?? RequireAccount() : RequireAccount();
             Required(devices, nameof(devices)).Verify(_suite);
             if (contact == null)
             {
-                return await TakeDevices(own.Account, own.Account.WithDevices(RequireOwnList(devices, own))).ConfigureAwait(false);
+                return await TakeDevices(own.Account, own.Account.WithDevices([RequireOwnList(devices, own)])).ConfigureAwait(false);
             }
 
             // The application has the name and the account from the server or from the user. It does not matter any more who has reported them first.
             Contact? previous = _contacts.GetValueOrDefault(Guarded.RequireName(contact, nameof(contact)));
-            Contact next = await FindOrCreate(contact, devices).ConfigureAwait(false);
+            Contact next = await FindOrCreate(contact, [devices]).ConfigureAwait(false);
             return await TakeDevices(previous, next.ReportedBy == null ? next : next with { ReportedBy = null }).ConfigureAwait(false);
         }
 
@@ -769,6 +785,8 @@ namespace Lucinda
                 return false;
             }
 
+            // The contact goes last, so the application can repeat this after an error.
+            await ForgetSessions(record.AccountDigest, null).ConfigureAwait(false);
             if (_storage != null)
             {
                 await _storage.Delete(ContactRecord, contact).ConfigureAwait(false);
@@ -780,7 +798,6 @@ namespace Lucinda
                 _names.Remove(DeviceAddress.AccountOf(record.AccountDigest));
             }
 
-            await ForgetSessions(record.AccountDigest, null).ConfigureAwait(false);
             return true;
         }
 
@@ -795,15 +812,15 @@ namespace Lucinda
         private async ValueTask<bool> AcceptNewAccountCore(string contact, string safetyNumber)
         {
             Contact previous = RequireContact(contact);
-            Contact next = Create(contact, RequirePending(previous)) with { IsVerified = true, HasNewDevices = true };
+            Contact next = Create(contact, [RequirePending(previous)]) with { IsVerified = true, HasNewDevices = true };
             RequireSafetyNumber(next.AccountDigest, safetyNumber);
             if (FindAccount(next.AccountDigest) is { } known)
             {
                 throw KnownUnder(known.Name);
             }
 
-            await CommitContact(next).ConfigureAwait(false);
             await ForgetSessions(previous.AccountDigest, null).ConfigureAwait(false);
+            await CommitContact(next).ConfigureAwait(false);
             return true;
         }
 
@@ -866,7 +883,7 @@ namespace Lucinda
             Contact? introduced = null;
             Contact? account = null;
             Contact ownAccount = own.Account;
-            (Contact Known, Contact Next)? learned = null;
+            List<(Contact Known, Contact Next)>? learned = null;
             CryptoResult<AccountMessage> received = await _messaging.ReceiveAccountContent(
                 Required(message, nameof(message)),
                 async (initiator, data) =>
@@ -882,15 +899,12 @@ namespace Lucinda
                     learned ??= LearnDevices(content);
                     (Contact? before, Contact after, uint deviceId) = UpdateSender(address, content, introduced);
                     bool isOwn = after.Name.Length == 0;
-                    if (content.RecipientList != null)
-                    {
-                        ownAccount = (isOwn ? after : ownAccount).WithDevices(RequireOwnList(content.RecipientList, own));
-                        after = isOwn ? ownAccount : after;
-                    }
-
-                    ownAccount = isOwn ? after : ownAccount;
+                    ownAccount = (isOwn ? after : ownAccount).WithDevices([.. content.RecipientLists.Select(list => RequireOwnList(list, own))]);
+                    after = isOwn ? ownAccount : after;
                     AccountDevice sender = new(isOwn ? null : after.Name, deviceId);
-                    byte[] identity = after.FindIdentity(deviceId)!;
+
+                    // The lists for the recipient could be the ones that remove the own device that has sent them.
+                    byte[] identity = after.FindIdentity(deviceId) ?? throw new ProtocolException(CryptoErrorCode.UnknownDevice, "The sending device was removed from the account.");
                     bool hasOwnNews = HasNews(ownAccount);
                     Func<AccountMessage> interpreted = await Interpret(sender, address, identity, content, before == null || (isOwn ? hasOwnNews : after.HasNewDevices), findGroup).ConfigureAwait(false);
                     Func<AccountMessage> complete = () => interpreted() with { OwnDevicesChanged = hasOwnNews };
@@ -917,12 +931,18 @@ namespace Lucinda
                     await TakeDevices(account, account!).ConfigureAwait(false);
                     await TakeDevices(_own!.Account, _own.Account).ConfigureAwait(false);
                 }
-                else if (learned is { } news && ReferenceEquals(FindAccount(news.Known.AccountDigest), news.Known))
+                else
                 {
-                    // The list is signed, so it is right although the rest of the message was refused, for example because the group does not know a new device yet. The change stays marked,
-                    // so the next message tells the application about it.
-                    await Commit(news.Next).ConfigureAwait(false);
-                    await Clean(news.Next).ConfigureAwait(false);
+                    // The lists are signed, so they are right although the rest of the message was refused, for example because the group is unknown. The change stays marked, so the next message
+                    // tells the application about it.
+                    foreach ((Contact known, Contact next) in learned ?? [])
+                    {
+                        if (ReferenceEquals(FindAccount(known.AccountDigest), known))
+                        {
+                            await Commit(next).ConfigureAwait(false);
+                            await Clean(next).ConfigureAwait(false);
+                        }
+                    }
                 }
             }
             catch (ProtocolException)
@@ -933,12 +953,21 @@ namespace Lucinda
             return Unwrap(received);
         }
 
-        /// <summary>Returns a contact before and after a message with a new device list of it, or <c>null</c> when the message contains nothing new about a known account.</summary>
-        private (Contact Known, Contact Next)? LearnDevices(AccountContent content)
+        /// <summary>Returns the known accounts that a message contains new device lists of, before and after it.</summary>
+        private List<(Contact Known, Contact Next)> LearnDevices(AccountContent content)
         {
-            Contact? known = content.DeviceList == null ? null : FindAccount(content.DeviceList.Verify(_suite).GetAccountDigest(_suite));
-            Contact? next = known?.WithDevices(content.DeviceList);
-            return known == null || ReferenceEquals(known, next) ? null : (known, next!);
+            List<(Contact Known, Contact Next)> learned = [];
+            foreach (IReadOnlyList<DeviceList> lists in new[] { content.SenderLists, content.RecipientLists }.Where(lists => lists.Count > 0))
+            {
+                Contact? known = FindAccount(lists[0].GetAccountDigest(_suite));
+                Contact? next = known?.WithDevices([.. lists.Select(list => list.Verify(_suite))]);
+                if (known != null && !ReferenceEquals(known, next))
+                {
+                    learned.Add((known, next!));
+                }
+            }
+
+            return learned;
         }
 
         // ---------- Receiving ----------
@@ -948,40 +977,48 @@ namespace Lucinda
         /// </summary>
         private async ValueTask<(Contact Account, uint DeviceId)> IdentifyDevice(SealedIdentity initiator, AccountContent content)
         {
-            DeviceList? devices = content.DeviceList?.Verify(_suite);
-            (Contact? account, uint deviceId) = FindSender(initiator, content, ref devices);
-            return (account ?? await FindOrCreate(
-                CertifiedName(initiator, devices!)
-                    ?? throw new ProtocolException(
-                        CryptoErrorCode.UnknownSender,
-                        "The sender is unknown. Choose a name with the help of IdentifySender, and pass it to SetDevices with the latest list from the server."),
-                devices!).ConfigureAwait(false), deviceId);
+            (Contact? account, AccountDevices devices, uint deviceId) = FindSender(initiator, content);
+            if (account != null)
+            {
+                return (account, deviceId);
+            }
+
+            (string? certifiedName, bool isOutdated) = ReadCertificate(initiator, devices);
+            return certifiedName != null && !isOutdated
+                ? (await FindOrCreate(certifiedName, devices.Lists).ConfigureAwait(false), deviceId)
+                : throw new ProtocolException(
+                    CryptoErrorCode.UnknownSender,
+                    "The sender is unknown, or its device list is outdated. Choose a name with the help of IdentifySender, and pass it to SetDevices with the latest list from the server.");
         }
 
         /// <summary>
         /// Finds the account that has written a first message to the local one. The message itself names both. The identity of the device alone is no proof, because every
         /// account can claim it.
         /// </summary>
-        /// <returns>The account, or <c>null</c> when only its device list is known, and the number of the device.</returns>
-        private (Contact? Account, uint DeviceId) FindSender(SealedIdentity initiator, AccountContent content, ref DeviceList? devices)
+        /// <returns>The account, or <c>null</c> when only its devices are known, its devices, and the number of the sending one.</returns>
+        private (Contact? Account, AccountDevices Devices, uint DeviceId) FindSender(SealedIdentity initiator, AccountContent content)
         {
             Contact? account;
-            devices ??= _nameless.Values.FirstOrDefault(candidate => content.IsFor(_suite, candidate.AccountDigest, _own!.Account.AccountDigest))?.List;
-            if (devices == null)
+            AccountDevices? devices;
+            if (content.SenderLists.Count > 0)
             {
-                account = _contacts.Values.Append(_own!.Account).FirstOrDefault(candidate => content.IsFor(_suite, candidate.AccountDigest, _own!.Account.AccountDigest))
-                    ?? throw new ProtocolException(CryptoErrorCode.UnknownSender, "The sender is unknown and the message has no device list, or it was written to another account.");
+                byte[] digest = content.SenderLists[0].GetAccountDigest(_suite);
+                DeviceList[] lists = [.. content.SenderLists.Select(list => list.Verify(_suite))];
+                RequireBinding(content, digest);
+                account = FindAccount(digest)?.WithDevices(lists);
+                devices = account?.Account ?? AccountDevices.Create(lists);
             }
             else
             {
-                byte[] digest = devices.GetAccountDigest(_suite);
-                RequireBinding(content, digest);
-                account = FindAccount(digest)?.WithDevices(devices);
+                bool IsSender(Contact candidate) => content.IsFor(_suite, candidate.AccountDigest, _own!.Account.AccountDigest);
+                account = _contacts.Values.Append(_own!.Account).FirstOrDefault(IsSender);
+                devices = (account ?? _nameless.Values.FirstOrDefault(IsSender))?.Account
+                    ?? throw new ProtocolException(CryptoErrorCode.UnknownSender, "The sender is unknown and the message has no device list, or it was written to another account.");
             }
 
-            uint deviceId = (account ?? Contact.Create(_suite, string.Empty, devices!)).FindDevice(initiator.Identity.Digest)
-                ?? throw new ProtocolException(CryptoErrorCode.UnknownDevice, "The sending device does not belong to the account, or was removed from it.");
-            return (account, deviceId);
+            uint deviceId = devices.FindDevice(initiator.Identity.Digest)
+                ?? throw new ProtocolException(CryptoErrorCode.UnknownDevice, "The sending device does not belong to the account, or not any more, or the newest device list is still unknown.");
+            return (account, devices, deviceId);
         }
 
         private void RequireBinding(AccountContent content, byte[] senderAccount)
@@ -1002,10 +1039,10 @@ namespace Lucinda
             Contact after = before ?? introduced
                 ?? throw new ProtocolException(CryptoErrorCode.UnknownSender, "The account of the sender is unknown.");
             RequireBinding(content, after.AccountDigest);
-            if (content.DeviceList != null)
+            if (content.SenderLists.Count > 0)
             {
-                after = CryptoHelpers.ConstantTimeEquals(content.DeviceList.GetAccountDigest(_suite), after.AccountDigest)
-                    ? after.WithDevices(content.DeviceList.Verify(_suite))
+                after = CryptoHelpers.ConstantTimeEquals(content.SenderLists[0].GetAccountDigest(_suite), after.AccountDigest)
+                    ? after.WithDevices([.. content.SenderLists.Select(list => list.Verify(_suite))])
                     : throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The device list belongs to another account.");
             }
 
@@ -1013,17 +1050,12 @@ namespace Lucinda
             byte[]? sender = _messaging.FindIdentity(address);
             if (after.FindIdentity(parsed.DeviceId) is not { } identity || (sender != null && !CryptoHelpers.ConstantTimeEquals(sender, identity)))
             {
-                throw new ProtocolException(CryptoErrorCode.UnknownDevice, "The sending device does not belong to its account any more, or not yet. Get the device list of the account from the server.");
+                throw new ProtocolException(CryptoErrorCode.UnknownDevice, "The sending device does not belong to the account, or not any more, or the newest device list is still unknown.");
             }
 
-            return (before, after.WithKnowledge(parsed.DeviceId, known =>
-            {
-                // A device that has an old list of its own account gets the new one with the next answer. It sends its list until this device shows that it knows the same one as the newest. The own
-                // devices get the newest list as the one of the sender.
-                byte[]? sent = content.DeviceList?.Id;
-                bool isOld = sent != null && after.Name.Length > 0 && !CryptoHelpers.ConstantTimeEquals(sent, after.List!.Id);
-                return new DeviceKnowledge(content.KnownList, sent, isOld || known.NeedsList);
-            }), parsed.DeviceId);
+            // The sender repeats its lists until this device shows that it knows the same. Then it gets the ones that it lacks. The own devices get them as the lists of the sender anyway.
+            bool needsLists = content.SenderLists.Count > 0 && after.Name.Length > 0 && !CryptoHelpers.ConstantTimeEquals(AccountDevices.Create(content.SenderLists).Id, after.Account!.Id);
+            return (before, after.WithKnowledge(parsed.DeviceId, new DeviceKnowledge(content.KnownState, needsLists)), parsed.DeviceId);
         }
 
         private async ValueTask<Func<AccountMessage>> Interpret(
@@ -1098,19 +1130,19 @@ namespace Lucinda
         /// </summary>
         private bool Counts(Contact contact)
         {
-            return contact.IsVerified && (contact.VerifiedBy == null || _own?.Account.WasRemoved(contact.VerifiedBy) == false);
+            return contact.IsVerified && (contact.VerifiedBy == null || _own?.Account.FindDevice(contact.VerifiedBy) != null);
         }
 
         /// <summary>
-        /// Returns the name that a server has certified for the account of a first message. The certificate also says which version of the device list the server knew. An older list would be
-        /// the one of a device that was removed since then, and wants to introduce itself to somebody who has never seen the account.
+        /// Returns the name that a server has certified for the account of a first message. The certificate also says which device list the server knew. An older list could be the one of a device that
+        /// was removed since then, and wants to introduce itself to somebody who has never seen the account.
         /// </summary>
-        private string? CertifiedName(SealedIdentity initiator, DeviceList devices)
+        private (string? Name, bool IsOutdated) ReadCertificate(SealedIdentity initiator, AccountDevices devices)
         {
             SenderCertificate? certificate = initiator.Certificate == null ? null : SenderCertificate.Read(initiator.Certificate);
-            return certificate?.Certifies(_suite, devices.GetAccountDigest(_suite), _options.SenderCertificateKeys, _options.Clock()) != true ? null
-                : certificate.DeviceListVersion <= devices.Version ? certificate.UserId
-                : throw new ProtocolException(CryptoErrorCode.UnknownDevice, "The device list is older than the certificate. The sender was probably removed from the account.");
+            return certificate?.Certifies(_suite, devices.Newest.GetAccountDigest(_suite), _options.SenderCertificateKeys, _options.Clock()) != true
+                ? (null, false)
+                : (certificate.UserId, !devices.Newest.IsNewerThan(certificate.DeviceList.Start, certificate.DeviceList.Version) && (devices.Newest.Start, devices.Newest.Version) != certificate.DeviceList);
         }
 
         // ---------- Sending ----------
@@ -1148,22 +1180,19 @@ namespace Lucinda
             }
 
             DeviceKnowledge? known = account.Knowledge.GetValueOrDefault(deviceId);
-            DeviceList? news = null;
-            if (known?.NeedsList == true)
+            bool needsLists = known?.NeedsLists == true;
+            if (needsLists)
             {
-                // When there are two lists, the second one follows with the next message. Once is enough until the device shows that it still has an old list.
-                bool isOld = known.SentList != null && contact.Length > 0 && !CryptoHelpers.ConstantTimeEquals(known.SentList, account.List!.Id);
-                news = isOld ? account.List : account.Other;
-                bool hasMore = isOld && account.Other != null && !CryptoHelpers.ConstantTimeEquals(known.SentList, account.Other.Id);
-                account = account.WithKnowledge(deviceId, before => before with { SentList = null, NeedsList = hasMore });
+                // Once is enough until the next message of the device shows that it still lacks something.
+                account = account.WithKnowledge(deviceId, known! with { NeedsLists = false });
                 await Commit(account).ConfigureAwait(false);
             }
 
             AccountContent content = new(
                 AccountContent.Bind(_suite, own.Account.AccountDigest, account.AccountDigest),
-                account.List!.Id,
-                CryptoHelpers.ConstantTimeEquals(known?.OwnList, own.List.Id) ? null : own.List,
-                news,
+                account.Account!.Id,
+                CryptoHelpers.ConstantTimeEquals(known?.KnownState, own.Account.Account!.Id) ? [] : own.Account.Account.Lists,
+                needsLists ? account.Account.Lists : [],
                 kind,
                 copied,
                 data);
@@ -1183,7 +1212,7 @@ namespace Lucinda
         {
             OwnAccount own = RequireAccount();
             Contact account = contact == null ? own.Account : RequireContact(contact);
-            return account.List != null
+            return account.Account != null
                 ? account
                 : throw new ProtocolException(CryptoErrorCode.NoSession, "The devices of the contact are unknown. Get the list from the server, and call SetDevices.");
         }
@@ -1283,9 +1312,9 @@ namespace Lucinda
         /// <summary>
         /// Returns the contact with the new device list. A different account under the same name is recorded, and the operation fails.
         /// </summary>
-        private async ValueTask<Contact> FindOrCreate(string name, DeviceList devices)
+        private async ValueTask<Contact> FindOrCreate(string name, IReadOnlyList<DeviceList> devices)
         {
-            byte[] digest = devices.GetAccountDigest(_suite);
+            byte[] digest = devices[0].GetAccountDigest(_suite);
             Contact? sameAccount = FindAccount(digest);
             if (sameAccount != null)
             {
@@ -1294,16 +1323,16 @@ namespace Lucinda
 
             if (_contacts.TryGetValue(name, out Contact? known))
             {
-                await CommitContact(known with { Pending = devices }).ConfigureAwait(false);
+                await CommitContact(known with { Pending = devices[0] }).ConfigureAwait(false);
                 throw new ProtocolException(CryptoErrorCode.IdentityChanged, "The contact has another account now. Compare the safety number before you accept it.");
             }
 
             return Create(name, devices);
         }
 
-        private Contact Create(string name, DeviceList devices)
+        private Contact Create(string name, IReadOnlyList<DeviceList> devices)
         {
-            return FindNameless(devices.GetAccountDigest(_suite)) is { } known ? (known with { Name = name }).WithDevices(devices) : Contact.Create(_suite, name, devices);
+            return FindNameless(devices[0].GetAccountDigest(_suite)) is { } known ? (known with { Name = name }).WithDevices(devices) : Contact.Create(_suite, name, devices);
         }
 
         private Contact? FindNameless(byte[] accountDigest)
@@ -1336,11 +1365,10 @@ namespace Lucinda
             return contact.HasNewDevices || HasToSign(contact);
         }
 
-        /// <summary>Tells whether this device has to combine two lists of the own account. It can also be missing in the newest one itself, as long as no list names it as removed.</summary>
+        /// <summary>Tells whether this device has to combine the lists of the own account.</summary>
         private bool HasToSign(Contact contact)
         {
-            return contact.Name.Length == 0 && contact.NeedsSignature && _own?.PrivateKey != null
-                && _messaging.LocalIdentity is { } identity && contact.CombinedDevices.Contains(new DeviceEntry(identity.Digest));
+            return contact.Name.Length == 0 && contact.Account!.CanBeCombined && _own?.PrivateKey != null && !IsRemovedFrom(_own with { Account = contact });
         }
 
         /// <summary>
@@ -1353,7 +1381,7 @@ namespace Lucinda
             if (HasToSign(contact))
             {
                 // Another device with the key of the account has changed the list without knowing the last change of this one, or the other way round.
-                contact = SignDevices(_own! with { Account = contact }, [.. contact.CombinedDevices]);
+                contact = SignDevices(_own! with { Account = contact }, contact.Devices);
             }
 
             await Commit(contact with { HasNewDevices = false }).ConfigureAwait(false);
@@ -1367,7 +1395,7 @@ namespace Lucinda
             await ForgetSessions(contact.AccountDigest, contact).ConfigureAwait(false);
             if (contact.Name.Length == 0)
             {
-                foreach (Contact reported in _contacts.Values.Where(other => other.ReportedBy != null && contact.WasRemoved(other.ReportedBy)).ToArray())
+                foreach (Contact reported in _contacts.Values.Where(other => other.ReportedBy != null && contact.FindDevice(other.ReportedBy) == null).ToArray())
                 {
                     await ForgetName(reported).ConfigureAwait(false);
                 }
@@ -1377,40 +1405,47 @@ namespace Lucinda
         private async ValueTask ForgetName(Contact contact)
         {
             string account = DeviceAddress.AccountOf(contact.AccountDigest);
-            Contact nameless = new(account, contact.AccountDigest, contact.List) { Other = contact.Other, Knowledge = contact.Knowledge, Removed = contact.Removed };
+            Contact? nameless = _messaging.ListPeers().Any(peer => DeviceAddress.Parse(peer)?.Account == account) ? new(account, contact.AccountDigest, contact.Account) { Knowledge = contact.Knowledge } : null;
             if (_storage != null)
             {
-                await _storage.Store(NamelessRecord, account, nameless.Serialize(_suite)).ConfigureAwait(false);
+                if (nameless != null)
+                {
+                    await _storage.Store(NamelessRecord, account, nameless.Serialize(_suite)).ConfigureAwait(false);
+                }
+
                 await _storage.Delete(ContactRecord, contact.Name).ConfigureAwait(false);
             }
 
             lock (_lock)
             {
-                _nameless[account] = nameless;
+                if (nameless != null)
+                {
+                    _nameless[account] = nameless;
+                }
+
                 _contacts.Remove(contact.Name);
                 _names.Remove(account);
             }
         }
 
         /// <summary>
-        /// Deletes the sessions with the devices that were removed from an account, or with all when there is no contact any more. One that the newest list lacks without naming it as removed
-        /// can come back, and then goes on with its session.
+        /// Deletes the sessions with the devices that do not belong to an account any more, or with all when there is no contact any more.
         /// </summary>
         private async ValueTask ForgetSessions(byte[] accountDigest, Contact? contact)
         {
             string account = DeviceAddress.AccountOf(accountDigest);
             foreach (string peer in _messaging.ListPeers())
             {
-                if (DeviceAddress.Parse(peer)?.Account == account && !CanComeBack(peer, contact))
+                if (DeviceAddress.Parse(peer)?.Account == account && !IsDevice(peer, contact))
                 {
                     Unwrap(await _messaging.ForgetPeerAsync(peer).ConfigureAwait(false));
                 }
             }
         }
 
-        private bool CanComeBack(string peer, Contact? contact)
+        private bool IsDevice(string peer, Contact? contact)
         {
-            return contact != null && _messaging.FindIdentity(peer) is { } identity && !contact.WasRemoved(identity);
+            return _messaging.FindIdentity(peer) is { } identity && contact?.FindDevice(identity) != null;
         }
 
         private bool CanSendTo(string address, string? contact)
@@ -1505,7 +1540,7 @@ namespace Lucinda
                 // A crash could have interrupted the deletion of sessions.
                 foreach (string peer in _messaging.ListPeers())
                 {
-                    if (DeviceAddress.Parse(peer) is { } address && !CanComeBack(peer, FindAccount(address.Account) ?? _nameless.GetValueOrDefault(address.Account)))
+                    if (DeviceAddress.Parse(peer) is { } address && !IsDevice(peer, FindAccount(address.Account) ?? _nameless.GetValueOrDefault(address.Account)))
                     {
                         Unwrap(await _messaging.ForgetPeerAsync(peer).ConfigureAwait(false));
                     }
@@ -1580,7 +1615,7 @@ namespace Lucinda
         /// <summary>The account of the local user as this device knows it. Immutable.</summary>
         private sealed record OwnAccount(uint DeviceId, Contact Account, byte[]? PrivateKey)
         {
-            public DeviceList List => Account.List!;
+            public DeviceList List => Account.Account!.Newest;
 
             /// <summary>Returns copies, because disposing the pair wipes both keys.</summary>
             public AsymmetricKeyPair GetKeyPair()

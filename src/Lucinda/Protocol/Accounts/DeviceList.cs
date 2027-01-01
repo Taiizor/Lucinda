@@ -21,7 +21,7 @@ namespace Lucinda.Protocol.Accounts
         /// <summary>The largest number of devices of one account.</summary>
         public const int MaxDevices = 100;
 
-        /// <summary>The number of removed devices that a list names. When there are more, the oldest ones are left out.</summary>
+        /// <summary>The number of removed devices that a list names. When there are more, the account starts again, see <see cref="Start"/>.</summary>
         internal const int MaxRemoved = 256;
         internal const int IdSize = 16;
 
@@ -30,6 +30,7 @@ namespace Lucinda.Protocol.Accounts
         private const int MaxKeySize = 8192;
         private readonly byte[] _signature;
         private byte[]? _id;
+        private bool _isVerified;
 
         private DeviceList(CipherSuite suite, byte[] accountKey, long version, long start, IReadOnlyList<DeviceEntry> entries, IReadOnlyList<byte[]> removed, byte[] signature)
         {
@@ -54,7 +55,7 @@ namespace Lucinda.Protocol.Accounts
         internal byte[] AccountKey { get; }
 
         /// <summary>
-        /// Gets the version at which the account has started again from a backup. Devices that are only in earlier lists do not belong to it any more, although nobody has removed them one by one.
+        /// Gets the version at which the account has started, or started again from a backup. Lists with a lower start cannot add devices any more, although nobody has removed them one by one.
         /// </summary>
         internal long Start { get; }
 
@@ -100,10 +101,23 @@ namespace Lucinda.Protocol.Accounts
         /// pass it to <see cref="AccountMessaging.SetDevices(string?, DeviceList)"/>.
         /// </summary>
         /// <param name="other">The other list, or <c>null</c> when there is none yet.</param>
-        /// <returns><c>true</c> when this list has a higher version. When both have the same one, everybody gets the same answer, but it has no meaning.</returns>
+        /// <returns>
+        /// <c>true</c> when the account has started again with this list or one before it, for example from a backup, or when this list has a higher version. When both are the same, everybody gets
+        /// the same answer, but it has no meaning.
+        /// </returns>
         public bool IsNewerThan(DeviceList? other)
         {
-            return other == null || Version > other.Version || (Version == other.Version && Id.AsSpan().SequenceCompareTo(other.Id) > 0);
+            if (other == null || (Start, Version) != (other.Start, other.Version))
+            {
+                return other == null || IsNewerThan(other.Start, other.Version);
+            }
+
+            return Id.AsSpan().SequenceCompareTo(other.Id) > 0;
+        }
+
+        internal bool IsNewerThan(long start, long version)
+        {
+            return Start > start || (Start == start && Version > version);
         }
 
         internal static DeviceList Read(byte[] data)
@@ -146,7 +160,7 @@ namespace Lucinda.Protocol.Accounts
         internal static DeviceList Sign(SuiteContext suite, AsymmetricKeyPair accountKey, long version, long start, IEnumerable<DeviceEntry> entries, IEnumerable<byte[]> removed)
         {
             DeviceEntry[] devices = [.. entries];
-            byte[][] gone = [.. removed.TakeLast(MaxRemoved)];
+            byte[][] gone = [.. removed];
             if (devices.Length > MaxDevices)
             {
                 throw new ProtocolException(CryptoErrorCode.InvalidArgument, $"An account can have at most {MaxDevices} devices.");
@@ -161,20 +175,14 @@ namespace Lucinda.Protocol.Accounts
         /// <summary>Fails when the list was not signed with the key of the account.</summary>
         internal DeviceList Verify(SuiteContext suite)
         {
-            return Suite == suite.Id && suite.Signer.Verify(AccountKey, SignaturePurpose, SignedPart(), _signature)
-                ? this
-                : throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The signature of the device list is invalid.");
+            _isVerified = _isVerified || (Suite == suite.Id && suite.Signer.Verify(AccountKey, SignaturePurpose, SignedPart(), _signature));
+            return _isVerified ? this : throw new ProtocolException(CryptoErrorCode.AuthenticationFailed, "The signature of the device list is invalid.");
         }
 
         /// <summary>Returns the value that identifies the account. Safety numbers are computed from it.</summary>
         internal byte[] GetAccountDigest(SuiteContext suite)
         {
             return suite.Id == Suite ? GetAccountFingerprint() : throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The account uses another cipher suite.");
-        }
-
-        internal bool HasSameContentAs(DeviceList? other)
-        {
-            return other != null && CryptoHelpers.ConstantTimeEquals(Id, other.Id);
         }
 
         private static int ReadCount(WireReader reader, int maximum)
@@ -185,7 +193,7 @@ namespace Lucinda.Protocol.Accounts
 
         private static void RequireConsistency(DeviceEntry[] entries, byte[][] removed)
         {
-            if (entries.Select(entry => entry.DeviceId).Distinct().Count() < entries.Length || entries.Any(entry => entry.IsIn(removed)))
+            if (entries.Select(entry => entry.DeviceId).Distinct().Count() < entries.Length || entries.Any(entry => removed.Any(id => entry.IdentityDigest.AsSpan(0, DeviceEntry.RemovedIdSize).SequenceEqual(id))))
             {
                 throw new ProtocolException(CryptoErrorCode.InvalidFormat, "The list contains a device twice, or one that was removed.");
             }
@@ -238,12 +246,6 @@ namespace Lucinda.Protocol.Accounts
         public static byte[] GetRemovedId(byte[] identityDigest)
         {
             return identityDigest[..RemovedIdSize];
-        }
-
-        /// <summary>Tells whether the device is one of the removed ones.</summary>
-        public bool IsIn(IEnumerable<byte[]> removed)
-        {
-            return removed.Any(id => IdentityDigest.AsSpan(0, RemovedIdSize).SequenceEqual(id));
         }
 
         public bool Equals(DeviceEntry? other)

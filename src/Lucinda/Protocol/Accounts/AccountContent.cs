@@ -34,19 +34,19 @@ namespace Lucinda.Protocol.Accounts
     /// Which account sends the message to which one, see <see cref="Bind"/>. Identities alone do not tell that: everybody can write the identity of somebody else into the
     /// own device list. Without this value Mallory could forward a message that Alice has sent to her to Bob, or Alice could take a message of Bob for one of Mallory.
     /// </param>
-    /// <param name="KnownList">The <see cref="Accounts.DeviceList.Id"/> of the newest device list of the recipient that the sender knows.</param>
-    /// <param name="DeviceList">The device list of the sender. It is part of every message until the recipient has shown with its <paramref name="KnownList"/> that it has it.</param>
-    /// <param name="RecipientList">
-    /// The device list of the recipient, when its last message has shown that it has an old one. So a server cannot hide from a device what its own account has changed.
+    /// <param name="KnownState">The <see cref="AccountDevices.Id"/> of what the sender knows about the devices of the recipient.</param>
+    /// <param name="SenderLists">The device lists of the sender. They are part of every message until the recipient has shown with its <paramref name="KnownState"/> that it knows the same.</param>
+    /// <param name="RecipientLists">
+    /// The device lists of the recipient, when its last message has shown that it knows something else. So a server cannot hide from a device what its own account has changed.
     /// </param>
     /// <param name="Kind">The kind of the data.</param>
     /// <param name="Recipient">To whom a copied message was sent, or <c>null</c> when it was only meant for the own devices.</param>
     /// <param name="Data">The data.</param>
     internal sealed record AccountContent(
         byte[] Binding,
-        byte[] KnownList,
-        DeviceList? DeviceList,
-        DeviceList? RecipientList,
+        byte[] KnownState,
+        IReadOnlyList<DeviceList> SenderLists,
+        IReadOnlyList<DeviceList> RecipientLists,
         AccountContentKind Kind,
         CopiedRecipient? Recipient,
         byte[] Data)
@@ -70,7 +70,10 @@ namespace Lucinda.Protocol.Accounts
         public byte[] ToBytes()
         {
             using WireWriter writer = new();
-            writer.Raw(Binding).Raw(KnownList).Optional(DeviceList?.ToBytes()).Optional(RecipientList?.ToBytes()).Byte((byte)Kind);
+            writer.Raw(Binding).Raw(KnownState);
+            AccountDevices.WriteLists(writer, SenderLists);
+            AccountDevices.WriteLists(writer, RecipientLists);
+            writer.Byte((byte)Kind);
             if (Kind == AccountContentKind.Copy)
             {
                 writer.Bool(Recipient != null);
@@ -87,9 +90,9 @@ namespace Lucinda.Protocol.Accounts
         {
             WireReader reader = new(data);
             byte[] binding = reader.Raw(BindingSize);
-            byte[] knownList = reader.Raw(DeviceList.IdSize);
-            byte[]? list = reader.Optional();
-            byte[]? recipientList = reader.Optional();
+            byte[] knownState = reader.Raw(DeviceList.IdSize);
+            DeviceList[] senderLists = AccountDevices.ReadLists(reader);
+            DeviceList[] recipientLists = AccountDevices.ReadLists(reader);
             AccountContentKind kind = (AccountContentKind)reader.Byte();
             if (kind is not (AccountContentKind.Data or AccountContentKind.Copy or AccountContentKind.GroupKey))
             {
@@ -101,9 +104,9 @@ namespace Lucinda.Protocol.Accounts
                 : null;
             AccountContent content = new(
                 binding,
-                knownList,
-                list == null ? null : DeviceList.Read(list),
-                recipientList == null ? null : DeviceList.Read(recipientList),
+                knownState,
+                senderLists,
+                recipientLists,
                 kind,
                 recipient,
                 reader.Vector());

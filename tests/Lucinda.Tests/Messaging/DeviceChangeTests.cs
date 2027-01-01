@@ -74,20 +74,23 @@ namespace Lucinda.Tests.Messaging
             bob.SetDevices("alice", phoneFirst ? withLaptop : withBrowser).Ok();
             bob.SetDevices("alice", phoneFirst ? withBrowser : withLaptop).Ok();
 
-            // The laptop is not in the newest list, but it is not removed for good either.
+            // The laptop is not in the newest list, but nobody has removed it. So everybody who knows both lists goes on with it, before they are combined.
+            uint[] all = [.. new[] { phone, tablet, laptop, browser }.Select(device => device.DeviceId).OrderBy(item => item)];
+            Assert.Equal(all, bob.GetDevicesWithoutSession("alice").Ok().Select(device => device.DeviceId).OrderBy(item => item));
             laptop.SetDevices(null, withBrowser).Ok();
-            Assert.False(laptop.HasAccount);
+            Assert.True(laptop.HasAccount);
+            Assert.Equal(3, laptop.GetDevicesWithoutSession(null).Ok().Count);
             Assert.True(phone.SetDevices(null, withBrowser).Ok());
             DeviceList combined = phone.GetDeviceList().Ok();
-            Assert.Equal(new[] { phone, tablet, laptop, browser }.Select(device => device.DeviceId).OrderBy(item => item), combined.Devices.OrderBy(item => item));
+            Assert.Equal(all, combined.Devices.OrderBy(item => item));
             foreach (AccountMessaging device in new[] { tablet, laptop, browser })
             {
-                Assert.True(device.SetDevices(null, combined).Ok());
+                device.SetDevices(null, combined).Ok();
                 Assert.True(device.HasAccount);
                 Assert.Equal(combined.Id, device.GetDeviceList().Ok().Id);
             }
 
-            Assert.True(bob.SetDevices("alice", combined).Ok());
+            Assert.False(bob.SetDevices("alice", combined).Ok());
             network.Upload("alice", phone);
             network.Upload("alice", laptop);
             network.Introduce(laptop, "bob", withSessions: false);
@@ -215,10 +218,10 @@ namespace Lucinda.Tests.Messaging
 
             // Another device with the account key, which has an old list, adds the removed devices.
             IReadOnlyList<AccountDevice> others = device.GetDevicesWithoutSession(null).Ok();
-            Assert.True(device.SetDevices(null, AccountNetwork.SignWith(device, stolenIdentity)).Ok());
+            device.SetDevices(null, AccountNetwork.SignWith(device, stolenIdentity)).Ok();
             Assert.Equal(others, device.GetDevicesWithoutSession(null).Ok());
             Assert.DoesNotContain(stolen.DeviceId, device.GetDeviceList().Ok().Devices);
-            Assert.True(device.SetDevices("bob", AccountNetwork.SignWith(bob, laptopOfBob.Messaging.LocalIdentity!.Digest)).Ok());
+            Assert.False(device.SetDevices("bob", AccountNetwork.SignWith(bob, laptopOfBob.Messaging.LocalIdentity!.Digest)).Ok());
             Assert.Equal([new AccountDevice("bob", bob.DeviceId)], device.GetDevicesWithoutSession("bob").Ok());
         }
 
@@ -242,11 +245,14 @@ namespace Lucinda.Tests.Messaging
             Assert.True(bob.SetDevices("alice", first).Ok());
             Assert.Equal([new AccountDevice("alice", restored.DeviceId)], bob.GetDevicesWithoutSession("alice").Ok());
 
-            // As soon as the phone hears of the browser, it signs that the browser is out. So another device with the key of the account cannot bring it back by mistake.
-            Assert.True(restored.SetDevices(null, withBrowser).Ok());
-            Assert.Equal([restored.DeviceId], restored.GetDeviceList().Ok().Devices);
-            Assert.Equal(2, restored.GetDeviceList().Ok().Removed.Count);
+            // Nobody takes the earlier list into account any more.
+            Assert.False(restored.SetDevices(null, withBrowser).Ok());
+            Assert.Equal(first.Id, restored.GetDeviceList().Ok().Id);
             Assert.False(bob.SetDevices("alice", withBrowser).Ok());
+            AccountMessaging carol = network.CreateAccount("carol");
+            carol.SetDevices("alice", withBrowser).Ok();
+            Assert.True(carol.SetDevices("alice", first).Ok());
+            Assert.Equal([new AccountDevice("alice", restored.DeviceId)], carol.GetDevicesWithoutSession("alice").Ok());
             browser.SetDevices(null, restored.GetDeviceList().Ok()).Ok();
             Assert.True(browser.IsRemoved);
         }
@@ -263,6 +269,8 @@ namespace Lucinda.Tests.Messaging
             phone.RemoveDevice(number).Ok();
             phone.AddDevice(request).Fails(CryptoErrorCode.InvalidArgument);
             Assert.False(phone.RemoveDevice(number).Ok());
+            using RecoveryKey key = RecoveryKey.Generate();
+            laptop.RestoreBackup(phone.CreateBackup(key).Ok(), key, null).Fails(CryptoErrorCode.InvalidArgument);
         }
 
         [Fact]
@@ -274,12 +282,12 @@ namespace Lucinda.Tests.Messaging
             byte[] backup = phone.CreateBackup(key).Ok();
             using AsymmetricKeyPair accountKey = phone.GetAccountKey();
             DeviceEntry[] many = [.. Enumerable.Range(1, 100).Select(i => new DeviceEntry([(byte)i, .. new byte[63]]))];
-            long version = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            (long version, long start) = (DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds(), phone.GetDeviceList().Ok().Start);
             SuiteContext suite = phone.Messaging.Suite;
-            DeviceList full = DeviceList.Sign(suite, accountKey, version, 0, many, []);
-            Assert.Throws<ProtocolException>(() => DeviceList.Sign(suite, accountKey, version, 0, [.. many, new DeviceEntry(new byte[64])], []));
-            Assert.Throws<ProtocolException>(() => DeviceList.Sign(suite, accountKey, version, 0, [many[0], many[0]], []));
-            Assert.Throws<ProtocolException>(() => DeviceList.Sign(suite, accountKey, version, 0, many, [DeviceEntry.GetRemovedId(many[3].IdentityDigest)]));
+            DeviceList full = DeviceList.Sign(suite, accountKey, version, start, many, []);
+            Assert.Throws<ProtocolException>(() => DeviceList.Sign(suite, accountKey, version, start, [.. many, new DeviceEntry(new byte[64])], []));
+            Assert.Throws<ProtocolException>(() => DeviceList.Sign(suite, accountKey, version, start, [many[0], many[0]], []));
+            Assert.Throws<ProtocolException>(() => DeviceList.Sign(suite, accountKey, version, start, many, [DeviceEntry.GetRemovedId(many[3].IdentityDigest)]));
             AccountMessaging device = network.CreateDevice();
             device.RestoreBackup(backup, key, full, full.Devices).Fails(CryptoErrorCode.InvalidArgument);
             device.RestoreBackup(backup, key, full, full.Devices.Take(99)).Ok();
@@ -325,9 +333,60 @@ namespace Lucinda.Tests.Messaging
             stolen.SenderCertificate = phone.SenderCertificate;
             stolen.InitializeSession("carol", carol.DeviceId, network.BundleOf("carol", 1)).Ok();
             byte[] message = MessageFor(stolen.Send("carol", "It is me, Alice"u8.ToArray()).Ok(), "carol", carol.DeviceId);
-            carol.IdentifySender(message).Fails(CryptoErrorCode.UnknownDevice);
-            carol.Receive(message).Fails(CryptoErrorCode.UnknownDevice);
+
+            // The certificate says that the list is outdated. So Carol needs the one of the server, and finds out that the laptop is gone.
+            carol.Receive(message).Fails(CryptoErrorCode.UnknownSender);
             Assert.Empty(carol.ListContacts());
+            Assert.Equal(new AccountSender(null, "alice", null), carol.IdentifySender(message).Ok());
+            carol.SetDevices("alice", network.DevicesOf("alice")).Ok();
+            carol.Receive(message).Fails(CryptoErrorCode.UnknownDevice);
+            carol.IdentifySender(message).Fails(CryptoErrorCode.UnknownDevice);
+        }
+
+        /// <summary>The account was restored by a phone whose clock is behind. The list of the stolen laptop has a higher version, but it is from before.</summary>
+        [Fact]
+        public void RemovedDevice_CannotUseAListFromBeforeTheRestore()
+        {
+            using AccountNetwork network = new();
+            AccountMessaging phone = network.CreateAccount("alice");
+            using RecoveryKey key = RecoveryKey.Generate();
+            byte[] backup = phone.CreateBackup(key).Ok();
+            AccountMessaging stolen = network.LinkDevice("alice", phone);
+            DeviceList later = AccountNetwork.SignWith(phone, [1, .. new byte[63]]);
+            stolen.SetDevices(null, later).Ok();
+            AccountMessaging restored = network.CreateDevice();
+            restored.RestoreBackup(backup, key, null).Ok();
+            Assert.True(restored.GetDeviceList().Ok().Version < later.Version);
+            network.Upload("alice", restored);
+            AccountMessaging carol = network.CreateAccount("carol");
+            network.Introduce(stolen, "carol", withSessions: false);
+            stolen.SenderCertificate = restored.SenderCertificate;
+            stolen.InitializeSession("carol", carol.DeviceId, network.BundleOf("carol", 1)).Ok();
+            byte[] message = MessageFor(stolen.Send("carol", [1]).Ok(), "carol", carol.DeviceId);
+            carol.Receive(message).Fails(CryptoErrorCode.UnknownSender);
+            Assert.Null(carol.IdentifySender(message).Ok().Devices);
+        }
+
+        /// <summary>The same can happen to an honest device that has not asked the server for some time.</summary>
+        [Fact]
+        public void OutdatedDevice_CanIntroduceItselfWithTheHelpOfTheServer()
+        {
+            using AccountNetwork network = new();
+            AccountMessaging phone = network.CreateAccount("alice");
+            AccountMessaging tablet = network.LinkDevice("alice", phone);
+            AccountMessaging carol = network.CreateAccount("carol");
+            Wait(phone);
+            Link(network, phone);
+            network.Upload("alice", phone);
+            tablet.SenderCertificate = phone.SenderCertificate;
+            network.Introduce(tablet, "carol", withSessions: false);
+            tablet.InitializeSession("carol", carol.DeviceId, network.BundleOf("carol", 1)).Ok();
+            byte[] message = MessageFor(tablet.Send("carol", [1]).Ok(), "carol", carol.DeviceId);
+            carol.Receive(message).Fails(CryptoErrorCode.UnknownSender);
+            string name = carol.IdentifySender(message).Ok().CertifiedName!;
+            carol.SetDevices(name, network.DevicesOf(name)).Ok();
+            Assert.Equal(new AccountDevice("alice", tablet.DeviceId), carol.IdentifySender(message).Ok().Sender);
+            Assert.Equal([1], carol.Receive(message).Ok().Data);
         }
 
         /// <summary>The user accepts a new account, for example because the old one was stolen with the phone. The old one must not stay in the groups.</summary>
@@ -343,7 +402,9 @@ namespace Lucinda.Tests.Messaging
             alice.UpdateGroup(group, ["bob"]).Ok();
             AccountMessaging newBob = later.CreateAccount("bob");
             alice.SetDevices("bob", later.DevicesOf("bob")).Fails(CryptoErrorCode.IdentityChanged);
+            Assert.Single(alice.Messaging.ListPeers());
             alice.AcceptNewAccount("bob", alice.GetPendingSafetyNumber("bob").Ok()).Ok();
+            Assert.Empty(alice.Messaging.ListPeers());
             alice.SendGroupKey(group).Fails(CryptoErrorCode.UnknownDevice);
             Assert.True(alice.SetDevices("bob", later.DevicesOf("bob")).Ok());
             Assert.False(alice.SetDevices("bob", later.DevicesOf("bob")).Ok());
@@ -437,7 +498,7 @@ namespace Lucinda.Tests.Messaging
             Assert.False(tablet.SetDevices(null, phone.GetDeviceList().Ok()).Ok());
         }
 
-        /// <summary>Bob knows two lists, and the watch has an older one than both. It gets one with each of the next two messages, also when the first attempt to tell it gets lost.</summary>
+        /// <summary>Bob knows two lists, and the watch has an older one than both. Bob tells it until it shows that it knows both as well, whatever gets lost.</summary>
         [Fact]
         public void Contact_TellsADeviceBothLists()
         {
@@ -459,13 +520,19 @@ namespace Lucinda.Tests.Messaging
             bob.SetDevices("alice", tablet.GetDeviceList().Ok()).Ok();
             bob.SetDevices("alice", phone.GetDeviceList().Ok()).Ok();
 
-            // This one gets lost.
-            Assert.NotEqual(normal, Send().Length);
-            watch.Receive(Send()).Ok();
-            bob.Receive(MessageFor(watch.Send("bob", [1]).Ok(), "bob", bob.DeviceId)).Ok();
-            byte[][] answers = [Send(), Send(), Send()];
-            Assert.Equal([false, false, true], answers.Select(answer => answer.Length == normal));
-            Assert.Equal([true, true, false], answers.Select(answer => watch.Receive(answer).Ok().OwnDevicesChanged));
+            List<(bool BobTells, bool WatchTells)> sizes = [];
+            for (int i = 0; i < 5; i++)
+            {
+                // The first answer with the lists gets lost.
+                byte[] answer = Send();
+                bool hasNews = i != 1 && watch.Receive(answer).Ok().OwnDevicesChanged;
+                Assert.Equal(i == 2, hasNews);
+                byte[] message = MessageFor(watch.Send("bob", [1]).Ok(), "bob", bob.DeviceId);
+                bob.Receive(message).Ok();
+                sizes.Add((answer.Length > normal, message.Length > normal));
+            }
+
+            Assert.Equal([(false, true), (true, true), (true, false), (false, false), (false, false)], sizes);
             Assert.Equal(
                 new[] { phone, tablet, browser }.Select(device => device.DeviceId).OrderBy(item => item),
                 watch.GetDevicesWithoutSession(null).Ok().Select(device => device.DeviceId).OrderBy(item => item));
@@ -494,14 +561,14 @@ namespace Lucinda.Tests.Messaging
 
             async Task Send(DeviceList recipientList, CryptoErrorCode error)
             {
-                AccountContent content = new(binding, new byte[16], null, recipientList, AccountContentKind.Data, null, [1]);
+                AccountContent content = new(binding, new byte[16], [], [recipientList], AccountContentKind.Data, null, [1]);
                 alice.Receive((await mallory.Messaging.SendAccountContent(alice.LocalAddress, content.ToBytes())).Ok()).Fails(error);
             }
         }
 
         /// <summary>
-        /// The phone was restored from a backup, and does not know the browser. The tablet changes the list without knowing of that. After both lists are combined, the account still has the new start, so
-        /// an old list of Bob cannot bring the browser back.
+        /// The phone was restored from a backup, and does not know the browser. The tablet adds the watch and removes the laptop without knowing of that. The removal counts, but the watch needs a new link,
+        /// because nobody can tell it from the browser. Everybody agrees on that, in whatever order the lists arrive.
         /// </summary>
         [Theory]
         [InlineData(false)]
@@ -511,40 +578,52 @@ namespace Lucinda.Tests.Messaging
             using AccountNetwork network = new();
             AccountMessaging phone = network.CreateAccount("alice");
             AccountMessaging tablet = network.LinkDevice("alice", phone, canManageDevices: true);
+            AccountMessaging laptop = Link(network, phone);
             DeviceList withTablet = phone.GetDeviceList().Ok();
             using RecoveryKey key = RecoveryKey.Generate();
             byte[] backup = phone.CreateBackup(key).Ok();
             AccountMessaging browser = Link(network, phone);
-            AccountMessaging bob = network.CreateAccount("bob");
-            bob.SetDevices("alice", phone.GetDeviceList().Ok()).Ok();
+            DeviceList withBrowser = phone.GetDeviceList().Ok();
+            tablet.SetDevices(null, withBrowser).Ok();
             Wait(phone);
             AccountMessaging restored = network.CreateDevice();
-            restored.RestoreBackup(backup, key, withTablet, [tablet.DeviceId]).Ok();
+            restored.RestoreBackup(backup, key, withTablet, [tablet.DeviceId, laptop.DeviceId]).Ok();
             Wait(restored);
+            DeviceList restart = restored.GetDeviceList().Ok();
             AccountMessaging watch = Link(network, tablet);
-
-            // The newest list does not contain the restored phone. But it has the key of the account, and nobody has removed it.
+            tablet.RemoveDevice(laptop.DeviceId).Ok();
+            DeviceList unaware = tablet.GetDeviceList().Ok();
             if (isTabletFirst)
             {
-                tablet.SetDevices(null, restored.GetDeviceList().Ok()).Ok();
+                Assert.True(tablet.SetDevices(null, restart).Ok());
                 restored.SetDevices(null, tablet.GetDeviceList().Ok()).Ok();
             }
             else
             {
-                restored.SetDevices(null, tablet.GetDeviceList().Ok()).Ok();
+                Assert.True(restored.SetDevices(null, unaware).Ok());
+                tablet.SetDevices(null, restored.GetDeviceList().Ok()).Ok();
             }
 
-            Link(network, restored);
-            bob.SetDevices("alice", restored.GetDeviceList().Ok()).Ok();
-            Assert.DoesNotContain(new AccountDevice("alice", browser.DeviceId), bob.GetDevicesWithoutSession("alice").Ok());
-            Assert.Contains(new AccountDevice("alice", watch.DeviceId), bob.GetDevicesWithoutSession("alice").Ok());
+            uint[] expected = [.. new[] { restored, tablet }.Select(device => device.DeviceId).OrderBy(id => id)];
+            Assert.Equal(expected, restored.GetDeviceList().Ok().Devices.OrderBy(id => id));
+            Assert.Equal(restored.GetDeviceList().Ok().Id, tablet.GetDeviceList().Ok().Id);
+            DeviceList[] lists = [withBrowser, restart, unaware, restored.GetDeviceList().Ok()];
+            for (int i = 0; i < 2; i++)
+            {
+                AccountMessaging contact = network.CreateAccount($"contact {i}");
+                foreach (DeviceList list in i == 0 ? lists : Enumerable.Reverse(lists))
+                {
+                    contact.SetDevices("alice", list).Ok();
+                }
 
-            // Bob has nothing to tell them, and the browser stays out.
-            network.Introduce(restored, "bob", withSessions: false);
-            Talk(restored, "bob", bob, "alice");
-            Talk(restored, "bob", bob, "alice");
-            Assert.DoesNotContain(browser.DeviceId, restored.GetDeviceList().Ok().Devices);
-            Assert.Equal(4, restored.GetDeviceList().Ok().Devices.Count);
+                Assert.Equal(expected, contact.GetDevicesWithoutSession("alice").Ok().Select(device => device.DeviceId).OrderBy(id => id));
+            }
+
+            Assert.All(new[] { browser, watch, laptop }, device =>
+            {
+                device.SetDevices(null, restored.GetDeviceList().Ok()).Ok();
+                Assert.True(device.IsRemoved);
+            });
         }
 
         /// <summary>Two lists before the backup is restored: the one of the server lacks the laptop, and the backup lacks the browser. The user has both devices, and keeps them.</summary>
@@ -656,7 +735,7 @@ namespace Lucinda.Tests.Messaging
             {
                 byte[] own = phone.GetDeviceList().Ok().GetAccountFingerprint();
                 CopiedRecipient recipient = new(name, account.GetAccountFingerprint(), false);
-                AccountContent copy = new(AccountContent.Bind(phone.Messaging.Suite, own, own), new byte[16], stolen.GetDeviceList().Ok(), null, AccountContentKind.Copy, recipient, [1]);
+                AccountContent copy = new(AccountContent.Bind(phone.Messaging.Suite, own, own), new byte[16], [stolen.GetDeviceList().Ok()], [], AccountContentKind.Copy, recipient, [1]);
                 phone.Receive((await stolen.Messaging.SendAccountContent(phone.LocalAddress, copy.ToBytes())).Ok()).Ok();
             }
         }
@@ -692,7 +771,7 @@ namespace Lucinda.Tests.Messaging
             phone.Send("bob", [1]).Fails(CryptoErrorCode.NoSession);
         }
 
-        /// <summary>The contact is deleted first, and then the sessions with its devices.</summary>
+        /// <summary>The sessions are deleted first, and then the contact. So the application can repeat it after an error.</summary>
         [Fact]
         public void Crash_LeavesNoSessionsOfADeletedContact()
         {
@@ -710,8 +789,16 @@ namespace Lucinda.Tests.Messaging
             foreach (TestStorage crash in crashes)
             {
                 using AccountMessaging restarted = network.CreateDevice(crash);
-                Assert.Equal(2 * restarted.ListContacts().Count, restarted.Messaging.ListPeers().Count);
+                Assert.True(restarted.ListContacts().Count == 1 || restarted.Messaging.ListPeers().Count == 0);
             }
+
+            network.Introduce(alice, "bob");
+            storage.StaysFull = true;
+            storage.WritesUntilFailure = 3;
+            alice.RemoveContact("bob").Fails(CryptoErrorCode.StorageFailed);
+            storage.WritesUntilFailure = int.MaxValue;
+            Assert.True(alice.RemoveContact("bob").Ok());
+            Assert.Empty(alice.Messaging.ListPeers());
         }
 
         /// <summary>The list arrives with a message, and the computer fails at any point while it is processed.</summary>
@@ -877,9 +964,27 @@ namespace Lucinda.Tests.Messaging
             async Task Report(string name, AccountMessaging contact)
             {
                 CopiedRecipient recipient = new(name, contact.GetDeviceList().Ok().GetAccountFingerprint(), true);
-                AccountContent copy = new(AccountContent.Bind(phone.Messaging.Suite, own, own), new byte[16], stolen.GetDeviceList().Ok(), null, AccountContentKind.Copy, recipient, [1]);
+                AccountContent copy = new(AccountContent.Bind(phone.Messaging.Suite, own, own), new byte[16], [stolen.GetDeviceList().Ok()], [], AccountContentKind.Copy, recipient, [1]);
                 Assert.Equal(name, phone.Receive((await stolen.Messaging.SendAccountContent(phone.LocalAddress, copy.ToBytes())).Ok()).Ok().SentTo);
             }
+        }
+
+        /// <summary>The phone knows Bob from the server, and only the comparison from a laptop that is stolen later.</summary>
+        [Fact]
+        public void Verification_OfAStolenDevice_DoesNotCount()
+        {
+            using AccountNetwork network = new();
+            AccountMessaging phone = network.CreateAccount("alice");
+            AccountMessaging stolen = network.LinkDevice("alice", phone);
+            network.CreateAccount("bob");
+            network.Introduce(phone, "bob", withSessions: false);
+            network.Introduce(stolen, "bob");
+            stolen.VerifySafetyNumber("bob", stolen.GetSafetyNumber("bob").Ok()).Ok();
+            phone.Receive(MessageFor(stolen.Send("bob", [1]).Ok(), null, phone.DeviceId)).Ok();
+            Assert.True(phone.IsVerified("bob"));
+            phone.RemoveDevice(stolen.DeviceId).Ok();
+            Assert.Equal(["bob"], phone.ListContacts());
+            Assert.False(phone.IsVerified("bob"));
         }
 
         /// <summary>A device only passes on comparisons that happened on it. Otherwise one of a stolen device would live on with the name of another one.</summary>

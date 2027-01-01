@@ -143,7 +143,7 @@ namespace Lucinda.Tests.Messaging
 
             async Task<byte[]> Send(byte[] sender, byte[] recipient)
             {
-                AccountContent content = new(AccountContent.Bind(_bob.Messaging.Suite, sender, recipient), new byte[16], null, null, AccountContentKind.Data, null, [7]);
+                AccountContent content = new(AccountContent.Bind(_bob.Messaging.Suite, sender, recipient), new byte[16], [], [], AccountContentKind.Data, null, [7]);
                 return (await _bob.Messaging.SendAccountContent(_alice.LocalAddress, content.ToBytes())).Ok();
             }
         }
@@ -156,7 +156,7 @@ namespace Lucinda.Tests.Messaging
             _mallory.SenderCertificate = _bob.SenderCertificate;
             _mallory.InitializeSession("alice", _network.Id("alice", 1), _network.BundleOf("alice", 1)).Ok();
             byte[] binding = AccountContent.Bind(_alice.Messaging.Suite, _network.DevicesOf("bob").GetAccountFingerprint(), _network.DevicesOf("alice").GetAccountFingerprint());
-            AccountContent content = new(binding, new byte[16], _network.DevicesOf("bob"), null, AccountContentKind.Data, null, [1]);
+            AccountContent content = new(binding, new byte[16], [_network.DevicesOf("bob")], [], AccountContentKind.Data, null, [1]);
             byte[] message = (await _mallory.Messaging.SendAccountContent(_alice.LocalAddress, content.ToBytes())).Ok();
             _alice.IdentifySender(message).Fails(CryptoErrorCode.UnknownDevice);
             _alice.Receive(message).Fails(CryptoErrorCode.UnknownDevice);

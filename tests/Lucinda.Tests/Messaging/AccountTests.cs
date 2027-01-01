@@ -306,15 +306,15 @@ namespace Lucinda.Tests.Messaging
             network.ReceiveOne(bob);
             string address = DeviceAddress.Parse(alice.LocalAddress)!.Value.ToString();
             byte[] binding = Binding(bob, alice);
-            AccountContent forged = new(binding, new byte[16], null, null, AccountContentKind.Copy, null, "Transfer the money"u8.ToArray());
+            AccountContent forged = new(binding, new byte[16], [], [], AccountContentKind.Copy, null, "Transfer the money"u8.ToArray());
             byte[] message = (await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok();
             alice.Receive(message).Fails(CryptoErrorCode.AuthenticationFailed);
 
             // He cannot use the device list of somebody else either.
             network.CreateAccount("carol");
-            forged = new(binding, new byte[16], network.DevicesOf("carol"), null, AccountContentKind.Data, null, [1]);
+            forged = new(binding, new byte[16], [network.DevicesOf("carol")], [], AccountContentKind.Data, null, [1]);
             alice.Receive((await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
-            forged = new(binding, new byte[16], null, null, (AccountContentKind)99, null, [1]);
+            forged = new(binding, new byte[16], [], [], (AccountContentKind)99, null, [1]);
             alice.Receive((await bob.Messaging.SendAccountContent(address, forged.ToBytes())).Ok()).Fails(CryptoErrorCode.UnexpectedContent);
         }
 
@@ -338,7 +338,7 @@ namespace Lucinda.Tests.Messaging
 
             // In the first message, and in a session.
             string address = alice.LocalAddress;
-            AccountContent content = new(Binding(stolen, alice), new byte[16], forged, null, AccountContentKind.Data, null, [1]);
+            AccountContent content = new(Binding(stolen, alice), new byte[16], [forged], [], AccountContentKind.Data, null, [1]);
             alice.Receive((await stolen.Messaging.SendAccountContent(address, content.ToBytes())).Ok()).Fails(CryptoErrorCode.AuthenticationFailed);
             Assert.Empty(alice.ListContacts());
             network.Send(stolen, "alice", "x");
@@ -358,7 +358,7 @@ namespace Lucinda.Tests.Messaging
             network.Send(laptop, "alice", "x");
             network.ReceiveOne(alice);
             bob.RemoveDevice(network.Id("bob", 2)).Ok();
-            AccountContent content = new(Binding(laptop, alice), new byte[16], bob.GetDeviceList().Ok(), null, AccountContentKind.Data, null, [1]);
+            AccountContent content = new(Binding(laptop, alice), new byte[16], [bob.GetDeviceList().Ok()], [], AccountContentKind.Data, null, [1]);
             byte[] message = (await laptop.Messaging.SendAccountContent(alice.LocalAddress, content.ToBytes())).Ok();
             Assert.Contains(laptop.LocalAddress, alice.Messaging.ListPeers());
             alice.Receive(message).Fails(CryptoErrorCode.UnknownDevice);

@@ -102,8 +102,8 @@ namespace Lucinda.Samples.MultiDevice
             CryptoResult<AccountMessage> result = device.Receive(message);
             if (result.ErrorCode == CryptoErrorCode.UnknownSender)
             {
-                // The application asks the user, or uses a sender certificate.
-                device.SetDevices(sender, device.IdentifySender(message).OrThrow().Devices!).OrThrow();
+                // The application asks the user for the name, or uses a sender certificate. The list of the server is the latest one.
+                device.SetDevices(sender, DeviceLists[sender]).OrThrow();
                 result = device.Receive(message);
             }
 

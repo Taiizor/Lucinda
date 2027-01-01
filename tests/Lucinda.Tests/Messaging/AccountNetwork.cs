@@ -83,7 +83,7 @@ namespace Lucinda.Tests.Messaging
             using AsymmetricKeyPair key = manager.GetAccountKey();
             DeviceList list = manager.GetDeviceList().Ok();
             DeviceEntry added = new(identity);
-            byte[][] removed = [.. list.Removed.Where(id => !added.IsIn([id]))];
+            byte[][] removed = [.. list.Removed.Where(id => !id.SequenceEqual(DeviceEntry.GetRemovedId(identity)))];
             return DeviceList.FromBytes(DeviceList.Sign(
                 manager.Messaging.Suite, key, version ?? DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds(), list.Start, [.. list.Entries, added], removed).ToBytes()).Ok();
         }

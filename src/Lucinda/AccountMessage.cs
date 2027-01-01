@@ -53,8 +53,9 @@ namespace Lucinda
     /// <param name="Sender">The device, when the account is known.</param>
     /// <param name="CertifiedName">The name that a trusted server has certified in the message, or <c>null</c>.</param>
     /// <param name="Devices">
-    /// The device list in the message, or the latest one when the account is known, but has no name. It is <c>null</c> when a message from a known account has none. Pass it to <see cref="AccountMessaging.SetDevices(string?, DeviceList)"/> together with a name to
-    /// accept an unknown account.
+    /// The device list in the message, if there is one, or the latest one that is known of an account without a name. It is <c>null</c> when the server has certified a newer one. To accept an unknown
+    /// account, choose a name, and pass the list of the <b>server</b> to <see cref="AccountMessaging.SetDevices(string?, DeviceList)"/>. Only use this one when the server has none: a device that was
+    /// removed from the account would send a list from before.
     /// </param>
     public sealed record AccountSender(AccountDevice? Sender, string? CertifiedName, DeviceList? Devices);
 }

@@ -61,10 +61,12 @@ namespace Lucinda.Abstractions
         /// <summary>The sender key is older than the known ones, or claims to be from the future.</summary>
         OutdatedKey = 16,
 
-        /// <summary>The sender of the message is unknown, and nobody has certified a name.</summary>
+        /// <summary>The sender of the message is unknown, and nobody has certified a name, or the certified account has a newer device list.</summary>
         UnknownSender = 17,
 
-        /// <summary>The device does not belong to the account, or was removed from it.</summary>
+        /// <summary>
+        /// The device does not belong to the account, or not any more. It can also be a new one whose device list is still on the way: get the list from the server before you throw a message away.
+        /// </summary>
         UnknownDevice = 18,
     }
 }
