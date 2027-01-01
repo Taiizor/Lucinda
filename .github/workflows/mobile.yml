@@ -88,5 +88,12 @@ jobs:
                   dotnet workload install ios
                   dotnet build tests/Lucinda.Tests.Mobile
 
+            # Helps when the simulator rejects the application.
+            - name: Show the clock and the signature
+              run: |
+                  date -u
+                  sntp time.apple.com || true
+                  codesign --display --verbose=2 "$(find tests/Lucinda.Tests.Mobile/bin -name '*.app' -type d | head -n 1)" || true
+
             - name: Test
               run: tests/Lucinda.Tests.Mobile/run-ios.sh "$(find tests/Lucinda.Tests.Mobile/bin -name '*.app' -type d | head -n 1)"
