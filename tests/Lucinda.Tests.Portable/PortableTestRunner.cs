@@ -18,12 +18,16 @@ namespace Lucinda.Tests.Portable
     internal static class PortableTestRunner
     {
         /// <summary>Runs all tests of this assembly.</summary>
-        /// <param name="filter">A part of the names of the tests to run, or nothing for all of them.</param>
+        /// <param name="filter">
+        /// A part of the names of the tests to run, or nothing for all of them. <c>2/4</c> runs the second of four parts, so that several processes can share the work.
+        /// </param>
         /// <param name="log">Receives the lines of the report.</param>
         /// <returns><c>true</c> when tests ran and none failed.</returns>
         public static async Task<bool> RunAsync(string filter, Action<string> log)
         {
-            int passed = 0, failed = 0, skipped = 0;
+            int passed = 0, failed = 0, skipped = 0, index = 0;
+            int[] share = [.. filter.Split('/').Select(number => int.TryParse(number, out int value) ? value : 0)];
+            bool isShare = share.Length == 2 && share[0] > 0 && share[0] <= share[1];
             Stopwatch total = Stopwatch.StartNew();
             IEnumerable<MethodInfo> methods = typeof(PortableTestRunner).Assembly.GetTypes()
                 .Where(type => type.IsPublic)
@@ -35,7 +39,7 @@ namespace Lucinda.Tests.Portable
                 foreach (object?[] arguments in await GetRowsAsync(method))
                 {
                     string name = $"{method.DeclaringType!.Name}.{method.Name}({string.Join(", ", arguments)})";
-                    if (!name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                    if (isShare ? index++ % share[1] != share[0] - 1 : !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }

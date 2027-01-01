@@ -80,8 +80,14 @@ jobs:
             - name: Publish
               run: dotnet publish tests/Lucinda.Tests.Browser -c Release --framework ${{ matrix.framework }} -o publish
 
+            # WebAssembly uses one core, and the machine has four. So four browsers share the tests.
             - name: Test
-              run: node tests/Lucinda.Tests.Browser/run.mjs publish/wwwroot
+              run: |
+                  seq 4 | xargs -P 4 -I{} sh -c '
+                      node tests/Lucinda.Tests.Browser/run.mjs publish/wwwroot {}/4 > part-{}.log 2>&1
+                      code=$?
+                      cat part-{}.log
+                      exit $code'
 
             # The sample is trimmed, as a real application is.
             - name: Run the sample

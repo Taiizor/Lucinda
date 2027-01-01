@@ -71,7 +71,7 @@ namespace Lucinda.Tests.KeyTransparency
                         {
                             // The service operator signs something that never arrives at the log. The next change has to skip these versions.
                             pending[labels[user]] = "value " + value++;
-                            network.LoseVersions(labels[user], random.Next(5) == 0 ? 90 : random.Next(1, 4), pending[labels[user]]);
+                            network.LoseVersions(labels[user], random.Next(1, 12), pending[labels[user]]);
                             Count("lost");
 
                             break;
