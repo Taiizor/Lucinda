@@ -99,8 +99,13 @@ namespace Lucinda.Tests.KeyTransparency
                 GreatestVersion = Log.GetOrCreateLabel(label).GreatestVersion,
                 Values = [.. Enumerable.Repeat(Bytes("lost"), count)],
             };
-            CryptoResult<byte[]> authorized = Operator.Authorize(request, skipLostVersions: true);
-            Assert.True(Value(Operator.Confirm(Value(authorized.IsSuccess ? authorized : Operator.AuthorizePending(label)))));
+            CryptoResult<byte[]> authorized = Operator.Authorize(request, _ => { }, skipLostVersions: true);
+
+            // Somebody who reads the request can invent an answer with these signatures. The rest of it is for the user.
+            byte[] lost = Value(authorized.IsSuccess ? authorized : Operator.AuthorizePending(label));
+            LabelValue[] values = ManagerUpdateRequest.Read(new WireReader(lost), Log.Configuration).Values;
+            UpdateResponse answer = new(new FullTreeHead(null, null), 0, 0, [], [.. values.Select(value => (new byte[16], value.Signature))], [], new CombinedTreeProof([], [], [], []));
+            Assert.True(Value(Operator.Confirm(lost, WireWriter.Write(writer => answer.Write(writer, Log.Configuration)), _ => { })));
         }
 
         /// <summary>Lets the auditor check all new entries and sign the log.</summary>
@@ -130,26 +135,31 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyRequest received = Value(TransparencyRequest.Import(request.Export()));
             if (received.Type == TransparencyRequestType.Update && Log.Configuration.Mode == TransparencyDeploymentMode.ThirdPartyManagement)
             {
-                CryptoResult<byte[]> authorized = Operator.Authorize(received);
-                if (authorized.ErrorCode == CryptoErrorCode.General)
+                // Values that were authorized before go first. When the log has lost many versions, it needs several requests.
+                while (Operator.AuthorizePending(received.Label) is { IsSuccess: true } pending)
                 {
-                    // Values that were authorized before go first.
-                    byte[] pending = Value(Operator.AuthorizePending(received.Label));
-                    Value(Log.AnswerAuthorized(pending));
-                    Assert.True(Value(Operator.Confirm(pending)));
-                    authorized = Operator.Authorize(received);
+                    CryptoResult<byte[]> stored = Log.AnswerAuthorized(pending.Value);
+                    Assert.True(stored.IsSuccess || stored.ErrorCode == CryptoErrorCode.InvalidArgument);
+                    if (stored.IsSuccess)
+                    {
+                        Value(Operator.Confirm(pending.Value, stored.Value, _ => { }));
+                    }
                 }
 
-                CryptoResult<byte[]> answer = Log.AnswerAuthorized(Value(authorized));
-                if (answer.IsFailure && received.Values.Length > 0)
+                byte[] authorized = Value(Operator.Authorize(received, _ => { }));
+                CryptoResult<byte[]> answer = Log.AnswerAuthorized(authorized);
+                if (answer.ErrorCode == CryptoErrorCode.InvalidArgument && received.Values.Length > 0)
                 {
-                    authorized = Operator.Authorize(received, skipLostVersions: true);
-                    answer = Log.AnswerAuthorized(Value(authorized));
+                    authorized = Value(Operator.Authorize(received, _ => { }, skipLostVersions: true));
+                    answer = Log.AnswerAuthorized(authorized);
+                    if (answer.IsFailure)
+                    {
+                        return Send(request);
+                    }
                 }
 
-                byte[] result = Value(answer);
-                Value(Operator.Confirm(authorized.Value));
-                return result;
+                Value(Operator.Confirm(authorized, Value(answer), _ => { }));
+                return answer.Value;
             }
 
             if (Log.Configuration.Mode == TransparencyDeploymentMode.ThirdPartyAuditing && Auditor.Size == 0)

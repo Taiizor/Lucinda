@@ -15,8 +15,8 @@ namespace Lucinda.KeyTransparency
     /// </summary>
     /// <remarks>
     /// The service operator receives all requests, decides who may send them, and passes them on: updates to <see cref="Authorize"/>, then to <see cref="TransparencyLog.AnswerAuthorized"/>, and
-    /// then to <see cref="Confirm"/>, and all others unchanged. Users trust that it never authorizes two values for the same version. Therefore store <see cref="Export"/> before sending an
-    /// authorization. All members are thread-safe.
+    /// then to <see cref="Confirm"/>, and all others unchanged. Users trust that it never authorizes two values for the same version. So it needs a storage that does not forget. The connection with the
+    /// log has to be authenticated, for example with TLS on both sides. All members are thread-safe, but only one instance may use the key.
     /// </remarks>
     public sealed class TransparencyServiceOperator
     {
@@ -106,6 +106,10 @@ namespace Lucinda.KeyTransparency
         /// Signs the new values of a request. When the same request comes again, for example because the log could not be reached, the result contains the same values for the same versions.
         /// </summary>
         /// <param name="request">A request of the type <see cref="TransparencyRequestType.Update"/>. The application must be sure that its sender is the owner of the label.</param>
+        /// <param name="store">
+        /// Stores the new state, which is the same as the result of <see cref="Export"/>. It runs before anything is authorized, and no other operation runs at the same time. When it throws, nothing is
+        /// authorized.
+        /// </param>
         /// <param name="skipLostVersions">
         /// Use <c>true</c> only when the log has refused the authorization of the same request although it has values: the log then lacks versions that were confirmed. The new values get the next
         /// number, and the log skips the lost ones.
@@ -115,7 +119,7 @@ namespace Lucinda.KeyTransparency
         /// answer only tells what is new. An error with <see cref="CryptoErrorCode.General"/> means that nobody knows yet whether the log has stored the last authorized values. Then pass the
         /// result of <see cref="AuthorizePending"/> to the log and to <see cref="Confirm"/>, and try it again.
         /// </returns>
-        public CryptoResult<byte[]> Authorize(TransparencyRequest request, bool skipLostVersions = false)
+        public CryptoResult<byte[]> Authorize(TransparencyRequest request, Action<byte[]> store, bool skipLostVersions = false)
         {
             return Run(() =>
             {
@@ -144,7 +148,7 @@ namespace Lucinda.KeyTransparency
                 else if (request.Values.Length > 0 && (known == counter.Next || skipLostVersions))
                 {
                     authorized = Sign(request, counter.Next);
-                    _labels[request.Label] = new LabelCounter(counter.Next + (ulong)authorized.Values.Length, authorized);
+                    Change(request.Label, new LabelCounter(counter.Next + (ulong)authorized.Values.Length, authorized), store);
                 }
 
                 return Write(new ManagerUpdateRequest(request.Last, request.Label, request.GreatestVersion, authorized?.Values ?? [], authorized?.First ?? 0));
@@ -168,26 +172,62 @@ namespace Lucinda.KeyTransparency
         }
 
         /// <summary>
-        /// Notes that the log has stored the values of an authorization. Call this for every authorization after <see cref="TransparencyLog.AnswerAuthorized"/> has returned an answer, and never
-        /// otherwise: the log cannot add the values later. Store <see cref="Export"/> afterwards.
+        /// Notes that the log has stored the values of an authorization. Call this for every answer of <see cref="TransparencyLog.AnswerAuthorized"/>.
         /// </summary>
         /// <param name="authorization">The result of <see cref="Authorize"/> or <see cref="AuthorizePending"/>.</param>
-        /// <returns><c>true</c>, or <c>false</c> when the values were confirmed before, or when there are none.</returns>
-        public CryptoResult<bool> Confirm(byte[] authorization)
+        /// <param name="answer">The answer of the log.</param>
+        /// <param name="store">Stores the new state, see <see cref="Authorize"/>.</param>
+        /// <returns>
+        /// <c>true</c> when nothing is pending any more, or <c>false</c> when the answer does not contain the pending values. Then they stay pending.
+        /// </returns>
+        public CryptoResult<bool> Confirm(byte[] authorization, byte[] answer, Action<byte[]> store)
         {
             return Run(() =>
             {
                 WireReader reader = new(Operation.Required(authorization));
                 ManagerUpdateRequest request = ManagerUpdateRequest.Read(reader, Configuration);
                 reader.End();
-                if (!_labels.TryGetValue(request.Label, out LabelCounter? counter) || request.Values.Length == 0 || counter.Pending?.First != request.SignedVersion)
+                if (_labels.GetValueOrDefault(request.Label) is not { Pending: { } pending } counter)
+                {
+                    return true;
+                }
+
+                reader = new(Operation.Required(answer));
+                UpdateResponse response = UpdateResponse.Read(reader, Configuration);
+                reader.End();
+                if (!pending.Values.Select(value => value.Signature).SequenceEqual(response.Info.Select(info => info.Signature), ByteArrayComparer.Instance))
                 {
                     return false;
                 }
 
-                _labels[request.Label] = counter with { Pending = null };
+                Change(request.Label, counter with { Pending = null }, store);
                 return true;
             });
+        }
+
+        /// <summary>Stores a change before anybody can see it.</summary>
+        private void Change(string label, LabelCounter next, Action<byte[]> store)
+        {
+            Operation.Required(store);
+            LabelCounter? previous = _labels.GetValueOrDefault(label);
+            _labels[label] = next;
+            try
+            {
+                store(Export());
+            }
+            catch (Exception ex)
+            {
+                if (previous == null)
+                {
+                    _labels.Remove(label);
+                }
+                else
+                {
+                    _labels[label] = previous;
+                }
+
+                throw new TransparencyException(CryptoErrorCode.StorageFailed, "The state of the service operator was not stored: " + ex.Message);
+            }
         }
 
         private CryptoResult<T> Run<T>(Func<T> action)

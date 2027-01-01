@@ -5,6 +5,7 @@
 
 using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
+using Lucinda.KeyTransparency.Internal;
 using Lucinda.KeyTransparency.Protocol;
 using Lucinda.KeyTransparency.Server;
 using Lucinda.Protocol.Accounts;
@@ -92,6 +93,64 @@ namespace Lucinda.Tests.KeyTransparency
             Wait(24);
             CheckLog(_alice, Ask, Key, _alarms.Add);
             Assert.NotEmpty(_alarms);
+        }
+
+        /// <summary>
+        /// Somebody on the way adds a version to an honest answer, and nothing proves the number yet. The log then refuses every request that mentions it. Alice must not be locked out of her own name.
+        /// </summary>
+        [Theory]
+        [InlineData(TransparencyDeploymentMode.ContactMonitoring)]
+        [InlineData(TransparencyDeploymentMode.ThirdPartyManagement)]
+        public void InventedVersion_DoesNotLockTheOwner(TransparencyDeploymentMode mode)
+        {
+            int accepted = 0;
+            for (int hours = 1; hours < 60; hours++)
+            {
+                TransparencyNetwork network = new(mode: mode);
+                TransparencyClient alice = network.CreateClient();
+                TransparencyClient otherDevice = network.CreateClient();
+                network.Own(alice, "alice");
+                network.Update(alice, "alice", "key of alice");
+                Wait(network, hours);
+                network.Own(otherDevice, "alice");
+                network.Update(otherDevice, "alice");
+                network.Update(otherDevice, "alice", "key of alice");
+                Wait(network, 26);
+                TransparencyRequest request = Value(alice.CreateUpdateRequest("alice"));
+                UpdateResponse answer = UpdateResponse.Read(new WireReader(network.Send(request)), alice.Configuration);
+                UpdateResponse changed = mode == TransparencyDeploymentMode.ContactMonitoring
+                    ? answer with { Values = [.. answer.Values, Key], Info = [.. answer.Info, (new byte[16], [])] }
+                    : answer with { SkippedVersions = 2, Values = [], Info = [] };
+                if (alice.ProcessUpdateResponse(request, WireWriter.Write(writer => changed.Write(writer, alice.Configuration))).IsFailure)
+                {
+                    continue;
+                }
+
+                accepted++;
+                Assert.False(CheckLog(alice, Ask, Key, alarm => Assert.Fail(alarm)));
+                Assert.True(CheckLog(alice, Ask, Key, alarm => Assert.Fail(alarm)));
+                Assert.Equal(1u, Value(alice.CreateUpdateRequest("alice")).GreatestVersion);
+                Assert.True(network.Update(alice, "alice", "new key").IsOwnUpdate);
+
+                byte[]? Ask(byte[] data)
+                {
+                    TransparencyRequest item = Value(TransparencyRequest.Import(data));
+                    return item.Type == TransparencyRequestType.Update && mode == TransparencyDeploymentMode.ThirdPartyManagement
+                        ? AnswerUpdate(network.Operator, item, network.Log.AnswerAuthorized, _ => { })
+                        : AnswerRequest(network.Log, data, "alice");
+                }
+            }
+
+            Assert.True(accepted > 0);
+
+            static void Wait(TransparencyNetwork network, int hours)
+            {
+                for (; hours > 0; hours--)
+                {
+                    network.Now += TimeSpan.FromHours(1);
+                    Value(network.Log.Refresh());
+                }
+            }
         }
 
         /// <summary>The same user starts again on the same device, without a network from time to time.</summary>
@@ -189,11 +248,141 @@ namespace Lucinda.Tests.KeyTransparency
             }
 
             // Every third request gets lost, and every third answer.
-            byte[]? AskLog(byte[] data)
+            CryptoResult<byte[]> AskLog(byte[] data)
             {
                 int kind = isOnline ? 0 : requests++ % 3;
-                CryptoResult<byte[]> answer = kind == 1 ? CryptoResult<byte[]>.Failure("Lost", CryptoErrorCode.General) : network.Log.AnswerAuthorized(data);
-                return kind == 0 && answer.IsSuccess ? answer.Value : null;
+                CryptoResult<byte[]> lost = CryptoResult<byte[]>.Failure("Lost", CryptoErrorCode.General);
+                CryptoResult<byte[]> answer = kind == 1 ? lost : network.Log.AnswerAuthorized(data);
+                return kind == 0 ? answer : lost;
+            }
+        }
+
+        /// <summary>
+        /// The service operator and the log crash and restart at any point, messages between them are late, get lost or are answered by somebody else, and the storage fails. No version ever gets two values,
+        /// and the owner can always change the label in the end.
+        /// </summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public void ServiceOperator_NeverLocksALabelOrSignsTwice(int part)
+        {
+            for (int run = 0; run < 15; run++)
+            {
+                Random random = new((part * 1000) + run);
+                TransparencyNetwork network = new(mode: TransparencyDeploymentMode.ThirdPartyManagement);
+                TransparencyLog log = network.Log;
+                TransparencyServiceOperator serviceOperator = network.Operator;
+                byte[] keys = log.ExportKeys();
+                List<byte[]> entries = [log.ExportEntry(0)];
+                byte[] state = serviceOperator.Export();
+                Dictionary<uint, byte[]> signed = [];
+                List<byte[]> late = [];
+                TransparencyClient[] devices = [network.CreateClient(), network.CreateClient()];
+                Array.ForEach(devices, device => network.Own(device, "alice"));
+                bool isQuiet = false;
+                for (int step = 0; step < 50; step++)
+                {
+                    TryUpdate(devices[random.Next(2)], $"key {step}");
+                }
+
+                isQuiet = true;
+                Restart();
+                int attempts = 0;
+                while (!TryUpdate(devices[0], "last key"))
+                {
+                    Assert.True(++attempts < 100, $"Run {run}: the label is locked.");
+                }
+
+                bool TryUpdate(TransparencyClient client, string key)
+                {
+                    try
+                    {
+                        TransparencyRequest request = Value(client.CreateUpdateRequest("alice", Bytes(key)));
+                        byte[]? answer = AnswerUpdate(serviceOperator, request, AskLog, Store);
+                        MayCrash();
+                        return answer != null && client.ProcessUpdateResponse(request, answer) is { IsSuccess: true } update && update.Value.IsOwnUpdate;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Restart();
+                        return false;
+                    }
+                }
+
+                void Restart()
+                {
+                    serviceOperator = Value(TransparencyServiceOperator.Import(log.Configuration, network.ThirdPartyKey, state));
+                    log = Value(TransparencyLog.Import(keys, entries, () => network.Now));
+                }
+
+                bool Happens(int chance)
+                {
+                    return !isQuiet && random.Next(chance) == 0;
+                }
+
+                void MayCrash()
+                {
+                    if (Happens(12))
+                    {
+                        throw new OperationCanceledException();
+                    }
+                }
+
+                void Store(byte[] data)
+                {
+                    if (Happens(6))
+                    {
+                        throw new IOException("The disk is full.");
+                    }
+
+                    state = data;
+                }
+
+                CryptoResult<byte[]> AskLog(byte[] data)
+                {
+                    CryptoResult<byte[]> lost = CryptoResult<byte[]>.Failure("Lost", CryptoErrorCode.General);
+                    MayCrash();
+                    network.Now += TimeSpan.FromSeconds(1);
+                    if (Happens(6))
+                    {
+                        late.Add(data);
+                        return lost;
+                    }
+
+                    if (late.Count > 0 && Happens(3))
+                    {
+                        Receive(late[random.Next(late.Count)]);
+                    }
+
+                    if (Happens(8))
+                    {
+                        return CryptoResult<byte[]>.Success([1, 2, 3]);
+                    }
+
+                    CryptoResult<byte[]> answer = Receive(data);
+                    MayCrash();
+                    return Happens(6) ? lost : answer;
+                }
+
+                CryptoResult<byte[]> Receive(byte[] data)
+                {
+                    ManagerUpdateRequest request = ManagerUpdateRequest.Read(new WireReader(data), log.Configuration);
+                    for (int i = 0; i < request.Values.Length; i++)
+                    {
+                        uint version = request.SignedVersion + (uint)i;
+                        Assert.Equal(signed.GetValueOrDefault(version, request.Values[i].Value), request.Values[i].Value);
+                        signed[version] = request.Values[i].Value;
+                    }
+
+                    CryptoResult<byte[]> answer = log.AnswerAuthorized(data);
+                    while ((ulong)entries.Count < log.Size)
+                    {
+                        entries.Add(log.ExportEntry((ulong)entries.Count));
+                    }
+
+                    return answer;
+                }
             }
         }
 
@@ -311,9 +500,16 @@ namespace Lucinda.Tests.KeyTransparency
                     }
 
                     request = client.CreateOwnerMonitorRequest(label).Value;
-                    if (askLog(request.Export()) is not { } proof || Check(client.ProcessOwnerMonitorResponse(request, proof), label, alarm) is not { IsSuccess: true } monitored)
+                    if (askLog(request.Export()) is not { } proof)
                     {
-                        // Without a network, or after an error, try it again later.
+                        // There is no network, or the log refuses the request because of a version that somebody on the way has invented.
+                        client.ForgetUnprovenVersions(label);
+                        break;
+                    }
+
+                    if (Check(client.ProcessOwnerMonitorResponse(request, proof), label, alarm) is not { IsSuccess: true } monitored)
+                    {
+                        // After an error, try it again later.
                         break;
                     }
 
@@ -378,38 +574,38 @@ namespace Lucinda.Tests.KeyTransparency
             }
         }
 
-        private static byte[]? AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], byte[]?> askLog, Action<byte[]> store)
+        private static byte[]? AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], CryptoResult<byte[]>> askLog, Action<byte[]> store)
         {
-            CryptoResult<byte[]> authorized = serviceOperator.Authorize(request);
-            if (authorized.ErrorCode == CryptoErrorCode.General)
+            // What was signed before has to be stored first, because nobody may get another value for the same version.
+            if (serviceOperator.AuthorizePending(request.Label) is { IsSuccess: true } pending
+                && (askLog(pending.Value) is not { IsSuccess: true } stored || serviceOperator.Confirm(pending.Value, stored.Value, store) is not { IsSuccess: true, Value: true }))
             {
-                // The answer to an earlier update got lost. The values have to be stored first, because nobody may get other ones for the same version.
-                if (serviceOperator.AuthorizePending(request.Label) is not { IsSuccess: true } pending || askLog(pending.Value) == null)
-                {
-                    return null;
-                }
-
-                serviceOperator.Confirm(pending.Value);
-                authorized = serviceOperator.Authorize(request);
+                return null;
             }
 
+            // The operator calls store before it signs anything.
+            CryptoResult<byte[]> authorized = serviceOperator.Authorize(request, store);
             if (authorized.IsFailure)
             {
                 return null;
             }
 
-            // Store this before the log can get it.
-            store(serviceOperator.Export());
-
-            // The log answers AnswerAuthorized(authorized). The user checks the answer, and sends the same request again when it contains a version of somebody else.
-            byte[]? answer = askLog(authorized.Value);
-            if (answer != null)
+            // The log answers AnswerAuthorized(authorized).
+            CryptoResult<byte[]> answer = askLog(authorized.Value);
+            if (answer.ErrorCode == CryptoErrorCode.InvalidArgument)
             {
-                serviceOperator.Confirm(authorized.Value);
-                store(serviceOperator.Export());
+                // The log refuses it. This is normal when the user only asks for news. Otherwise it has lost versions, and has to skip them.
+                authorized = serviceOperator.Authorize(request, store, skipLostVersions: true);
+                answer = authorized.IsSuccess ? askLog(authorized.Value) : answer;
             }
 
-            return answer;
+            if (answer.IsFailure)
+            {
+                return null;
+            }
+
+            serviceOperator.Confirm(authorized.Value, answer.Value, store);
+            return answer.Value;
         }
     }
 }

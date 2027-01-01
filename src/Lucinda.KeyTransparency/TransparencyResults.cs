@@ -69,7 +69,9 @@ namespace Lucinda.KeyTransparency
 
         /// <summary>
         /// Gets the time of the entry for which the credential shows that this was the newest version. There can be a newer one since then, for example because the key was stolen. When that
-        /// matters, limit the age, and ask the sender for a new credential. As long as <see cref="IsConfirmed"/> is <c>false</c>, only the log says so.
+        /// matters, limit the age, and ask the sender for a new credential. As long as <see cref="IsConfirmed"/> is <c>false</c>, only the log says so. This changes when
+        /// <see cref="TransparencyClient.ConfirmCredential"/> succeeds. When the credential leaves <see cref="TransparencyClient.PendingCredentials"/> without that, only the version is confirmed, and not
+        /// this time.
         /// </summary>
         public DateTimeOffset AsOf { get; }
 

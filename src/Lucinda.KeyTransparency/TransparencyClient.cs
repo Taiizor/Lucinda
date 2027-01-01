@@ -179,25 +179,41 @@ namespace Lucinda.KeyTransparency
         /// <summary>Verifies the answer to a request that monitors a label.</summary>
         /// <param name="request">The request from <see cref="CreateMonitorRequest"/>.</param>
         /// <param name="response">The answer of the log.</param>
-        /// <returns>Whether the label has to be monitored further.</returns>
+        /// <returns>
+        /// Whether the label has to be monitored further. After an error with <see cref="CryptoErrorCode.AuthenticationFailed"/>, warn the user, and search the label again. When the client has got something
+        /// before that the log did not prove, it forgets the label, because somebody could have changed that answer on the way.
+        /// </returns>
         public CryptoResult<bool> ProcessMonitorResponse(TransparencyRequest request, byte[] response)
         {
             return Run(() =>
             {
-                ProofResponse answer = Read(request, TransparencyRequestType.Monitor, response, reader => ProofResponse.Read(reader, Configuration));
-                LabelState state = GetContact(request.Label).Clone();
-                CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
-                Dictionary<ulong, uint> map = GetRequested(request, state);
-                List<MonitoredVersion> monitored = tree.Monitor(map, isOwner: false, start: null);
-                VerifiedTree verified = Finish(tree, answer.Head);
-
-                state.Prove(verified.ProvenVersions);
-                state.Replace(map.Keys, monitored);
-
-                Commit(tree, verified, answer.Head);
-                SetContact(request.Label, state);
-                return state.Map.Count > 0;
+                try
+                {
+                    return ProcessMonitor(request, response);
+                }
+                catch (TransparencyException ex) when (ex.Code == CryptoErrorCode.AuthenticationFailed && _contacts.GetValueOrDefault(request.Label)?.HasUnproven == true)
+                {
+                    _contacts.Remove(request.Label);
+                    throw TransparencyException.Invalid(ex.Message + " An earlier answer could be wrong as well. The client has forgotten it.");
+                }
             });
+        }
+
+        private bool ProcessMonitor(TransparencyRequest request, byte[] response)
+        {
+            ProofResponse answer = Read(request, TransparencyRequestType.Monitor, response, reader => ProofResponse.Read(reader, Configuration));
+            LabelState state = GetContact(request.Label).Clone();
+            CombinedTreeVerifier tree = Begin(answer.Head, answer.Proof, state.Versions);
+            Dictionary<ulong, uint> map = GetRequested(request, state);
+            List<MonitoredVersion> monitored = tree.Monitor(map, isOwner: false, start: null);
+            VerifiedTree verified = Finish(tree, answer.Head);
+
+            state.Prove(verified.ProvenVersions);
+            state.Replace(map.Keys, monitored);
+
+            Commit(tree, verified, answer.Head);
+            SetContact(request.Label, state);
+            return state.Map.Count > 0;
         }
 
         /// <summary>Creates a request with which a user becomes the owner of a label.</summary>
@@ -418,8 +434,8 @@ namespace Lucinda.KeyTransparency
         /// <returns>
         /// Whether the whole log is checked. Otherwise call <see cref="CreateUpdateRequest"/> without values to learn about new versions, and then monitor the label again. When this makes no
         /// progress, the log hides something. After an error with <see cref="CryptoErrorCode.AuthenticationFailed"/>, tell the user. The client then forgets versions that the log has reported, but
-        /// never proven. Ask for them again with <see cref="CreateUpdateRequest"/>. When the errors do not end, or the log refuses to answer, <see cref="RemoveOwnedLabel"/> and a new
-        /// <see cref="CreateOwnerInitRequest"/> start again as a last resort.
+        /// never proven. Ask for them again with <see cref="CreateUpdateRequest"/>. When the log refuses to answer, call <see cref="ForgetUnprovenVersions"/>. When the errors do not end,
+        /// <see cref="RemoveOwnedLabel"/> and a new <see cref="CreateOwnerInitRequest"/> start again as a last resort.
         /// </returns>
         public CryptoResult<bool> ProcessOwnerMonitorResponse(TransparencyRequest request, byte[] response)
         {
@@ -452,6 +468,26 @@ namespace Lucinda.KeyTransparency
                 state.Prune();
                 _owned[request.Label] = state;
                 return isComplete && isWholeMap;
+            });
+        }
+
+        /// <summary>
+        /// Forgets versions of an own label that the log has reported, but not proven yet. Call this when the log does not answer a request of the owner: when somebody on the way has invented a version,
+        /// the log refuses every request that mentions it, and cannot prove the mistake. This loses nothing, because <see cref="CreateUpdateRequest"/> gets everything again that is true.
+        /// </summary>
+        /// <param name="label">The label.</param>
+        /// <returns>Whether there was something to forget.</returns>
+        public bool ForgetUnprovenVersions(string label)
+        {
+            return Locked(() =>
+            {
+                if (!_owned.TryGetValue(label, out OwnerState? state) || state.BeforeUnproven == null)
+                {
+                    return false;
+                }
+
+                _owned[label] = state.BeforeUnproven;
+                return true;
             });
         }
 
@@ -489,7 +525,7 @@ namespace Lucinda.KeyTransparency
                 ];
                 Commit(tree, verified, answer.Head);
                 _distinguished = [.. distinguished.Skip(distinguished.Count - RecentEntries)];
-                _pending.RemoveAll(item => FindConfirmed(item) != null);
+                _pending.RemoveAll(item => FindConfirmed(item) != null && !IsContradicted(item));
                 return entries.Count;
             });
         }
@@ -580,17 +616,7 @@ namespace Lucinda.KeyTransparency
                     return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: true, confirming.Frontier[^1].Timestamp);
                 }
 
-                // One for each version is enough. Otherwise somebody else could use up the space, because many credentials say the same.
-                if (!_pending.Exists(item => item.Label == content.Label && item.Version == content.Version))
-                {
-                    if (_pending.Count >= MaximumPending || _pending.Count(item => item.Label == content.Label) >= MaximumPendingPerLabel)
-                    {
-                        throw new TransparencyException(CryptoErrorCode.General, "There are too many credentials that are not confirmed yet.");
-                    }
-
-                    _pending.Add(pending);
-                }
-
+                Remember(pending);
                 return new TransparencyCredential(content.Label, content.Version, content.Value.Value, isConfirmed: false, tree.LastTimestamp);
             });
         }
@@ -837,6 +863,33 @@ namespace Lucinda.KeyTransparency
             return _distinguished.FindLast(tree =>
                 (tree.Size - 1 == credential.Terminal && tree.Frontier[^1].PrefixRoot.AsSpan().SequenceEqual(credential.PrefixRoot)) ||
                 (tree.Size == credential.Tree.Size && tree.Root.AsSpan().SequenceEqual(credential.Tree.Root)));
+        }
+
+        /// <summary>
+        /// Remembers a credential until it is confirmed. For each version the oldest and the newest one are enough: otherwise somebody else could use up the space, because everybody can get any number of
+        /// credentials that say the same. And without the newest one nobody would notice that the log has invented it, to hide for some time that there is a newer version.
+        /// </summary>
+        private void Remember(PendingCredential credential)
+        {
+            PendingCredential[] same = [.. _pending.Where(item => item.Label == credential.Label && item.Version == credential.Version)];
+            if (same.Length == 0 && (_pending.Count >= MaximumPending ||
+                _pending.Where(item => item.Label == credential.Label).Select(item => item.Version).Distinct().Count() >= MaximumPendingPerLabel))
+            {
+                throw new TransparencyException(CryptoErrorCode.General, "There are too many credentials that are not confirmed yet.");
+            }
+
+            if (same.Any(item => item.Data.AsSpan().SequenceEqual(credential.Data)))
+            {
+                return;
+            }
+
+            PendingCredential[] ordered = [.. same.Append(credential).OrderBy(item => item.Tree.Frontier[^1].Timestamp).ThenBy(item => item.Tree.Size)];
+            _pending.RemoveAll(same.Contains);
+            _pending.Add(ordered[0]);
+            if (ordered.Length > 1)
+            {
+                _pending.Add(ordered[^1]);
+            }
         }
 
         /// <summary>Tells whether the log has signed two things about a label that cannot both be true.</summary>

@@ -25,7 +25,7 @@ namespace Lucinda.KeyTransparency
         /// <summary>The number of values, and of skipped versions, that one entry can add to a label. The draft cannot prove more than 255 versions at once.</summary>
         private const int MaximumValues = 100;
 
-        /// <summary>The number of versions without a value that can come before them.</summary>
+        /// <summary>The number of versions without a value that one request can add before them.</summary>
         private const int MaximumSkippedValues = 1000;
 
         /// <summary>The log keeps every value forever, and sends it with every search.</summary>
@@ -525,14 +525,19 @@ namespace Lucinda.KeyTransparency
                 }
 
                 long skipped = signedVersion is uint signed ? (long)signed - label.Versions.Count : 0;
-                if (skipped is < 0 or > MaximumSkippedValues)
+                if (skipped < 0)
                 {
                     throw InvalidRequest("The service operator has signed a version that does not fit this label.");
                 }
 
                 CheckValues(request.Values);
-                for (; skipped > MaximumValues; skipped -= MaximumValues)
+                for (int i = 0; skipped > MaximumValues; skipped -= MaximumValues, i++)
                 {
+                    if (i == MaximumSkippedValues / MaximumValues)
+                    {
+                        throw InvalidRequest("The log has skipped some of the lost versions. Repeat the authorization, so that it can go on.");
+                    }
+
                     Append([new LabelChange(request.Label, MaximumValues, [])]);
                 }
 

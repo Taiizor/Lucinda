@@ -125,9 +125,16 @@ static bool CheckLog(TransparencyClient client, Func<byte[], byte[]?> askLog, by
             }
 
             request = client.CreateOwnerMonitorRequest(label).Value;
-            if (askLog(request.Export()) is not { } proof || Check(client.ProcessOwnerMonitorResponse(request, proof), label, alarm) is not { IsSuccess: true } monitored)
+            if (askLog(request.Export()) is not { } proof)
             {
-                // Without a network, or after an error, try it again later.
+                // There is no network, or the log refuses the request because of a version that somebody on the way has invented.
+                client.ForgetUnprovenVersions(label);
+                break;
+            }
+
+            if (Check(client.ProcessOwnerMonitorResponse(request, proof), label, alarm) is not { IsSuccess: true } monitored)
+            {
+                // After an error, try it again later.
                 break;
             }
 
@@ -215,7 +222,7 @@ A search tells the log for whom Bob is looking. Instead, Alice can send a creden
 - `log.CreateCredential("alice")` creates it for Alice.
 - `client.VerifyCredential(credential, "alice")` returns it after the verification. Everybody can send a valid credential for the own name, or pass on the one of somebody else, so always say whom you expect. Only leave the name out when a stranger writes, and the `Label` of the credential is the only name. Bob needs the recent entries of the log for it, which he gets regularly with `CreateDistinguishedRequest`.
 - `AsOf` says how old it is, and is certain when `IsConfirmed` is `true`. A key that was stolen and replaced since then still looks right for some days. `MaximumLifetime` in the options of the log limits that for everybody.
-- When Alice has changed her key only recently, `IsConfirmed` is `false`. Look at `client.PendingCredentials` after every `CreateDistinguishedRequest`. When `ConfirmingPosition` has a value, ask **Alice** for the result of `log.CreateCredentialUpdate(credential, position)`, and pass it to `client.ConfirmCredential`. If Bob asked the log himself, it would learn who has written to him. When `IsContradicted` is `true`, or no confirmation arrives within about a week after `AsOf`, the log could have shown a wrong key: warn the user, and call `RemovePendingCredential`. Also call it when the user declines the contact. The client remembers at most 1,000 of these credentials, each with some kilobytes, and then accepts no new ones that are not confirmed.
+- When Alice has changed her key only recently, `IsConfirmed` is `false`. Look at `client.PendingCredentials` after every `CreateDistinguishedRequest`. When `ConfirmingPosition` has a value, ask **Alice** for the result of `log.CreateCredentialUpdate(credential, position)`, and pass it to `client.ConfirmCredential`. If Bob asked the log himself, it would learn who has written to him. When `IsContradicted` is `true`, or no confirmation arrives within about a week after `AsOf`, the log could have shown a wrong key: warn the user, and call `RemovePendingCredential`. Also call it when the user declines the contact. The client remembers at most 1,000 of these credentials, each with some kilobytes, and then accepts no new ones that are not confirmed. For one version of a name it only keeps the oldest and the newest one.
 
 ## A third party
 
@@ -233,40 +240,42 @@ With `ThirdPartyManagement`, the other party cannot add a key, but it could show
 using Lucinda.Abstractions;
 using Lucinda.KeyTransparency;
 
-static byte[]? AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], byte[]?> askLog, Action<byte[]> store)
+static byte[]? AnswerUpdate(TransparencyServiceOperator serviceOperator, TransparencyRequest request, Func<byte[], CryptoResult<byte[]>> askLog, Action<byte[]> store)
 {
-    CryptoResult<byte[]> authorized = serviceOperator.Authorize(request);
-    if (authorized.ErrorCode == CryptoErrorCode.General)
+    // What was signed before has to be stored first, because nobody may get another value for the same version.
+    if (serviceOperator.AuthorizePending(request.Label) is { IsSuccess: true } pending
+        && (askLog(pending.Value) is not { IsSuccess: true } stored || serviceOperator.Confirm(pending.Value, stored.Value, store) is not { IsSuccess: true, Value: true }))
     {
-        // The answer to an earlier update got lost. The values have to be stored first, because nobody may get other ones for the same version.
-        if (serviceOperator.AuthorizePending(request.Label) is not { IsSuccess: true } pending || askLog(pending.Value) == null)
-        {
-            return null;
-        }
-
-        serviceOperator.Confirm(pending.Value);
-        authorized = serviceOperator.Authorize(request);
+        return null;
     }
 
+    // The operator calls store before it signs anything.
+    CryptoResult<byte[]> authorized = serviceOperator.Authorize(request, store);
     if (authorized.IsFailure)
     {
         return null;
     }
 
-    // Store this before the log can get it.
-    store(serviceOperator.Export());
-
-    // The log answers AnswerAuthorized(authorized). The user checks the answer, and sends the same request again when it contains a version of somebody else.
-    byte[]? answer = askLog(authorized.Value);
-    if (answer != null)
+    // The log answers AnswerAuthorized(authorized).
+    CryptoResult<byte[]> answer = askLog(authorized.Value);
+    if (answer.ErrorCode == CryptoErrorCode.InvalidArgument)
     {
-        serviceOperator.Confirm(authorized.Value);
-        store(serviceOperator.Export());
+        // The log refuses it. This is normal when the user only asks for news. Otherwise it has lost versions, and has to skip them.
+        authorized = serviceOperator.Authorize(request, store, skipLostVersions: true);
+        answer = authorized.IsSuccess ? askLog(authorized.Value) : answer;
     }
 
-    return answer;
+    if (answer.IsFailure)
+    {
+        return null;
+    }
+
+    serviceOperator.Confirm(authorized.Value, answer.Value, store);
+    return answer.Value;
 }
 ```
+
+Here `askLog` returns the error of the log, and `CryptoErrorCode.General` when the log cannot be reached. The user checks the answer, and sends the same request again when it contains a version of somebody else. Only one server may use the key of the service operator, and the connection with the log has to be authenticated, for example with TLS on both sides.
 
 With `ThirdPartyAuditing`, the connection between the log and the auditor has to be authenticated, for example with TLS on both sides. An update for the auditor has no signature, and somebody who changes one would make the auditor reject everything that follows. Users do not accept answers when the auditor is more than `MaximumAuditorLag` behind the newest entry. So the time between two entries and the delay of the auditor have to be shorter than that together.
 
@@ -301,7 +310,7 @@ The proofs grow with the logarithm of the number of users and entries. The value
 - A request begins with one byte for its type, and then follows the structure of the draft. The answers are exactly the structures of the draft.
 - A contact that has found two versions of a label one after the other only monitors the newer one when its position is below the older one. The algorithm in section 8.2 would otherwise reject an honest log.
 - An answer can contain at most 255 proofs and timestamps. So a client does not send a large monitoring map at once, but the older part first. An answer to an owner proves at most 30 distinguished entries, and the client asks again.
-- An entry can only add 100 versions to a label, and skip 100 more. When the service operator and the log disagree about more versions, entries that only skip versions come first, for up to 1,000 versions. Their `UpdateResponse` has neither values nor any `UpdateInfo`, and the client then asks again.
+- An entry can only add 100 versions to a label, and skip 100 more. When the service operator and the log disagree about more versions, entries that only skip versions come first, for up to 1,000 versions with one request. Their `UpdateResponse` has neither values nor any `UpdateInfo`, and the client then asks again.
 - The proof of an update leaves out distinguished entries (section 9.1). When the entry of a new version, or the one before it, is distinguished, the client does not know yet whether the version is as new as the log says. It does not send its monitoring map for these versions until the owner has checked that entry, and goes back to the time before when the log cannot prove it.
 - Two credentials that cannot both be true are rejected, for example with two values for one version. A credential is also rejected when its newest entry is in the future, or when the times of its entries do not fit to the ones that the user knows. The draft does not demand that, but the size of a log in a credential can be invented.
 - A proof omits lookups after an update (section 9.1, step 4) only when step 2 was carried out. An owner without a starting position does not check distinguished entries twice (section 8.2, step 2.4). The root of an empty prefix tree consists of zeros.

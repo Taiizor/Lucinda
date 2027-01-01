@@ -61,6 +61,9 @@ namespace Lucinda.KeyTransparency.Protocol
             }
         }
 
+        /// <summary>Gets a value indicating whether the state contains something that an answer has said, but not proven.</summary>
+        public bool HasUnproven => Versions.Values.Any(data => data.Commitment != null && !data.IsProven);
+
         /// <summary>Notes which versions an answer has proven.</summary>
         public void Prove(IEnumerable<uint> versions)
         {
@@ -73,7 +76,8 @@ namespace Lucinda.KeyTransparency.Protocol
         /// <summary>Begins to monitor a version.</summary>
         public void Watch(ulong position, uint version)
         {
-            Map.TryAdd(position, version);
+            // Monitoring an older version can have led to the same position before. The newer one counts: otherwise the log could show it once, and take it back.
+            Map[position] = Math.Max(version, Map.GetValueOrDefault(position));
             RemoveIncluded();
         }
 

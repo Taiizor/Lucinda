@@ -188,7 +188,7 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyRequest request = Value(alice.CreateUpdateRequest("alice", Bytes("key 1")));
             Assert.Equal(CryptoErrorCode.InvalidArgument, network.Log.AnswerOwner(request).ErrorCode);
 
-            byte[] authorized = Value(network.Operator.Authorize(request));
+            byte[] authorized = Value(network.Operator.Authorize(request, _ => { }));
             byte[] changed = [.. authorized];
             changed[^30] ^= 1;
             AssertDishonest(network.Log.AnswerAuthorized(changed));
@@ -251,14 +251,23 @@ namespace Lucinda.Tests.KeyTransparency
 
             // Another value for these versions is refused. After the log has stored the first ones, the user learns about them, and can go on.
             TransparencyRequest other = Value(alice.CreateUpdateRequest("alice", Bytes("key 3")));
-            Assert.Equal(CryptoErrorCode.General, network.Operator.Authorize(other).ErrorCode);
+            Assert.Equal(CryptoErrorCode.General, network.Operator.Authorize(other, _ => { }).ErrorCode);
             byte[] pending = Value(network.Operator.AuthorizePending("alice"));
-            Assert.Equal(CryptoErrorCode.General, network.Operator.Authorize(other).ErrorCode);
-            Value(network.Log.AnswerAuthorized(pending));
+            Assert.Equal(CryptoErrorCode.General, network.Operator.Authorize(other, _ => { }).ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidFormat, network.Operator.Confirm(pending, [1, 2, 3], _ => { }).ErrorCode);
+            byte[] answer = Value(network.Log.AnswerAuthorized(pending));
             Value(network.Log.AnswerAuthorized(pending));
             Assert.Equal(1u, network.Log.GetOrCreateLabel("alice").GreatestVersion);
-            Assert.True(Value(network.Operator.Confirm(pending)));
-            Assert.False(Value(network.Operator.Confirm(pending)));
+
+            // When the confirmation is not stored, the values stay pending.
+            Assert.Equal(CryptoErrorCode.StorageFailed, network.Operator.Confirm(pending, answer, _ => throw new IOException("The disk is full.")).ErrorCode);
+            byte[] state = network.Operator.Export();
+            Assert.Equal(pending, Value(network.Operator.AuthorizePending("alice")));
+            byte[]? stored = null;
+            Assert.True(Value(network.Operator.Confirm(pending, answer, data => stored = data)));
+            Assert.Equal(network.Operator.Export(), stored);
+            Assert.NotEqual(state, stored);
+            Assert.True(Value(network.Operator.Confirm(pending, answer, _ => Assert.Fail("Nothing has changed."))));
             Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.AuthorizePending("alice").ErrorCode);
             TransparencyUpdateResult update = network.Update(alice, "alice", "key 3");
             Assert.False(update.IsOwnUpdate);
@@ -280,13 +289,13 @@ namespace Lucinda.Tests.KeyTransparency
 
             // A late confirmation of earlier values says nothing about the ones that are pending now.
             TransparencyRequest next = Value(otherDevice.CreateUpdateRequest("alice", Bytes("key 6")));
-            Value(network.Operator.Authorize(next));
-            Assert.False(Value(network.Operator.Confirm(pending)));
+            Value(network.Operator.Authorize(next, _ => { }));
+            Assert.False(Value(network.Operator.Confirm(pending, answer, _ => { })));
             Assert.Equal(5u, Authorize(next).SignedVersion);
 
             ManagerUpdateRequest Authorize(TransparencyRequest item)
             {
-                return ManagerUpdateRequest.Read(new WireReader(Value(network.Operator.Authorize(item))), network.Log.Configuration);
+                return ManagerUpdateRequest.Read(new WireReader(Value(network.Operator.Authorize(item, _ => { }))), network.Log.Configuration);
             }
         }
 
@@ -299,12 +308,12 @@ namespace Lucinda.Tests.KeyTransparency
             network.Own(alice, "alice");
             network.Update(alice, "alice", "key 1");
             byte[][] tooMany = [.. Enumerable.Repeat(Bytes("x"), 101)];
-            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", tooMany))).ErrorCode);
-            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", new byte[65537]))).ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", tooMany)), _ => { }).ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", new byte[65537])), _ => { }).ErrorCode);
             foreach (uint version in (uint[])[1, 100, uint.MaxValue])
             {
                 TransparencyRequest invented = new(TransparencyRequestType.Update, null, "alice") { GreatestVersion = version, Values = [Bytes("x")] };
-                Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(invented).ErrorCode);
+                Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(invented, _ => { }).ErrorCode);
             }
 
             Assert.Equal(1u, Assert.Single(network.Update(alice, "alice", "key 2").Versions).Version);
@@ -324,7 +333,7 @@ namespace Lucinda.Tests.KeyTransparency
             for (uint claimed = 0; claimed < 1000; claimed += 100)
             {
                 TransparencyRequest forged = new(TransparencyRequestType.Update, null, "alice") { GreatestVersion = claimed, Values = [.. Enumerable.Repeat(Bytes("x"), 100)] };
-                CryptoResult<byte[]> authorized = network.Operator.Authorize(forged);
+                CryptoResult<byte[]> authorized = network.Operator.Authorize(forged, _ => { });
                 Assert.Equal(claimed == 0 ? CryptoErrorCode.None : claimed == 100 ? CryptoErrorCode.General : CryptoErrorCode.InvalidArgument, authorized.ErrorCode);
             }
 
@@ -338,6 +347,7 @@ namespace Lucinda.Tests.KeyTransparency
         [Theory]
         [InlineData(1, 100)]
         [InlineData(7, 100)]
+        [InlineData(13, 100)]
         [InlineData(1, 3)]
         public void LostVersions_DoNotLockTheLabel(int times, int count)
         {
@@ -356,7 +366,7 @@ namespace Lucinda.Tests.KeyTransparency
             do
             {
                 update = network.Update(alice, "alice", "new key");
-                Assert.InRange(++requests, 1, 10);
+                Assert.InRange(++requests, 1, 30);
             }
             while (!update.IsOwnUpdate);
 
@@ -369,6 +379,25 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.Equal(found.Version, network.Search(network.CreateClient(), "alice").Version);
         }
 
+        /// <summary>The log computes two proofs for every version that it skips, so one request cannot demand any number of them.</summary>
+        [Fact]
+        public void LostVersions_AreSkippedInSteps()
+        {
+            TransparencyNetwork network = new(mode: TransparencyDeploymentMode.ThirdPartyManagement);
+            for (int i = 0; i < 12; i++)
+            {
+                network.LoseVersions("alice", 100);
+            }
+
+            TransparencyRequest request = new(TransparencyRequestType.Update, null, "alice") { Values = [Bytes("key")] };
+            Value(network.Operator.Authorize(request, _ => { }, skipLostVersions: true));
+            byte[] authorized = Value(network.Operator.AuthorizePending("alice"));
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Log.AnswerAuthorized(authorized).ErrorCode);
+            Assert.Equal(1000, network.Log.GetOrCreateLabel("alice").Versions.Count);
+            Value(network.Log.AnswerAuthorized(authorized));
+            Assert.Equal(1201, network.Log.GetOrCreateLabel("alice").Versions.Count);
+        }
+
         /// <summary>The same, and the answer of the log to the next values got lost as well. The service operator then repeats an authorization that the log cannot continue.</summary>
         [Fact]
         public void LostVersions_DoNotLockPendingValues()
@@ -378,10 +407,34 @@ namespace Lucinda.Tests.KeyTransparency
             network.Own(alice, "alice");
             network.Update(alice, "alice", "key 0");
             network.LoseVersions("alice", 3);
-            Value(network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", Bytes("key 4"))), skipLostVersions: true));
+            Value(network.Operator.Authorize(Value(alice.CreateUpdateRequest("alice", Bytes("key 4"))), _ => { }, skipLostVersions: true));
             TransparencyVersion version = Assert.Single(network.Update(alice, "alice", "key 5").Versions);
             Assert.Equal((4u, "key 4"), (version.Version, System.Text.Encoding.UTF8.GetString(version.Value)));
             Assert.True(network.Update(alice, "alice", "key 5").IsOwnUpdate);
+        }
+
+        /// <summary>Nothing is signed before it is stored. Otherwise the service operator could sign another value after a restart.</summary>
+        [Fact]
+        public void ServiceOperator_SignsNothingThatItCannotStore()
+        {
+            TransparencyNetwork network = new(mode: TransparencyDeploymentMode.ThirdPartyManagement);
+            TransparencyClient alice = network.CreateClient();
+            network.Own(alice, "alice");
+            byte[] state = network.Operator.Export();
+            TransparencyRequest request = Value(alice.CreateUpdateRequest("alice", Bytes("key")));
+            Assert.Equal(CryptoErrorCode.StorageFailed, network.Operator.Authorize(request, _ => throw new IOException("The disk is full.")).ErrorCode);
+            Assert.Equal(state, network.Operator.Export());
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.AuthorizePending("alice").ErrorCode);
+            Assert.Equal(CryptoErrorCode.InvalidArgument, network.Operator.Authorize(request, null!).ErrorCode);
+
+            // The state that is stored contains the values already. No other request can come in between.
+            byte[] stored = [];
+            byte[] authorized = Value(network.Operator.Authorize(request, data => stored = data));
+            TransparencyServiceOperator restarted = Value(TransparencyServiceOperator.Import(network.Log.Configuration, network.ThirdPartyKey, stored));
+            Assert.Equal(
+                ManagerUpdateRequest.Read(new WireReader(authorized), network.Log.Configuration).Values[0].Signature,
+                ManagerUpdateRequest.Read(new WireReader(Value(restarted.AuthorizePending("alice"))), network.Log.Configuration).Values[0].Signature);
+            Assert.Equal(CryptoErrorCode.General, restarted.Authorize(Value(alice.CreateUpdateRequest("alice", Bytes("other key"))), _ => { }).ErrorCode);
         }
 
         /// <summary>An entry from the future stays the newest one until then. Nobody could use the log any more, and it cannot be removed.</summary>

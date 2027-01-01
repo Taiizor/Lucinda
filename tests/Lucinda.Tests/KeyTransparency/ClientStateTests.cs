@@ -211,18 +211,20 @@ namespace Lucinda.Tests.KeyTransparency
                 Assert.Equal(Bytes("key"), Value(_bob.VerifyCredential(Create())).Value);
             }
 
-            TransparencyPendingCredential pending = Assert.Single(_bob.PendingCredentials);
-            Assert.Equal(_network.Now.AddSeconds(-19), pending.AsOf);
+            // The oldest one, and the newest one
+            Assert.Equal([_network.Now.AddSeconds(-19), _network.Now], _bob.PendingCredentials.Select(pending => pending.AsOf));
             for (int i = 1; i < TransparencyClient.MaximumPendingPerLabel; i++)
             {
                 _network.Update(_alice, "alice", $"key {i}");
-                Value(_bob.VerifyCredential(Create()));
+                byte[] credential = Create();
+                Value(_bob.VerifyCredential(credential));
+                Value(_bob.VerifyCredential(credential));
             }
 
             _network.Update(_alice, "alice", "last key");
             Assert.Equal(CryptoErrorCode.General, _bob.VerifyCredential(Create()).ErrorCode);
-            Assert.Equal(TransparencyClient.MaximumPendingPerLabel, _bob.PendingCredentials.Count);
-            Assert.True(_bob.RemovePendingCredential(_bob.PendingCredentials[0].Data));
+            Assert.Equal(TransparencyClient.MaximumPendingPerLabel + 1, _bob.PendingCredentials.Count);
+            Assert.True(_bob.RemovePendingCredential(_bob.PendingCredentials[^1].Data));
             Value(_bob.VerifyCredential(Create()));
 
             byte[] Create()
@@ -316,6 +318,59 @@ namespace Lucinda.Tests.KeyTransparency
             Assert.True(confirmed > 0);
         }
 
+        /// <summary>
+        /// Bob waits for the confirmation of an honest credential with a key that was stolen later. Alice replaces it, and the log invents a newer credential with the old key to hide that. Nobody can confirm
+        /// it, so Bob is warned.
+        /// </summary>
+        [Fact]
+        public void InventedNewerCredential_IsNotForgotten()
+        {
+            int noticed = 0;
+            int accepted = 0;
+            for (int start = 31; start < 55; start += 2)
+            {
+                ClientStateTests test = new(new TransparencyNetwork());
+                TransparencyNetwork network = test._network;
+                test.Wait(start);
+                network.UpdateDistinguished(test._bob);
+                ulong position = test._bob.DistinguishedPositions[^1];
+                Value(network.Log.Publish([new("alice", Bytes("stolen key"))]));
+                test.Wait(1);
+                Assert.False(Value(test._bob.VerifyCredential(Value(network.Log.CreateCredential("alice", position)), "alice")).IsConfirmed);
+                TransparencyNetwork fork = new(network);
+                Value(network.Log.Publish([new("alice", Bytes("new key"))]));
+                for (int i = 0; i < 3; i++)
+                {
+                    test.Wait(1);
+                    fork.Now = network.Now;
+                    Value(fork.Log.Refresh());
+                }
+
+                TransparencyCredential found = Value(test._bob.VerifyCredential(Value(fork.Log.CreateCredential("alice", position)), "alice"));
+                Assert.Equal((false, network.Now), (found.IsConfirmed, found.AsOf));
+                accepted++;
+                bool isNoticed = false;
+                for (int day = 0; day < 9; day++)
+                {
+                    test.Wait(24);
+                    network.UpdateDistinguished(test._bob);
+                    foreach (TransparencyPendingCredential pending in test._bob.PendingCredentials)
+                    {
+                        isNoticed |= pending.IsContradicted || network.Now - pending.AsOf > TimeSpan.FromDays(7);
+                        if (pending.ConfirmingPosition is ulong confirming && network.Log.CreateCredentialUpdate(pending.Data, confirming) is { IsSuccess: true } update)
+                        {
+                            test._bob.ConfirmCredential(pending.Data, update.Value);
+                        }
+                    }
+                }
+
+                // When the entry with the stolen key itself is known to all users, the version counts as confirmed, see section 14.2.
+                noticed += isNoticed ? 1 : 0;
+            }
+
+            Assert.InRange(noticed, accepted - 2, accepted);
+        }
+
         [Fact]
         public void Credential_FromTheFutureIsNoProofOfAnything()
         {
@@ -338,6 +393,79 @@ namespace Lucinda.Tests.KeyTransparency
             label.Versions[0] = label.Versions[0] with { Value = null };
             Assert.Equal(CryptoErrorCode.InvalidArgument, _network.Log.CreateCredential("alice").ErrorCode);
             Assert.Equal(CryptoErrorCode.InvalidArgument, _network.Log.Answer(Value(_bob.CreateSearchRequest("alice"))).ErrorCode);
+        }
+
+        /// <summary>
+        /// Bob monitors version 0, and this has led him to the entry to which the log adds a wrong version 1. Then he searches, and gets the wrong key. The log takes it back before Alice can see it.
+        /// </summary>
+        [Fact]
+        public void NewVersion_AtAnEntryThatIsMonitoredAlready_CannotBeTakenBack()
+        {
+            for (int offset = 0; offset < 16; offset++)
+            {
+                ClientStateTests test = new(new TransparencyNetwork());
+                TransparencyNetwork network = test._network;
+                test.Wait(31);
+                for (int i = 0; i < offset; i++)
+                {
+                    Value(network.Log.Refresh());
+                }
+
+                network.Update(test._alice, "alice", "key");
+                PrefixNode honest = network.Log.Data.CurrentPrefixTree!;
+                network.Search(test._bob, "alice");
+                network.Now += TimeSpan.FromMinutes(1);
+                Value(network.Log.Publish([new("alice", Bytes("wrong key"))]));
+                network.Monitor(test._bob, "alice");
+                Assert.True(network.Search(test._bob, "alice").RequiresMonitoring);
+                TransparencyRequest request = Value(test._bob.CreateMonitorRequest("alice"));
+                Assert.Contains(1u, request.Entries.Select(entry => entry.Version));
+
+                // The log still knows the version, but the new entries do not have it.
+                bool isNoticed = false;
+                for (int hour = 0; hour < 60 && !isNoticed && test._bob.MonitoredLabels.Count > 0; hour++)
+                {
+                    network.Now += TimeSpan.FromHours(1);
+                    network.Log.Data.Append((ulong)network.Now.ToUnixTimeMilliseconds(), honest);
+                    request = Value(test._bob.CreateMonitorRequest("alice"));
+                    isNoticed = test._bob.ProcessMonitorResponse(request, network.Send(request)).ErrorCode == CryptoErrorCode.AuthenticationFailed;
+                }
+
+                Assert.True(isNoticed, $"Offset {offset}");
+            }
+        }
+
+        /// <summary>
+        /// The log is honest, but somebody has changed one byte of a search for an old version, which nothing has proven. Monitoring notices it later. This is one alarm, and not one for every day.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ChangedSearch_CausesOneAlarm(bool isChanged)
+        {
+            Wait(33);
+            _network.Update(_alice, "alice", [.. Enumerable.Range(0, 8).Select(i => $"key {i}")]);
+            Value(_network.Log.Refresh());
+            TransparencyRequest request = Value(_bob.CreateSearchRequest("alice", 6));
+            SearchResponse answer = SearchResponse.Read(new WireReader(_network.Send(request)), _bob.Configuration, hasVersion: false);
+            Assert.Equal([0u, 1u, 3u, 7u, 5u, 6u], BinaryLadder.GetVersions(6));
+            if (isChanged)
+            {
+                answer.BinaryLadder[4].Commitment![0] ^= 1;
+            }
+
+            Assert.True(Value(_bob.ProcessSearchResponse(request, WireWriter.Write(writer => answer.Write(writer, _bob.Configuration)))).RequiresMonitoring);
+            int alarms = 0;
+            for (int day = 0; day < 10 && _bob.MonitoredLabels.Count > 0; day++)
+            {
+                Wait(24);
+                request = Value(_bob.CreateMonitorRequest("alice"));
+                alarms += _bob.ProcessMonitorResponse(request, _network.Send(request)).ErrorCode == CryptoErrorCode.AuthenticationFailed ? 1 : 0;
+                _network.Search(_bob, "alice");
+            }
+
+            Assert.Equal(isChanged ? 1 : 0, alarms);
+            Assert.Empty(_bob.MonitoredLabels);
         }
 
         [Fact]

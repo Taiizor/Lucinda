@@ -84,7 +84,7 @@ namespace Lucinda.Tests.KeyTransparency
                                 GreatestVersion = network.Log.GetOrCreateLabel(labels[user]).GreatestVersion,
                                 Values = [Bytes("value " + value)],
                             };
-                            if (network.Operator.Authorize(unsent, skipLostVersions: true).IsSuccess)
+                            if (network.Operator.Authorize(unsent, _ => { }, skipLostVersions: true).IsSuccess)
                             {
                                 pending[labels[user]] = "value " + value++;
                                 Count("pending");

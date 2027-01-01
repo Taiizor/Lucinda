@@ -106,7 +106,7 @@ namespace Lucinda.Tests.KeyTransparency
             TransparencyRequest update = Value(alice.CreateUpdateRequest("alice", Bytes("key 4")));
             if (mode == TransparencyDeploymentMode.ThirdPartyManagement)
             {
-                file.Add($"{mode}/update-authorized", Value(network.Operator.Authorize(update)));
+                file.Add($"{mode}/update-authorized", Value(network.Operator.Authorize(update, _ => { })));
 
                 // The log never gets these. Afterwards it has to skip their versions.
                 network.LoseVersions("alice", 2);
@@ -233,7 +233,7 @@ namespace Lucinda.Tests.KeyTransparency
             {
                 TransparencyServiceOperator serviceOperator = Value(TransparencyServiceOperator.Import(log.Configuration, key, file[$"{mode}/operator"]));
                 Assert.Equal(file[$"{mode}/operator"], serviceOperator.Export());
-                Value(log.AnswerAuthorized(Value(serviceOperator.Authorize(Request(file, mode, "update")))));
+                Value(log.AnswerAuthorized(Value(serviceOperator.Authorize(Request(file, mode, "update"), _ => { }))));
             }
         }
     }
