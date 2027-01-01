@@ -5,6 +5,7 @@
 
 #if NETCOREAPP3_0_OR_GREATER || NET5_0_OR_GREATER
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using Lucinda.Utilities;
 using System.Security.Cryptography;
 
@@ -30,6 +31,9 @@ namespace Lucinda.Asymmetric
     /// Note: This class is only available on .NET Core 3.0+ and .NET 5.0+.
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class RsaEncryption : IAsymmetricEncryption
     {
         private readonly RSA _rsa;
@@ -39,13 +43,12 @@ namespace Lucinda.Asymmetric
         /// <summary>
         /// Initializes a new instance of the <see cref="RsaEncryption"/> class with a new key pair.
         /// </summary>
-        /// <param name="keySizeInBits">The key size in bits (2048, 3072, or 4096). Default is 2048.</param>
+        /// <param name="keySizeInBits">The key size in bits (2048, 3072, or 4096). Default is 3072.</param>
         /// <param name="padding">The padding mode to use. Default is OAEP with SHA-256.</param>
         /// <exception cref="ArgumentException">Thrown when the key size is not valid.</exception>
-        public RsaEncryption(int keySizeInBits = 2048, RSAEncryptionPadding? padding = null)
+        public RsaEncryption(int keySizeInBits = 3072, RSAEncryptionPadding? padding = null)
         {
             ValidateKeySize(keySizeInBits);
-            KeySizeInBits = keySizeInBits;
             _padding = padding ?? RSAEncryptionPadding.OaepSHA256;
             _rsa = RSA.Create(keySizeInBits);
             HasPrivateKey = true;
@@ -60,7 +63,6 @@ namespace Lucinda.Asymmetric
         public RsaEncryption(RSA rsa, RSAEncryptionPadding? padding = null)
         {
             _rsa = rsa ?? throw new ArgumentNullException(nameof(rsa));
-            KeySizeInBits = rsa.KeySize;
             _padding = padding ?? RSAEncryptionPadding.OaepSHA256;
             HasPrivateKey = CanExportPrivateKey();
         }
@@ -69,7 +71,7 @@ namespace Lucinda.Asymmetric
         public string AlgorithmName => $"RSA-{KeySizeInBits}";
 
         /// <inheritdoc/>
-        public int KeySizeInBits { get; }
+        public int KeySizeInBits => _rsa.KeySize;
 
         /// <inheritdoc/>
         public bool HasPrivateKey { get; private set; }
@@ -165,6 +167,9 @@ namespace Lucinda.Asymmetric
                     case KeyFormat.SubjectPublicKeyInfo:
                         keyData = _rsa.ExportSubjectPublicKeyInfo();
                         break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PublicKeyLabel, _rsa.ExportSubjectPublicKeyInfo());
+                        break;
                     case KeyFormat.RsaParameters:
                         RSAParameters parameters = _rsa.ExportParameters(false);
                         keyData = SerializeRsaParameters(parameters);
@@ -199,6 +204,9 @@ namespace Lucinda.Asymmetric
                     case KeyFormat.Pkcs8:
                         keyData = _rsa.ExportPkcs8PrivateKey();
                         break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PrivateKeyLabel, _rsa.ExportPkcs8PrivateKey());
+                        break;
                     case KeyFormat.RsaParameters:
                         RSAParameters parameters = _rsa.ExportParameters(true);
                         keyData = SerializeRsaParameters(parameters);
@@ -231,6 +239,9 @@ namespace Lucinda.Asymmetric
                 {
                     case KeyFormat.SubjectPublicKeyInfo:
                         _rsa.ImportSubjectPublicKeyInfo(keyData, out _);
+                        break;
+                    case KeyFormat.Pem:
+                        _rsa.ImportSubjectPublicKeyInfo(PemKeys.Decode(PemKeys.PublicKeyLabel, keyData), out _);
                         break;
                     case KeyFormat.RsaParameters:
                         RSAParameters parameters = DeserializeRsaParameters(keyData);
@@ -265,6 +276,9 @@ namespace Lucinda.Asymmetric
                 {
                     case KeyFormat.Pkcs8:
                         _rsa.ImportPkcs8PrivateKey(keyData, out _);
+                        break;
+                    case KeyFormat.Pem:
+                        _rsa.ImportPkcs8PrivateKey(PemKeys.Decode(PemKeys.PrivateKeyLabel, keyData), out _);
                         break;
                     case KeyFormat.RsaParameters:
                         RSAParameters parameters = DeserializeRsaParameters(keyData);
@@ -301,25 +315,21 @@ namespace Lucinda.Asymmetric
         /// <returns>The maximum plaintext size in bytes.</returns>
         public int GetMaxPlaintextSize()
         {
-            // OAEP with SHA-256 has 66 bytes of overhead
-            // OAEP with SHA-1 has 42 bytes of overhead
-            // PKCS#1 v1.5 has 11 bytes of overhead
             int keyBytes = KeySizeInBits / 8;
-
-            if (_padding == RSAEncryptionPadding.OaepSHA256)
-            {
-                return keyBytes - 66;
-            }
-            else if (_padding == RSAEncryptionPadding.OaepSHA1)
-            {
-                return keyBytes - 42;
-            }
-            else if (_padding == RSAEncryptionPadding.Pkcs1)
+            if (_padding.Mode == RSAEncryptionPaddingMode.Pkcs1)
             {
                 return keyBytes - 11;
             }
 
-            return keyBytes - 66; // Default conservative estimate
+            // OAEP needs two hashes and two bytes.
+            int hashBytes = _padding.OaepHashAlgorithm.Name switch
+            {
+                "SHA1" => 20,
+                "SHA384" => 48,
+                "SHA512" => 64,
+                _ => 32,
+            };
+            return keyBytes - (2 * hashBytes) - 2;
         }
 
         private bool CanExportPrivateKey()
@@ -350,102 +360,58 @@ namespace Lucinda.Asymmetric
             }
         }
 
+        /// <summary>
+        /// Writes the version and all parameters with length prefixes.
+        /// </summary>
         private static byte[] SerializeRsaParameters(RSAParameters parameters)
         {
-            // Simple serialization: concat all parameters with length prefixes
-            byte[][] components =
-            [
-                parameters.Modulus ?? [],
-                parameters.Exponent ?? [],
-                parameters.D ?? [],
-                parameters.P ?? [],
-                parameters.Q ?? [],
-                parameters.DP ?? [],
-                parameters.DQ ?? [],
-                parameters.InverseQ ?? []
-            ];
-
-            int totalLength = 4; // Version
-            foreach (byte[]? component in components)
+            using WireWriter writer = new();
+            writer.UInt32(1);
+            foreach (byte[]? component in new[]
             {
-                totalLength += 4 + component.Length;
+                parameters.Modulus,
+                parameters.Exponent,
+                parameters.D,
+                parameters.P,
+                parameters.Q,
+                parameters.DP,
+                parameters.DQ,
+                parameters.InverseQ,
+            })
+            {
+                writer.Vector(component ?? []);
             }
 
-            byte[] result = new byte[totalLength];
-            int offset = 0;
-
-            // Version
-            WriteInt32(result, offset, 1);
-            offset += 4;
-
-            // Write each component with length prefix
-            foreach (byte[]? component in components)
-            {
-                WriteInt32(result, offset, component.Length);
-                offset += 4;
-                if (component.Length > 0)
-                {
-                    Array.Copy(component, 0, result, offset, component.Length);
-                    offset += component.Length;
-                }
-            }
-
-            return result;
+            return writer.ToArray();
         }
 
         private static RSAParameters DeserializeRsaParameters(byte[] data)
         {
-            int offset = 0;
-
-            // Version
-            int version = ReadInt32(data, offset);
-            offset += 4;
-
-            if (version != 1)
+            WireReader reader = new(data);
+            if (reader.UInt32() != 1)
             {
                 throw new ArgumentException("Unsupported RSA parameters format version.");
             }
 
-            byte[][] components = new byte[8][];
-            for (int i = 0; i < 8; i++)
+            byte[]?[] components = new byte[8][];
+            for (int i = 0; i < components.Length; i++)
             {
-                int length = ReadInt32(data, offset);
-                offset += 4;
-                components[i] = new byte[length];
-                if (length > 0)
-                {
-                    Array.Copy(data, offset, components[i], 0, length);
-                    offset += length;
-                }
+                byte[] component = reader.Vector();
+                components[i] = component.Length > 0 ? component : null;
             }
 
+            reader.End();
             return new RSAParameters
             {
-                Modulus = components[0].Length > 0 ? components[0] : null,
-                Exponent = components[1].Length > 0 ? components[1] : null,
-                D = components[2].Length > 0 ? components[2] : null,
-                P = components[3].Length > 0 ? components[3] : null,
-                Q = components[4].Length > 0 ? components[4] : null,
-                DP = components[5].Length > 0 ? components[5] : null,
-                DQ = components[6].Length > 0 ? components[6] : null,
-                InverseQ = components[7].Length > 0 ? components[7] : null
+                Modulus = components[0],
+                Exponent = components[1],
+                D = components[2],
+                P = components[3],
+                Q = components[4],
+                DP = components[5],
+                DQ = components[6],
+                InverseQ = components[7],
             };
-        }
-
-        private static void WriteInt32(byte[] buffer, int offset, int value)
-        {
-            buffer[offset] = (byte)(value >> 24);
-            buffer[offset + 1] = (byte)(value >> 16);
-            buffer[offset + 2] = (byte)(value >> 8);
-            buffer[offset + 3] = (byte)value;
-        }
-
-        private static int ReadInt32(byte[] buffer, int offset)
-        {
-            return (buffer[offset] << 24) |
-                   (buffer[offset + 1] << 16) |
-                   (buffer[offset + 2] << 8) |
-                   buffer[offset + 3];
         }
 
         private void ThrowIfDisposed()

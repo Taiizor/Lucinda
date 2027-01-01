@@ -1,0 +1,89 @@
+(* Accounts with several devices. The server is the attacker. Bob has compared the safety number of Alice, so he knows her account key. *)
+
+const deviceList: bitstring.
+const linkLabel: bitstring.
+const noDevice: bitstring.
+
+free forAllDevices: bitstring [private].
+free afterRemoval: bitstring [private].
+free contacts: bitstring [private].
+
+(* Private keys of the devices. A session with a device is a key that only the device and Bob know, which handshake.pv shows. *)
+type device.
+fun digest(device): bitstring.
+fun session(device, bitstring): key [private].
+
+event Added(bitstring).
+event SentTo(bitstring).
+event Linked(bitstring, bitstring).
+event Accepted(bitstring, bitstring).
+event BobLearned().
+event BobSentAfterwards(bitstring).
+
+table bobs(bitstring).
+table devices(device, bitstring).
+
+letfun signed(content: bitstring, ec: ecsk, pq: pqsk) = (content, ecsign((deviceList, content), ec), pqsign((deviceList, content), pq)).
+
+(* Alice has a phone, and adds a laptop. The laptop is stolen, and she removes it. *)
+let Phone(ec: ecsk, pq: pqsk, phone: device, scanned: channel) =
+    let account = (ecpublic(ec), pqpublic(pq)) in
+    event Added(digest(phone));
+    out(net, signed((1, digest(phone), noDevice), ec, pq));
+
+    (* The phone reads the code on the screen of the laptop. *)
+    in(scanned, (laptop: bitstring, code: bitstring));
+    event Added(laptop);
+    let list = signed((2, digest(phone), laptop), ec, pq) in
+    out(net, list);
+    event Linked(laptop, account);
+    out(net, aenc(kdf(code, linkLabel), (account, list, contacts), laptop));
+
+    let removed = signed((3, digest(phone), noDevice), ec, pq) in
+    out(net, removed);
+
+    (* A message to Bob, who may not have heard of the removal. It contains the list. *)
+    get bobs(bob) in
+    out(net, aenc(session(phone, bob), removed, digest(phone))).
+
+let Laptop(laptop: device, screen: channel) =
+    new code: bitstring;
+    out(net, digest(laptop));
+    out(screen, (digest(laptop), code));
+    out(net, leakScreen(code));
+    in(net, response: bitstring);
+    let (account: bitstring, list: bitstring, received: bitstring) = adec(kdf(code, linkLabel), response, digest(laptop)) in
+    event Accepted(digest(laptop), account).
+
+let SendTo(recipient: bitstring, bob: bitstring, message: bitstring) =
+    get devices(target, =recipient) in
+    event SentTo(recipient);
+    out(net, aenc(session(target, bob), message, recipient)).
+
+let Bob(ec: ecpk, pq: pqpk, bob: bitstring) =
+    (* The first list comes from the server. *)
+    in(net, (content: bitstring, ecSigned: bitstring, pqSigned: bitstring));
+    if ecverify((deviceList, content), ecSigned, ec) = true then
+    if pqverify((deviceList, content), pqSigned, pq) = true then
+    let (version: nat, first: bitstring, second: bitstring) = content in
+    (SendTo(first, bob, forAllDevices) | SendTo(second, bob, forAllDevices) |
+
+    (* Then a message of the first device arrives, with a list. *)
+    in(net, message: bitstring);
+    get devices(sender, =first) in
+    let (content2: bitstring, ecSigned2: bitstring, pqSigned2: bitstring) = adec(session(sender, bob), message, first) in
+    if ecverify((deviceList, content2), ecSigned2, ec) = true then
+    if pqverify((deviceList, content2), pqSigned2, pq) = true then
+    let (version2: nat, first2: bitstring, second2: bitstring) = content2 in
+    if version2 > version then
+    event BobLearned();
+
+    (* The server tries to give him another list. *)
+    in(net, (content3: bitstring, ecSigned3: bitstring, pqSigned3: bitstring));
+    if ecverify((deviceList, content3), ecSigned3, ec) = true then
+    if pqverify((deviceList, content3), pqSigned3, pq) = true then
+    let (version3: nat, first3: bitstring, second3: bitstring) = content3 in
+    if version3 >= version2 then
+    event BobSentAfterwards(first3);
+    event BobSentAfterwards(second3);
+    (SendTo(first3, bob, afterRemoval) | SendTo(second3, bob, afterRemoval))).

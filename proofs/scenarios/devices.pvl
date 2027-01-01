@@ -1,0 +1,4 @@
+(* The attacker is the server, has a device of its own, and has stolen the laptop. It gets neither the code on the screen nor the account key. *)
+
+letfun leakScreen(code: bitstring) = nothing.
+letfun leakAccount(ec: ecsk, pq: pqsk) = nothing.

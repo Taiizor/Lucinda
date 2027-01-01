@@ -1,0 +1,3 @@
+(* The attacker is outside of the group. *)
+
+letfun leakGroup(chain: key, ec: ecsk) = nothing.

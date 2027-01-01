@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <Nullable>enable</Nullable>
@@ -8,12 +8,14 @@
         <IsTestProject>true</IsTestProject>
         <AnalysisLevel>preview</AnalysisLevel>
         <ImplicitUsings>enable</ImplicitUsings>
+        <!-- Set it to the output of Wycheproof/update.py with the option all, to test with all vectors. -->
+        <WycheproofDirectory Condition="'$(WycheproofDirectory)' == ''">Wycheproof\</WycheproofDirectory>
         <TargetFrameworks>net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
     </PropertyGroup>
 
     <ItemGroup>
+        <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
         <PackageReference Include="xunit.v3" Version="4.0.1" />
-        <PackageReference Include="FluentAssertions" Version="8.10.0" />
         <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.9.0" />
         <PackageReference Include="coverlet.collector" Version="10.0.1">
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -26,7 +28,17 @@
     </ItemGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="Formats\*.txt" LogicalName="Formats/%(Filename)" />
+        <EmbeddedResource Include="$(WycheproofDirectory)*.json.gz" LogicalName="Wycheproof/%(Filename)" />
+        <EmbeddedResource Include="Fuzzing\Regressions\**" LogicalName="Regressions/%(RecursiveDir)%(Filename)%(Extension)" />
+    </ItemGroup>
+
+    <ItemGroup>
         <ProjectReference Include="..\..\src\Lucinda\Lucinda.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Extensions.DependencyInjection\Lucinda.Extensions.DependencyInjection.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.KeyTransparency\Lucinda.KeyTransparency.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Storage.Sqlite\Lucinda.Storage.Sqlite.csproj" />
     </ItemGroup>
 
 </Project>

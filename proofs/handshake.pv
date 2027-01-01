@@ -1,0 +1,15 @@
+(* Can the attacker read a message between honest users? *)
+query attacker(secretOfInitiator).
+query attacker(secretOfResponder).
+
+(* Does an accepted message come from the user that it claims to come from, and is it accepted only once? *)
+query a: bitstring, b: bitstring, ek: G, m: bitstring;
+    inj-event(ResponderAccepted(a, b, ek, m)) && event(IsHonest(a)) ==> inj-event(InitiatorSent(a, b, ek, m)).
+query a: bitstring, b: bitstring, ek: G, m: bitstring;
+    inj-event(InitiatorAccepted(a, b, ek, m)) ==> inj-event(ResponderSent(a, b, ek, m)).
+
+(* The model is worth nothing when nobody ever accepts a message. These two must be reachable. *)
+query a: bitstring, b: bitstring, ek: G; event(InitiatorAccepted(a, b, ek, secretOfResponder)).
+query a: bitstring, b: bitstring, ek: G; event(ResponderAccepted(a, b, ek, secretOfInitiator)).
+
+process !User()

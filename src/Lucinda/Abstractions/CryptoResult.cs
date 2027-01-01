@@ -19,18 +19,23 @@ namespace Lucinda.Abstractions
         private readonly T? _value;
         private readonly string? _error;
 
-        private CryptoResult(T? value, string? error, bool isSuccess)
+        private CryptoResult(T? value, string? error, CryptoErrorCode errorCode)
         {
             _value = value;
             _error = error;
-            IsSuccess = isSuccess;
+            ErrorCode = errorCode;
         }
 
         /// <summary>
         /// Gets a value indicating whether the operation was successful.
         /// </summary>
         /// <value><c>true</c> if the operation succeeded; otherwise, <c>false</c>.</value>
-        public bool IsSuccess { get; }
+        public bool IsSuccess => ErrorCode == CryptoErrorCode.None;
+
+        /// <summary>
+        /// Gets the machine-readable reason of a failure, or <see cref="CryptoErrorCode.None"/> on success.
+        /// </summary>
+        public CryptoErrorCode ErrorCode { get; }
 
         /// <summary>
         /// Gets a value indicating whether the operation failed.
@@ -79,7 +84,7 @@ namespace Lucinda.Abstractions
         /// <returns>A successful <see cref="CryptoResult{T}"/> containing the value.</returns>
         public static CryptoResult<T> Success(T value)
         {
-            return new CryptoResult<T>(value, null, true);
+            return new CryptoResult<T>(value, null, CryptoErrorCode.None);
         }
 
         /// <summary>
@@ -89,7 +94,21 @@ namespace Lucinda.Abstractions
         /// <returns>A failed <see cref="CryptoResult{T}"/> containing the error.</returns>
         public static CryptoResult<T> Failure(string error)
         {
-            return new CryptoResult<T>(default, error, false);
+            return new CryptoResult<T>(default, error, CryptoErrorCode.General);
+        }
+
+        /// <summary>
+        /// Creates a failed result with the specified error message and error code.
+        /// </summary>
+        /// <param name="error">The error message describing the failure.</param>
+        /// <param name="errorCode">The machine-readable reason of the failure.</param>
+        /// <returns>A failed <see cref="CryptoResult{T}"/> containing the error.</returns>
+        public static CryptoResult<T> Failure(string error, CryptoErrorCode errorCode)
+        {
+            return new CryptoResult<T>(
+                default,
+                error,
+                errorCode == CryptoErrorCode.None ? CryptoErrorCode.General : errorCode);
         }
 
         /// <summary>

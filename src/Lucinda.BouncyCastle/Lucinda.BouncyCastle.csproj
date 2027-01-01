@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFrameworks>net6.0;net7.0;net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <LangVersion>preview</LangVersion>
+        <AnalysisLevel>preview</AnalysisLevel>
+        <RootNamespace>Lucinda.BouncyCastle</RootNamespace>
+        <AssemblyName>Lucinda.BouncyCastle</AssemblyName>
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <SuppressTfmSupportBuildWarnings>true</SuppressTfmSupportBuildWarnings>
+        <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <Version>2.0.0</Version>
+        <PackageId>Lucinda.BouncyCastle</PackageId>
+        <Title>Lucinda.BouncyCastle</Title>
+        <Authors>Lucinda Contributors</Authors>
+        <Company>$(Authors)</Company>
+        <Product>Lucinda</Product>
+        <Copyright>Copyright © $([System.DateTime]::Today.ToString(yyyy)) $(Authors)</Copyright>
+        <Description>Supplies ML-KEM, ML-DSA, X25519 and Ed25519 to Lucinda on platforms where .NET does not have them: .NET 6.0 to 9.0, Linux with OpenSSL before 3.5, macOS, iOS and Android. In the browser (WebAssembly, .NET 8.0 and later) it also supplies P-384 and AES. The algorithms come from the managed BouncyCastle.Cryptography package.</Description>
+        <PackageTags>lucinda;encryption;cryptography;e2ee;post-quantum;pqc;ml-kem;ml-dsa;x25519;ed25519;bouncycastle;webassembly;wasm;blazor</PackageTags>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
+        <PackageLicenseFile>LICENSE</PackageLicenseFile>
+        <PackageIcon>Lucinda.png</PackageIcon>
+        <PackageProjectUrl>https://github.com/Taiizor/Lucinda</PackageProjectUrl>
+        <RepositoryType>git</RepositoryType>
+        <RepositoryUrl>https://github.com/Taiizor/Lucinda</RepositoryUrl>
+        <PublishRepositoryUrl>true</PublishRepositoryUrl>
+        <EmbedUntrackedSources>true</EmbedUntrackedSources>
+        <IncludeSymbols>true</IncludeSymbols>
+        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Lucinda\Lucinda.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Lucinda.Tests" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Fuzz" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Mobile" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Portable" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Browser" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <None Include="README.md" Pack="true" PackagePath="" />
+        <None Include="..\..\LICENSE" Pack="true" PackagePath="" />
+        <None Include="..\Lucinda\Resources\Lucinda.png" Pack="true" PackagePath="" Visible="false" />
+    </ItemGroup>
+
+</Project>

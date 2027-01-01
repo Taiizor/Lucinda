@@ -1,0 +1,6 @@
+RESULT not attacker(secretOfInitiator[]) is true.
+RESULT not attacker(secretOfResponder[]) is true.
+RESULT inj-event(ResponderAccepted(a,b,ek_1,m)) && event(IsHonest(a)) ==> inj-event(InitiatorSent(a,b,ek_1,m)) is true.
+RESULT inj-event(InitiatorAccepted(a,b,ek_1,m)) ==> inj-event(ResponderSent(a,b,ek_1,m)) is true.
+RESULT not event(InitiatorAccepted(a,b,ek_1,secretOfResponder[])) is false.
+RESULT not event(ResponderAccepted(a,b,ek_1,secretOfInitiator[])) is false.

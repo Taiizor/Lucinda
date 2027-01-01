@@ -1,0 +1,92 @@
+name: "Mobile"
+
+on:
+    push:
+        branches: ["develop"]
+    pull_request:
+        branches: ["develop"]
+        paths: ["src/**", "tests/Lucinda.Tests/**", "tests/Lucinda.Tests.Portable/**", "tests/Lucinda.Tests.Mobile/**", ".github/workflows/mobile.yml"]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: mobile-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    DOTNET_NOLOGO: "1"
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+    android:
+        name: Android
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        env:
+            # The version that the workload compiles against, and the one that runs the tests
+            SDK_PLATFORM: platforms;android-37.0
+            EMULATOR_IMAGE: system-images;android-34;default;x86_64
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: 11.0.x
+
+            - name: Build
+              run: |
+                  dotnet workload install android
+                  dotnet restore tests/Lucinda.Tests.Mobile
+                  "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$SDK_PLATFORM" > /dev/null
+                  dotnet build tests/Lucinda.Tests.Mobile --no-restore -f net11.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:RuntimeIdentifier=android-x64
+                  find tests/Lucinda.Tests.Mobile/bin -name '*.apk'
+
+            - name: Start the emulator
+              run: |
+                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+                  sudo udevadm control --reload-rules
+                  sudo udevadm trigger --name-match=kvm
+                  tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+                  "$tools/sdkmanager" --install emulator platform-tools "$EMULATOR_IMAGE" > /dev/null
+
+                  # Otherwise the two tools use different directories.
+                  export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+                  mkdir "$ANDROID_AVD_HOME"
+                  echo no | "$tools/avdmanager" create avd --name tests --package "$EMULATOR_IMAGE"
+                  echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+                  nohup "$ANDROID_HOME/emulator/emulator" -avd tests -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+                  emulator=$!
+                  for attempt in $(seq 200); do
+                      [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && exit 0
+                      kill -0 "$emulator" 2> /dev/null || break
+                      sleep 3
+                  done
+                  tail -n 50 "$RUNNER_TEMP/emulator.log"
+                  exit 1
+
+            - name: Test
+              run: tests/Lucinda.Tests.Mobile/run-android.sh "$(find tests/Lucinda.Tests.Mobile/bin -name '*-Signed.apk' | head -n 1)"
+
+    ios:
+        name: iOS
+        runs-on: macos-latest
+        timeout-minutes: 60
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-dotnet@v6
+              with:
+                  dotnet-version: 11.0.x
+
+            - name: Build
+              run: |
+                  sudo xcode-select --switch /Applications/Xcode_26.0.1.app
+                  xcodebuild -version
+                  dotnet workload install ios
+                  dotnet build tests/Lucinda.Tests.Mobile
+
+            - name: Test
+              run: tests/Lucinda.Tests.Mobile/run-ios.sh "$(find tests/Lucinda.Tests.Mobile/bin -name '*.app' -type d | head -n 1)"

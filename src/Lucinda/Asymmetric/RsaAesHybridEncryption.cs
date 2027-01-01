@@ -27,6 +27,9 @@ namespace Lucinda.Asymmetric
     /// benefits of public-key cryptography for key exchange.
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class RsaAesHybridEncryption : IHybridEncryption
     {
         private readonly int _rsaKeySizeInBits;
@@ -37,11 +40,11 @@ namespace Lucinda.Asymmetric
         /// <summary>
         /// Initializes a new instance of the <see cref="RsaAesHybridEncryption"/> class.
         /// </summary>
-        /// <param name="rsaKeySizeInBits">The RSA key size in bits. Default is 2048.</param>
+        /// <param name="rsaKeySizeInBits">The RSA key size in bits. Default is 3072.</param>
         /// <param name="aesKeySizeInBits">The AES key size in bits. Default is 256.</param>
         /// <param name="rsaPadding">The RSA padding mode. Default is OAEP with SHA-256.</param>
         public RsaAesHybridEncryption(
-            int rsaKeySizeInBits = 2048,
+            int rsaKeySizeInBits = 3072,
             int aesKeySizeInBits = 256,
             RSAEncryptionPadding? rsaPadding = null)
         {
@@ -97,7 +100,7 @@ namespace Lucinda.Asymmetric
                         CryptoResult<byte[]> encryptResult = aes.Encrypt(plaintext, associatedData);
                         if (encryptResult.IsFailure)
                         {
-                            return CryptoResult<HybridEncryptedData>.Failure(encryptResult.Error);
+                            return CryptoResult<HybridEncryptedData>.Failure(encryptResult.Error, encryptResult.ErrorCode);
                         }
                         ciphertext = encryptResult.Value;
                     }
@@ -110,10 +113,7 @@ namespace Lucinda.Asymmetric
                         encapsulatedKey = rsa.Encrypt(aesKey, _rsaPadding);
                     }
 
-                    HybridEncryptedData result = new(encapsulatedKey, ciphertext)
-                    {
-                        Version = 1
-                    };
+                    HybridEncryptedData result = new(encapsulatedKey, ciphertext);
 
                     return CryptoResult<HybridEncryptedData>.Success(result);
                 }
@@ -122,6 +122,10 @@ namespace Lucinda.Asymmetric
                     // Securely clear the AES key
                     CryptoHelpers.SecureClear(aesKey);
                 }
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                return CryptoResult<HybridEncryptedData>.Failure($"Encryption failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
             }
             catch (Exception ex)
             {
@@ -179,6 +183,10 @@ namespace Lucinda.Asymmetric
             {
                 return CryptoResult<byte[]>.Failure($"Decryption failed: {ex.Message}");
             }
+            catch (PlatformNotSupportedException ex)
+            {
+                return CryptoResult<byte[]>.Failure($"Decryption failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
+            }
             catch (Exception ex)
             {
                 return CryptoResult<byte[]>.Failure($"Decryption failed: {ex.Message}");
@@ -204,6 +212,10 @@ namespace Lucinda.Asymmetric
 
                 return CryptoResult<AsymmetricKeyPair>.Success(
                     new AsymmetricKeyPair(publicKey, privateKey));
+            }
+            catch (PlatformNotSupportedException ex)
+            {
+                return CryptoResult<AsymmetricKeyPair>.Failure($"Key pair generation failed: {ex.Message}", CryptoErrorCode.AlgorithmUnavailable);
             }
             catch (Exception ex)
             {

@@ -3,7 +3,6 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 
-using FluentAssertions;
 using Lucinda.Utilities;
 using Xunit;
 
@@ -22,7 +21,7 @@ namespace Lucinda.Tests.Utilities
             bool result = CryptoHelpers.ConstantTimeEquals(a, b);
 
             // Assert
-            result.Should().BeTrue();
+            Assert.True(result);
         }
 
         [Fact]
@@ -36,7 +35,7 @@ namespace Lucinda.Tests.Utilities
             bool result = CryptoHelpers.ConstantTimeEquals(a, b);
 
             // Assert
-            result.Should().BeFalse();
+            Assert.False(result);
         }
 
         [Fact]
@@ -50,7 +49,7 @@ namespace Lucinda.Tests.Utilities
             bool result = CryptoHelpers.ConstantTimeEquals(a, b);
 
             // Assert
-            result.Should().BeFalse();
+            Assert.False(result);
         }
 
         [Fact]
@@ -64,7 +63,7 @@ namespace Lucinda.Tests.Utilities
             byte[] restored = CryptoHelpers.FromHexString(hex);
 
             // Assert
-            restored.Should().BeEquivalentTo(original);
+            Assert.Equal(original, restored);
         }
 
         [Fact]
@@ -78,7 +77,7 @@ namespace Lucinda.Tests.Utilities
             byte[] restored = CryptoHelpers.FromBase64(base64);
 
             // Assert
-            restored.Should().BeEquivalentTo(original);
+            Assert.Equal(original, restored);
         }
 
         [Fact]
@@ -92,7 +91,7 @@ namespace Lucinda.Tests.Utilities
             string restored = CryptoHelpers.GetUtf8String(bytes);
 
             // Assert
-            restored.Should().Be(original);
+            Assert.Equal(original, restored);
         }
 
         [Fact]
@@ -107,7 +106,7 @@ namespace Lucinda.Tests.Utilities
             byte[] result = CryptoHelpers.Concatenate(a, b, c);
 
             // Assert
-            result.Should().BeEquivalentTo(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+            Assert.Equal(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, result);
         }
 
         [Fact]
@@ -120,7 +119,7 @@ namespace Lucinda.Tests.Utilities
             byte[] hash = CryptoHelpers.ComputeSha256(data);
 
             // Assert
-            hash.Should().HaveCount(32); // SHA-256 is 256 bits = 32 bytes
+            Assert.Equal("DFFD6021BB2BD5B0AF676290809EC3A53191DD81C7F70A4B28688A362182986F", Convert.ToHexString(hash));
         }
 
         [Fact]
@@ -133,7 +132,7 @@ namespace Lucinda.Tests.Utilities
             byte[] hash = CryptoHelpers.ComputeSha384(data);
 
             // Assert
-            hash.Should().HaveCount(48); // SHA-384 is 384 bits = 48 bytes
+            Assert.Equal("5485CC9B3365B4305DFB4E8337E0A598A574F8242BF17289E0DD6C20A3CD44A089DE16AB4AB308F63E44B1170EB5F515", Convert.ToHexString(hash));
         }
 
         [Fact]
@@ -146,7 +145,7 @@ namespace Lucinda.Tests.Utilities
             byte[] hash = CryptoHelpers.ComputeSha512(data);
 
             // Assert
-            hash.Should().HaveCount(64); // SHA-512 is 512 bits = 64 bytes
+            Assert.Equal("374D794A95CDCFD8B35993185FEF9BA368F160D8DAF432D08BA9F1ED1E5ABE6CC69291E0FA2FE0006A52570EF18C19DEF4E617C33CE52EF0A6E5FBE318CB0387", Convert.ToHexString(hash));
         }
 
         [Fact]
@@ -160,7 +159,7 @@ namespace Lucinda.Tests.Utilities
             byte[] mac = CryptoHelpers.ComputeHmacSha256(key, data);
 
             // Assert
-            mac.Should().HaveCount(32); // HMAC-SHA256 is 256 bits = 32 bytes
+            Assert.Equal("79774090145C3F263969DF659B5706BAA1D03045D3F55002CF17DA54E788FC22", Convert.ToHexString(mac));
         }
 
         [Fact]
@@ -175,7 +174,7 @@ namespace Lucinda.Tests.Utilities
             byte[] mac2 = CryptoHelpers.ComputeHmacSha256(key, data);
 
             // Assert
-            mac1.Should().BeEquivalentTo(mac2);
+            Assert.Equal(mac2, mac1);
         }
 
         [Fact]
@@ -188,7 +187,7 @@ namespace Lucinda.Tests.Utilities
             CryptoHelpers.SecureClear(data);
 
             // Assert
-            data.Should().OnlyContain(b => b == 0);
+            Assert.Equal(new byte[8], data);
         }
     }
 }

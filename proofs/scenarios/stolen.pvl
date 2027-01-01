@@ -1,0 +1,6 @@
+(* The attacker gets the devices of all users in phase 1. The keys of used one-time pre-keys and the ephemeral keys are deleted by then. *)
+
+let LeakIdentity(ik: exponent, ec: ecsk, pq: pqsk) = phase 1; out(net, (ik, ec, pq)).
+let LeakSignedPreKey(spk: exponent, kspk: kemsk) = phase 1; out(net, (spk, kspk)).
+let LeakOneTimePreKey(opk: exponent, kopk: kemsk) = 0.
+let LeakEphemeral(e: exponent) = 0.

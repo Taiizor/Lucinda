@@ -1,0 +1,4 @@
+(* Every message contains a hash of the account that sends it and of the account to which it goes. *)
+
+const bindingLabel: bitstring.
+letfun binding(sender: bitstring, recipient: bitstring) = hash((bindingLabel, sender, recipient)).

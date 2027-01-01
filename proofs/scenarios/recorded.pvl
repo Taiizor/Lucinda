@@ -1,0 +1,6 @@
+(* The attacker records everything, and gets a quantum computer in phase 1. It then knows all elliptic-curve keys. *)
+
+let LeakIdentity(ik: exponent, ec: ecsk, pq: pqsk) = phase 1; out(net, (ik, ec)).
+let LeakSignedPreKey(spk: exponent, kspk: kemsk) = phase 1; out(net, spk).
+let LeakOneTimePreKey(opk: exponent, kopk: kemsk) = phase 1; out(net, opk).
+let LeakEphemeral(e: exponent) = phase 1; out(net, e).

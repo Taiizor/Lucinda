@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!-- Searches with AFL++ for inputs that the parsers do not expect. See run.sh. -->
+    <PropertyGroup>
+        <Nullable>enable</Nullable>
+        <OutputType>Exe</OutputType>
+        <IsPackable>false</IsPackable>
+        <LangVersion>preview</LangVersion>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <TargetFramework>net11.0</TargetFramework>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <RootNamespace>Lucinda.Tests.Fuzz</RootNamespace>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <Compile Include="..\Lucinda.Tests\Fuzzing\FuzzTarget*.cs;..\Lucinda.Tests\TestSetup.cs;..\Lucinda.Tests\KeyTransparency\TransparencyFixture.cs;..\Lucinda.Tests\Messaging\FormatFile.cs;..\Lucinda.Tests\Messaging\MessagingUser.cs" LinkBase="Tests" />
+        <EmbeddedResource Include="..\Lucinda.Tests\Formats\*.txt" LogicalName="Formats/%(Filename)" />
+        <PackageReference Include="SharpFuzz" Version="2.3.0" />
+        <PackageReference Include="xunit.v3.assert" Version="4.0.1" />
+        <PackageReference Include="xunit.v3.extensibility.core" Version="4.0.1" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\Lucinda\Lucinda.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.KeyTransparency\Lucinda.KeyTransparency.csproj" />
+    </ItemGroup>
+
+</Project>

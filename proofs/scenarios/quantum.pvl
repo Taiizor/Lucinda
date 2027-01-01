@@ -1,0 +1,6 @@
+(* The attacker has a quantum computer from the beginning. It knows all elliptic-curve keys, and can forge ECDSA signatures. *)
+
+let LeakIdentity(ik: exponent, ec: ecsk, pq: pqsk) = out(net, (ik, ec)).
+let LeakSignedPreKey(spk: exponent, kspk: kemsk) = out(net, spk).
+let LeakOneTimePreKey(opk: exponent, kopk: kemsk) = out(net, opk).
+let LeakEphemeral(e: exponent) = out(net, e).

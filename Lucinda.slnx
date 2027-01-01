@@ -8,6 +8,11 @@
     <Project Path="benchmarks/Lucinda.Benchmarks/Lucinda.Benchmarks.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="samples/Lucinda.Samples.Browser/Lucinda.Samples.Browser.csproj" />
+    <Project Path="samples/Lucinda.Samples.FilesAndBackup/Lucinda.Samples.FilesAndBackup.csproj" />
+    <Project Path="samples/Lucinda.Samples.KeyTransparency/Lucinda.Samples.KeyTransparency.csproj" />
+    <Project Path="samples/Lucinda.Samples.MultiDevice/Lucinda.Samples.MultiDevice.csproj" />
+    <Project Path="samples/Lucinda.Samples.SealedSender/Lucinda.Samples.SealedSender.csproj" />
     <Project Path="samples/Lucinda.Samples.SecureMessaging/Lucinda.Samples.SecureMessaging.csproj" />
     <Project Path="samples/Lucinda.Samples.SignalProtocol/Lucinda.Samples.SignalProtocol.csproj" />
     <Project Path="samples/Lucinda.Samples/Lucinda.Samples.csproj" />
@@ -22,10 +27,24 @@
     <File Path="global.json" />
     <File Path="NuGet.Config" />
   </Folder>
+  <Folder Name="/docs/">
+    <File Path="docs/MIGRATION-2.0.md" />
+    <File Path="docs/PROTOCOL.md" />
+  </Folder>
   <Folder Name="/src/">
+    <Project Path="src/Lucinda.BouncyCastle/Lucinda.BouncyCastle.csproj" />
+    <Project Path="src/Lucinda.Extensions.DependencyInjection/Lucinda.Extensions.DependencyInjection.csproj" />
+    <Project Path="src/Lucinda.KeyTransparency/Lucinda.KeyTransparency.csproj" />
+    <Project Path="src/Lucinda.Storage.Browser/Lucinda.Storage.Browser.csproj" />
+    <Project Path="src/Lucinda.Storage.Sqlite/Lucinda.Storage.Sqlite.csproj" />
     <Project Path="src/Lucinda/Lucinda.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Lucinda.Samples.Tests/Lucinda.Samples.Tests.csproj" />
+    <Project Path="tests/Lucinda.Tests.Browser/Lucinda.Tests.Browser.csproj" />
+    <Project Path="tests/Lucinda.Tests.Fuzz/Lucinda.Tests.Fuzz.csproj" />
+    <Project Path="tests/Lucinda.Tests.Legacy/Lucinda.Tests.Legacy.csproj" />
+    <Project Path="tests/Lucinda.Tests.Portable/Lucinda.Tests.Portable.csproj" />
     <Project Path="tests/Lucinda.Tests/Lucinda.Tests.csproj" />
   </Folder>
 </Solution>

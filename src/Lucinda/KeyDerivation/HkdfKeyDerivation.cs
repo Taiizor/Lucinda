@@ -50,20 +50,22 @@ namespace Lucinda.KeyDerivation
         /// <inheritdoc/>
         public string AlgorithmName => $"HKDF-{_hashAlgorithm.Name}";
 
-        /// <inheritdoc/>
+        /// <summary>
+        /// Always fails, because HKDF is not suitable for passwords. Use <see cref="Pbkdf2KeyDerivation"/> instead.
+        /// </summary>
+        /// <param name="password">Not used.</param>
+        /// <param name="salt">Not used.</param>
+        /// <param name="iterations">Not used.</param>
+        /// <param name="derivedKeyLength">Not used.</param>
+        /// <returns>A failure.</returns>
         public CryptoResult<byte[]> DeriveKey(string password, byte[] salt, int iterations, int derivedKeyLength)
         {
             ThrowIfDisposed();
 
-            // HKDF is not designed for password-based key derivation
-            // Convert the password to bytes and use it as input key material
-            if (string.IsNullOrEmpty(password))
-            {
-                return CryptoResult<byte[]>.Failure("Password cannot be null or empty.");
-            }
-
-            byte[] inputKeyMaterial = CryptoHelpers.GetUtf8Bytes(password);
-            return DeriveKey(inputKeyMaterial, salt, null, derivedKeyLength);
+            // HKDF has no iterations. Ignoring them would turn a password into a key that is easy to guess.
+            return CryptoResult<byte[]>.Failure(
+                "HKDF is not suitable for passwords. Use Pbkdf2KeyDerivation.",
+                CryptoErrorCode.InvalidArgument);
         }
 
         /// <inheritdoc/>

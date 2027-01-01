@@ -7,6 +7,8 @@
 using System;
 #endif
 
+using Lucinda.Internal;
+
 namespace Lucinda.Abstractions
 {
     /// <summary>
@@ -30,6 +32,8 @@ namespace Lucinda.Abstractions
     /// </exception>
     public sealed class HybridEncryptedData(byte[] encapsulatedKey, byte[] ciphertext)
     {
+        private const int CurrentVersion = 1;
+
         /// <summary>
         /// Gets the encapsulated (asymmetrically encrypted) symmetric key.
         /// </summary>
@@ -46,7 +50,7 @@ namespace Lucinda.Abstractions
         /// Gets or sets the version identifier for the encryption format.
         /// </summary>
         /// <value>The format version (default is 1).</value>
-        public int Version { get; set; } = 1;
+        public int Version => CurrentVersion;
 
         /// <summary>
         /// Gets or sets optional metadata associated with the encrypted data.
@@ -64,36 +68,13 @@ namespace Lucinda.Abstractions
         /// </remarks>
         public byte[] ToBytes()
         {
-            int metadataLength = Metadata?.Length ?? 0;
-            int totalLength = 4 + 4 + EncapsulatedKey.Length + 4 + Ciphertext.Length + 4 + metadataLength;
-            byte[] result = new byte[totalLength];
-            int offset = 0;
-
-            // Version
-            WriteInt32(result, offset, Version);
-            offset += 4;
-
-            // Encapsulated key
-            WriteInt32(result, offset, EncapsulatedKey.Length);
-            offset += 4;
-            Array.Copy(EncapsulatedKey, 0, result, offset, EncapsulatedKey.Length);
-            offset += EncapsulatedKey.Length;
-
-            // Ciphertext
-            WriteInt32(result, offset, Ciphertext.Length);
-            offset += 4;
-            Array.Copy(Ciphertext, 0, result, offset, Ciphertext.Length);
-            offset += Ciphertext.Length;
-
-            // Metadata
-            WriteInt32(result, offset, metadataLength);
-            offset += 4;
-            if (Metadata != null && metadataLength > 0)
-            {
-                Array.Copy(Metadata, 0, result, offset, metadataLength);
-            }
-
-            return result;
+            using WireWriter writer = new();
+            return writer
+                .UInt32((uint)Version)
+                .Vector(EncapsulatedKey)
+                .Vector(Ciphertext)
+                .Vector(Metadata ?? [])
+                .ToArray();
         }
 
         /// <summary>
@@ -106,86 +87,26 @@ namespace Lucinda.Abstractions
         /// </returns>
         public static CryptoResult<HybridEncryptedData> FromBytes(byte[] data)
         {
-            if (data == null || data.Length < 16)
-            {
-                return CryptoResult<HybridEncryptedData>.Failure("Invalid encrypted data format: data is too short.");
-            }
-
-            try
-            {
-                int offset = 0;
-
-                // Version
-                int version = ReadInt32(data, offset);
-                offset += 4;
-
-                // Encapsulated key
-                int keyLength = ReadInt32(data, offset);
-                offset += 4;
-                if (keyLength < 0 || offset + keyLength > data.Length)
+            return data == null
+                ? CryptoResult<HybridEncryptedData>.Failure("Data cannot be null.", CryptoErrorCode.InvalidArgument)
+                : Guarded.Run("Reading the encrypted data", () =>
                 {
-                    return CryptoResult<HybridEncryptedData>.Failure("Invalid encrypted data format: invalid key length.");
-                }
-                byte[] encapsulatedKey = new byte[keyLength];
-                Array.Copy(data, offset, encapsulatedKey, 0, keyLength);
-                offset += keyLength;
-
-                // Ciphertext
-                if (offset + 4 > data.Length)
-                {
-                    return CryptoResult<HybridEncryptedData>.Failure("Invalid encrypted data format: missing ciphertext length.");
-                }
-                int ciphertextLength = ReadInt32(data, offset);
-                offset += 4;
-                if (ciphertextLength < 0 || offset + ciphertextLength > data.Length)
-                {
-                    return CryptoResult<HybridEncryptedData>.Failure("Invalid encrypted data format: invalid ciphertext length.");
-                }
-                byte[] ciphertext = new byte[ciphertextLength];
-                Array.Copy(data, offset, ciphertext, 0, ciphertextLength);
-                offset += ciphertextLength;
-
-                // Metadata (optional)
-                byte[]? metadata = null;
-                if (offset + 4 <= data.Length)
-                {
-                    int metadataLength = ReadInt32(data, offset);
-                    offset += 4;
-                    if (metadataLength > 0 && offset + metadataLength <= data.Length)
+                    WireReader reader = new(data);
+                    uint version = reader.UInt32();
+                    if (version != CurrentVersion)
                     {
-                        metadata = new byte[metadataLength];
-                        Array.Copy(data, offset, metadata, 0, metadataLength);
+                        throw new ProtocolException(CryptoErrorCode.InvalidFormat, $"Unsupported version: {version}.");
                     }
-                }
 
-                HybridEncryptedData result = new(encapsulatedKey, ciphertext)
-                {
-                    Version = version,
-                    Metadata = metadata
-                };
-
-                return CryptoResult<HybridEncryptedData>.Success(result);
-            }
-            catch (Exception ex)
-            {
-                return CryptoResult<HybridEncryptedData>.Failure($"Failed to deserialize encrypted data: {ex.Message}");
-            }
-        }
-
-        private static void WriteInt32(byte[] buffer, int offset, int value)
-        {
-            buffer[offset] = (byte)(value >> 24);
-            buffer[offset + 1] = (byte)(value >> 16);
-            buffer[offset + 2] = (byte)(value >> 8);
-            buffer[offset + 3] = (byte)value;
-        }
-
-        private static int ReadInt32(byte[] buffer, int offset)
-        {
-            return (buffer[offset] << 24) |
-                   (buffer[offset + 1] << 16) |
-                   (buffer[offset + 2] << 8) |
-                   buffer[offset + 3];
+                    byte[] encapsulatedKey = reader.Vector();
+                    byte[] ciphertext = reader.Vector();
+                    byte[] metadata = reader.Vector();
+                    reader.End();
+                    return new HybridEncryptedData(encapsulatedKey, ciphertext)
+                    {
+                        Metadata = metadata.Length > 0 ? metadata : null,
+                    };
+                });
         }
     }
 }

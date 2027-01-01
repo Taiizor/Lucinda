@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+
+    <!-- Runs the tests of Lucinda.Tests in a browser. Start it with run.mjs. -->
+    <PropertyGroup>
+        <Nullable>enable</Nullable>
+        <OutputType>Exe</OutputType>
+        <IsPackable>false</IsPackable>
+        <LangVersion>preview</LangVersion>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <!-- Set it to the output of Wycheproof/update.py with the option all, to test with all vectors. -->
+        <WycheproofDirectory Condition="'$(WycheproofDirectory)' == ''">..\Lucinda.Tests\Wycheproof\</WycheproofDirectory>
+        <TargetFrameworks>net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
+        <RootNamespace>Lucinda.Tests</RootNamespace>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <!-- Tests that need an algorithm that the browser lacks skip themselves. -->
+        <NoWarn>$(NoWarn);CA1416;IL2026;IL2070;IL2072</NoWarn>
+        <!-- The tests are found with reflection. -->
+        <PublishTrimmed>false</PublishTrimmed>
+        <!-- For the generated code of JSImport. -->
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <!-- The browser does not have the algorithms of the excluded tests. BrowserTests checks how the classes report that. -->
+    <ItemGroup>
+        <Compile Include="..\Lucinda.Tests\**\*.cs" Exclude="..\Lucinda.Tests\bin\**;..\Lucinda.Tests\obj\**;..\Lucinda.Tests\Packages\SqliteSessionStorageTests.cs;..\Lucinda.Tests\Symmetric\AesGcmEncryptionTests.cs;..\Lucinda.Tests\Primitives\OperatingSystemPrimitiveTests.cs" LinkBase="Tests" />
+        <Compile Include="..\Lucinda.Tests.Portable\PortableTestRunner.cs" />
+        <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
+        <PackageReference Include="xunit.v3.assert" Version="4.0.1" />
+        <PackageReference Include="xunit.v3.extensibility.core" Version="4.0.1" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <EmbeddedResource Include="..\Lucinda.Tests\Formats\*.txt" LogicalName="Formats/%(Filename)" />
+        <EmbeddedResource Include="$(WycheproofDirectory)*.json.gz" LogicalName="Wycheproof/%(Filename)" />
+        <EmbeddedResource Include="..\Lucinda.Tests\Fuzzing\Regressions\**" LogicalName="Regressions/%(RecursiveDir)%(Filename)%(Extension)" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\Lucinda\Lucinda.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Extensions.DependencyInjection\Lucinda.Extensions.DependencyInjection.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.KeyTransparency\Lucinda.KeyTransparency.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Storage.Browser\Lucinda.Storage.Browser.csproj" />
+    </ItemGroup>
+
+</Project>

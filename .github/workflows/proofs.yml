@@ -1,0 +1,39 @@
+name: "Proofs"
+
+on:
+    push:
+        paths: ["proofs/**", ".github/workflows/proofs.yml"]
+    pull_request:
+        branches: ["develop"]
+        paths: ["proofs/**", ".github/workflows/proofs.yml"]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: proofs-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    proverif:
+        name: ProVerif
+        # Newer versions do not have the package ocaml-nox.
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Build ProVerif
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y -qq ocaml-nox ocaml-findlib
+                  cd "$RUNNER_TEMP"
+                  curl -sSfL --retry 3 -o proverif.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz
+                  echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  proverif.tar.gz" | sha256sum --check
+                  tar -xzf proverif.tar.gz
+                  cd proverif2.05
+                  ./build -nointeract
+
+            - name: Check the models
+              run: proofs/check.sh "$RUNNER_TEMP/proverif2.05/proverif"

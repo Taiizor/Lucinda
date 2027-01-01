@@ -1,0 +1,33 @@
+(* Can the server read what Bob sends, and what the phone gives to the laptop? The thief of the laptop reads the first message, of course. *)
+query attacker(afterRemoval).
+query attacker(contacts).
+
+(* Does Bob only send to devices that Alice added? *)
+query d: bitstring; event(SentTo(d)) ==> event(Added(d)).
+
+(* Does the laptop only join the account whose phone has read its code? *)
+query d: bitstring, a: bitstring; event(Accepted(d, a)) ==> event(Linked(d, a)).
+
+(* Bob can learn about the removal, and goes on writing to the phone. *)
+query event(BobLearned()).
+query d: bitstring; event(BobSentAfterwards(d)).
+
+process
+    new ec: ecsk;
+    new pq: pqsk;
+    new phone: device;
+    new laptop: device;
+    new spy: device;
+    new bob: bitstring;
+    new screen: channel;
+    insert bobs(bob);
+    insert devices(phone, digest(phone));
+    insert devices(laptop, digest(laptop));
+    insert devices(spy, digest(spy));
+    out(net, (ecpublic(ec), pqpublic(pq), digest(phone), bob));
+
+    (* The spy is a device of the server, and the laptop gets stolen. *)
+    out(net, (spy, session(spy, bob)));
+    out(net, session(laptop, bob));
+    out(net, leakAccount(ec, pq));
+    (Phone(ec, pq, phone, screen) | Laptop(laptop, screen) | !Bob(ecpublic(ec), pqpublic(pq), bob))

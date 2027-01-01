@@ -93,7 +93,9 @@ namespace Lucinda.Utilities
 #else
             RandomNumberGenerator.Fill(bytes);
 #endif
-            return Math.Abs(BitConverter.ToInt32(bytes, 0));
+
+            // Clearing the sign bit works for every value, in contrast to Math.Abs, which throws for int.MinValue.
+            return BitConverter.ToInt32(bytes, 0) & int.MaxValue;
         }
 
         /// <summary>
@@ -113,18 +115,16 @@ namespace Lucinda.Utilities
 #if NET6_0_OR_GREATER
             return RandomNumberGenerator.GetInt32(minValue, maxValue);
 #else
-            long range = (long)maxValue - minValue;
-            byte[] bytes = new byte[4];
-#if NETSTANDARD2_0
-            _rng.GetBytes(bytes);
-#else
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
+            // Values from the incomplete last range are rejected, so all results are equally likely.
+            ulong range = (ulong)((long)maxValue - minValue);
+            ulong limit = (1UL << 32) / range * range;
+            ulong value;
+            do
             {
-                rng.GetBytes(bytes);
+                value = BitConverter.ToUInt32(GenerateBytes(4), 0);
             }
-#endif
-            uint randomValue = (uint)BitConverter.ToInt32(bytes, 0);
-            return (int)(minValue + (randomValue % range));
+            while (value >= limit);
+            return (int)(minValue + (long)(value % range));
 #endif
         }
 

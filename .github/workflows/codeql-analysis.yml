@@ -61,12 +61,7 @@ jobs:
                       8.0.x
                       9.0.x
                       10.0.x
-
-            - name: Setup .NET 11
-              uses: actions/setup-dotnet@v6
-              with:
-                  dotnet-version: 11.0.x
-                  dotnet-quality: preview
+                      11.0.x
 
             - name: Restore the Lucinda
               run: dotnet restore ${{ matrix.solution }} -p:Configuration=${{ matrix.configuration }} -p:UseSharedCompilation=false --configfile ./NuGet.Config

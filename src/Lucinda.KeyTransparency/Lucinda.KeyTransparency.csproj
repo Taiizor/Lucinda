@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFrameworks>net6.0;net7.0;net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <LangVersion>preview</LangVersion>
+        <AnalysisLevel>preview</AnalysisLevel>
+        <RootNamespace>Lucinda.KeyTransparency</RootNamespace>
+        <AssemblyName>Lucinda.KeyTransparency</AssemblyName>
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <SuppressTfmSupportBuildWarnings>true</SuppressTfmSupportBuildWarnings>
+        <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
+    </PropertyGroup>
+
+    <PropertyGroup>
+        <Version>2.0.0-preview.1</Version>
+        <PackageId>Lucinda.KeyTransparency</PackageId>
+        <Title>Lucinda.KeyTransparency</Title>
+        <Authors>Lucinda Contributors</Authors>
+        <Company>$(Authors)</Company>
+        <Product>Lucinda</Product>
+        <Copyright>Copyright © $([System.DateTime]::Today.ToString(yyyy)) $(Authors)</Copyright>
+        <Description>Key transparency for Lucinda, after draft-ietf-keytrans-protocol-06 of the IETF: applications verify that a server shows everybody the same public keys, and users notice a wrong key in their name. Contains the client, a reference log, an auditor and a manager. This is a preview, because the draft can still change.</Description>
+        <PackageTags>lucinda;encryption;e2ee;key-transparency;keytrans;vrf;merkle-tree;transparency-log</PackageTags>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
+        <PackageLicenseFile>LICENSE</PackageLicenseFile>
+        <PackageIcon>Lucinda.png</PackageIcon>
+        <PackageProjectUrl>https://github.com/Taiizor/Lucinda</PackageProjectUrl>
+        <RepositoryType>git</RepositoryType>
+        <RepositoryUrl>https://github.com/Taiizor/Lucinda</RepositoryUrl>
+        <PublishRepositoryUrl>true</PublishRepositoryUrl>
+        <EmbedUntrackedSources>true</EmbedUntrackedSources>
+        <IncludeSymbols>true</IncludeSymbols>
+        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Lucinda.Tests" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Fuzz" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Mobile" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Portable" />
+        <InternalsVisibleTo Include="Lucinda.Tests.Browser" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <None Include="README.md" Pack="true" PackagePath="" />
+        <None Include="..\..\LICENSE" Pack="true" PackagePath="" />
+        <None Include="..\Lucinda\Resources\Lucinda.png" Pack="true" PackagePath="" Visible="false" />
+    </ItemGroup>
+
+</Project>

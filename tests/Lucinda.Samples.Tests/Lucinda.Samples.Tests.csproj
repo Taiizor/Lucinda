@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!-- Starts every sample as a user would and compares its output with the expected one, and compiles the examples of the documentation. -->
+    <PropertyGroup>
+        <Nullable>enable</Nullable>
+        <OutputType>Exe</OutputType>
+        <IsPackable>false</IsPackable>
+        <LangVersion>preview</LangVersion>
+        <IsTestProject>true</IsTestProject>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <TargetFramework>net11.0</TargetFramework>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="xunit.v3" Version="4.0.1" />
+        <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.13.0" />
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.9.0" />
+        <PackageReference Include="xunit.runner.visualstudio" Version="4.0.0">
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+            <PrivateAssets>all</PrivateAssets>
+        </PackageReference>
+    </ItemGroup>
+
+    <!-- The samples are only built before the tests. The browser sample needs a browser, which the workflow starts. -->
+    <ItemGroup>
+        <ProjectReference Include="..\..\samples\*\*.csproj" Exclude="..\..\samples\Lucinda.Samples.Browser\*.csproj" ReferenceOutputAssembly="false" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\Lucinda\Lucinda.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.BouncyCastle\Lucinda.BouncyCastle.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Extensions.DependencyInjection\Lucinda.Extensions.DependencyInjection.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.KeyTransparency\Lucinda.KeyTransparency.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Storage.Browser\Lucinda.Storage.Browser.csproj" />
+        <ProjectReference Include="..\..\src\Lucinda.Storage.Sqlite\Lucinda.Storage.Sqlite.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <AssemblyMetadata Include="SamplesDirectory" Value="$(MSBuildThisFileDirectory)..\..\samples" />
+        <AssemblyMetadata Include="SampleOutput" Value="bin/$(Configuration)/$(TargetFramework)" />
+    </ItemGroup>
+
+</Project>

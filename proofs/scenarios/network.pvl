@@ -1,0 +1,6 @@
+(* The attacker controls the network and the server, and has accounts of its own. *)
+
+let LeakIdentity(ik: exponent, ec: ecsk, pq: pqsk) = 0.
+let LeakSignedPreKey(spk: exponent, kspk: kemsk) = 0.
+let LeakOneTimePreKey(opk: exponent, kopk: kemsk) = 0.
+let LeakEphemeral(e: exponent) = 0.

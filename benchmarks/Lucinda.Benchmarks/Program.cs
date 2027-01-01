@@ -37,10 +37,13 @@ namespace Lucinda.Benchmarks
             Console.WriteLine("  2. Asymmetric Encryption (RSA, Hybrid RSA+AES)");
             Console.WriteLine("  3. Key Derivation (PBKDF2, HKDF)");
             Console.WriteLine("  4. Digital Signatures (ECDSA, RSA-PSS)");
-            Console.WriteLine("  5. End-to-End Encryption (High-level API)");
+            Console.WriteLine("  5. End-to-End Encryption (hybrid encryption and signatures)");
             Console.WriteLine("  6. Utility Operations (Hashing, HMAC, Random)");
-            Console.WriteLine("  7. Secure Messaging (X3DH, Double Ratchet)");
-            Console.WriteLine("  8. All Benchmarks");
+            Console.WriteLine("  7. Secure Messaging (PQXDH, Triple Ratchet, sender keys)");
+            Console.WriteLine("  8. Public-key algorithms (P-384, X25519, ML-KEM, ML-DSA)");
+            Console.WriteLine("  9. Accounts with several devices, and files");
+            Console.WriteLine(" 10. Key transparency");
+            Console.WriteLine(" 11. All Benchmarks");
             Console.WriteLine();
 
             if (args.Length > 0)
@@ -51,13 +54,13 @@ namespace Lucinda.Benchmarks
             else
             {
                 // Interactive mode
-                Console.Write("Select benchmark suite (1-8): ");
+                Console.Write("Select benchmark suite (1-11): ");
                 string? input = Console.ReadLine();
 
                 if (string.IsNullOrEmpty(input))
                 {
                     Console.WriteLine("No selection made. Running all benchmarks...");
-                    input = "8";
+                    input = "11";
                 }
 
                 RunBenchmark(input, config);
@@ -65,8 +68,11 @@ namespace Lucinda.Benchmarks
 
             Console.WriteLine();
             Console.WriteLine("Benchmarks completed.");
-            Console.WriteLine("Press any key to exit...");
-            Console.ReadKey();
+            if (!Console.IsInputRedirected && args.Length == 0)
+            {
+                Console.WriteLine("Press any key to exit...");
+                Console.ReadKey();
+            }
         }
 
         private static void RunBenchmark(string selection, ManualConfig config)
@@ -122,6 +128,25 @@ namespace Lucinda.Benchmarks
                     break;
 
                 case "8":
+                case "publickey":
+                    Console.WriteLine("\nRunning Public-Key Benchmarks...\n");
+                    BenchmarkRunner.Run<PublicKeyBenchmarks>(config);
+                    break;
+
+                case "9":
+                case "accounts":
+                case "files":
+                    Console.WriteLine("\nRunning Account Benchmarks...\n");
+                    BenchmarkRunner.Run<AccountBenchmarks>(config);
+                    break;
+
+                case "10":
+                case "transparency":
+                    Console.WriteLine("\nRunning Key Transparency Benchmarks...\n");
+                    BenchmarkRunner.Run<KeyTransparencyBenchmarks>(config);
+                    break;
+
+                case "11":
                 case "all":
                 default:
                     Console.WriteLine("\nRunning All Benchmarks...\n");
@@ -133,7 +158,10 @@ namespace Lucinda.Benchmarks
                         typeof(SignatureBenchmarks),
                         typeof(EndToEndEncryptionBenchmarks),
                         typeof(UtilityBenchmarks),
-                        typeof(SecureMessagingBenchmarks)
+                        typeof(SecureMessagingBenchmarks),
+                        typeof(PublicKeyBenchmarks),
+                        typeof(AccountBenchmarks),
+                        typeof(KeyTransparencyBenchmarks)
                     ], config);
                     break;
             }

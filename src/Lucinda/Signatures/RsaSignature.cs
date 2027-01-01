@@ -5,6 +5,7 @@
 
 #if NETCOREAPP3_0_OR_GREATER || NET5_0_OR_GREATER
 using Lucinda.Abstractions;
+using Lucinda.Internal;
 using Lucinda.Utilities;
 using System.Security.Cryptography;
 
@@ -25,6 +26,9 @@ namespace Lucinda.Signatures
     /// </list>
     /// </para>
     /// </remarks>
+#if NET6_0_OR_GREATER
+    [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
+#endif
     public sealed class RsaSignature : IDigitalSignature
     {
         private readonly RSA _rsa;
@@ -35,17 +39,16 @@ namespace Lucinda.Signatures
         /// <summary>
         /// Initializes a new instance of the <see cref="RsaSignature"/> class with a new key pair.
         /// </summary>
-        /// <param name="keySizeInBits">The key size in bits (2048, 3072, or 4096). Default is 2048.</param>
+        /// <param name="keySizeInBits">The key size in bits (2048, 3072, or 4096). Default is 3072.</param>
         /// <param name="hashAlgorithm">The hash algorithm to use. Default is SHA-256.</param>
         /// <param name="padding">The padding mode to use. Default is PSS.</param>
         /// <exception cref="ArgumentException">Thrown when the key size is not valid.</exception>
         public RsaSignature(
-            int keySizeInBits = 2048,
+            int keySizeInBits = 3072,
             HashAlgorithmName? hashAlgorithm = null,
             RSASignaturePadding? padding = null)
         {
             ValidateKeySize(keySizeInBits);
-            KeySizeInBits = keySizeInBits;
             _hashAlgorithm = hashAlgorithm ?? HashAlgorithmName.SHA256;
             _padding = padding ?? RSASignaturePadding.Pss;
             _rsa = RSA.Create(keySizeInBits);
@@ -65,7 +68,6 @@ namespace Lucinda.Signatures
             RSASignaturePadding? padding = null)
         {
             _rsa = rsa ?? throw new ArgumentNullException(nameof(rsa));
-            KeySizeInBits = rsa.KeySize;
             _hashAlgorithm = hashAlgorithm ?? HashAlgorithmName.SHA256;
             _padding = padding ?? RSASignaturePadding.Pss;
             HasPrivateKey = CanExportPrivateKey();
@@ -75,7 +77,7 @@ namespace Lucinda.Signatures
         public string AlgorithmName => $"RSA-{_hashAlgorithm.Name}-{_padding}";
 
         /// <inheritdoc/>
-        public int KeySizeInBits { get; }
+        public int KeySizeInBits => _rsa.KeySize;
 
         /// <inheritdoc/>
         public bool HasPrivateKey { get; private set; }
@@ -217,6 +219,9 @@ namespace Lucinda.Signatures
                     case KeyFormat.SubjectPublicKeyInfo:
                         keyData = _rsa.ExportSubjectPublicKeyInfo();
                         break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PublicKeyLabel, _rsa.ExportSubjectPublicKeyInfo());
+                        break;
                     default:
                         return CryptoResult<byte[]>.Failure($"Unsupported key format: {format}");
                 }
@@ -247,6 +252,9 @@ namespace Lucinda.Signatures
                     case KeyFormat.Pkcs8:
                         keyData = _rsa.ExportPkcs8PrivateKey();
                         break;
+                    case KeyFormat.Pem:
+                        keyData = PemKeys.Encode(PemKeys.PrivateKeyLabel, _rsa.ExportPkcs8PrivateKey());
+                        break;
                     default:
                         return CryptoResult<byte[]>.Failure($"Unsupported key format: {format}");
                 }
@@ -275,6 +283,9 @@ namespace Lucinda.Signatures
                 {
                     case KeyFormat.SubjectPublicKeyInfo:
                         _rsa.ImportSubjectPublicKeyInfo(keyData, out _);
+                        break;
+                    case KeyFormat.Pem:
+                        _rsa.ImportSubjectPublicKeyInfo(PemKeys.Decode(PemKeys.PublicKeyLabel, keyData), out _);
                         break;
                     default:
                         return CryptoResult<bool>.Failure($"Unsupported key format: {format}");
@@ -305,6 +316,9 @@ namespace Lucinda.Signatures
                 {
                     case KeyFormat.Pkcs8:
                         _rsa.ImportPkcs8PrivateKey(keyData, out _);
+                        break;
+                    case KeyFormat.Pem:
+                        _rsa.ImportPkcs8PrivateKey(PemKeys.Decode(PemKeys.PrivateKeyLabel, keyData), out _);
                         break;
                     default:
                         return CryptoResult<bool>.Failure($"Unsupported key format: {format}");
